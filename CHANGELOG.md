@@ -7,6 +7,38 @@ All notable changes to Agent Rally Point are documented here.
 
 ## Unreleased
 
+### Fixed — a claim could reserve nothing and still look real (persona-panel F4)
+
+`ResourceScope::parse_claim_scope` returns `Option` and every caller `filter_map`s it
+away, so a scope it could not parse simply vanished from conflict detection. Both
+`rally say claim --scope garbage-scope` and a claim with no `--path`/`--scope` committed
+`ok: true`, exit 0, `warnings: []`. The resulting fact counted in `active_claims` and read
+to every peer as live coordination, while `conflicts_with` and `check before-write` could
+not see it — so a peer backed off work that nothing was actually reserving. That is worse
+than no claim at all.
+
+`say` now validates a claim's scope at the argument boundary and refuses both shapes with
+exit 2 before opening the store, so a refusal writes nothing — not even the auto-registered
+presence fact. The message names the offending scope, lists the eleven legal resource
+types, and points at the flag that fixes it.
+
+- **Unknown type prefix is refused.** Covers obvious junk (`garbage-scope`), a near-miss on
+  a real type (`files:src/lib.rs`), a type with no identifier (`file:`), and a bare path
+  passed to `--scope` where `--path` was meant — the last being the spelling this repo's
+  own test suite used. Junk mixed with a valid scope is refused too: the caller believes
+  both resources are reserved and one silently is not.
+- **A claim with no resource scope is refused.** Lineage markers (`run:`, `step:`,
+  `parent-step:`, `owns:`, `produces:`, `depends:`) record provenance, not ownership, so a
+  claim carrying only those is the same defect wearing a prefix. They still ride alongside
+  a real scope, which is the normal workstream shape.
+- **Prose kinds keep free-form scopes**, per the charter — `artifact`, `decision`, `risk`,
+  `lesson`, and `blocker` describe rather than reserve, so an unparseable scope on one
+  costs nothing. `tests/claim_scope_validation.rs` asserts that negative, because a gate
+  that also caught prose kinds would be over-broad and no positive test would notice.
+
+Both arms were mutation-tested independently: disabling the unknown-prefix arm fails 4
+integration + 3 unit tests and leaves the empty-scope tests green, and disabling the
+empty-scope arm fails 2 + 2 the other way.
 ## 0.2.10 — 2026-11-15
 
 ### Added

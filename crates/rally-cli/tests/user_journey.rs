@@ -2938,6 +2938,8 @@ fn linked_git_worktree_uses_common_room() {
         "codex",
         "--subject",
         "shared room from linked worktree",
+        "--path",
+        "src/lib.rs",
     ]);
 
     assert!(primary.cwd.join(".rally/facts.db").exists());
@@ -3858,6 +3860,10 @@ fn b13_produces_depends_round_trip_on_claim() {
         "claude_code:01",
         "--subject",
         "implement auth module",
+        // `--produces`/`--depends` are contract markers in evidence, not a
+        // reservation: the claim still has to name the resource it holds.
+        "--path",
+        "src/auth.rs",
         "--produces",
         "src/auth.rs",
         "--produces",
@@ -3990,6 +3996,8 @@ fn b13_check_ci_strict_exits_zero_clean_room() {
         "codex:01",
         "--subject",
         "clean room claim",
+        "--path",
+        "src/lib.rs",
     ]);
 
     let (result, output) = workspace.json_with_status(&["check-ci", "--json", "--strict"]);
@@ -4061,6 +4069,8 @@ fn b13_check_ci_strict_exits_4_with_dep_not_met() {
         "codex:01",
         "--subject",
         "auth impl",
+        "--path",
+        "src/auth.rs",
         "--depends",
         "src/config.rs",
     ]);

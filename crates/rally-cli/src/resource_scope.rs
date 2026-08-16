@@ -190,6 +190,92 @@ fn is_lineage_or_marker_scope(raw: &str) -> bool {
         || raw.starts_with("depends:")
 }
 
+/// Every resource type a claim scope may name, in the order the README lists
+/// them. Rendered into the rejection message so a refused caller reads the
+/// legal vocabulary instead of going to find the docs.
+const KNOWN_RESOURCE_TYPES: &str =
+    "workspace, repo, file, dir, branch, commit, port, process, service, task, cross-repo";
+
+/// Why a `claim`'s scope list was refused before it reached the ledger.
+///
+/// A claim exists to reserve a resource. A claim whose scope names no parseable
+/// resource reserves nothing: `parse_claim_scope` drops it, so `conflicts_with`
+/// never fires for it and `check before-write` never sees it — yet it still
+/// counts in `active_claims` and reads to every peer as coordination that is
+/// not there. That ghost is worse than no claim at all, because a peer backs
+/// off work nothing is actually protecting. Both shapes below produce it.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum ClaimScopeRejection {
+    /// Nothing named a resource: no `--path`/`--resource`/`--scope` at all, or
+    /// only lineage markers, which record provenance rather than ownership.
+    NoResource,
+    /// At least one entry carries no known `type:` prefix, so it parses to
+    /// nothing. Kept distinct from `NoResource` because the operator's next
+    /// move differs — fix the spelling, not add a scope.
+    Unparseable(Vec<String>),
+}
+
+impl ClaimScopeRejection {
+    /// The single human line printed on stderr (and carried in the `--json`
+    /// error envelope). States what was refused, why it protects nothing, and
+    /// the exact flag that fixes it.
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::NoResource => format!(
+                "claim refused: no resource scope. A claim must name what it reserves — \
+                 pass --path <file>, or --scope <type:identifier> with one of: {KNOWN_RESOURCE_TYPES}. \
+                 Lineage markers (run:, step:, parent-step:, owns:, produces:, depends:) record \
+                 provenance, not ownership, and reserve nothing. Nothing was written: a scope-less \
+                 claim shows up in `rally room` as active coordination that protects no resource."
+            ),
+            Self::Unparseable(offenders) => {
+                let listed = offenders
+                    .iter()
+                    .map(|scope| format!("'{scope}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "claim refused: scope {listed} has no known resource type. A claim scope is \
+                     `type:identifier`, optionally prefixed with an access mode (exclusive:, \
+                     shared_read:, advisory:, namespace:). Known types: {KNOWN_RESOURCE_TYPES}. \
+                     For a file use --path <file>. Nothing was written: a scope that parses to \
+                     nothing is invisible to conflict detection and to `check before-write`, so \
+                     peers would read protection that is not there."
+                )
+            }
+        }
+    }
+}
+
+/// Gate a `claim`'s scope list at the argument boundary, before any durable
+/// write. Applies to `claim` only — prose kinds (`fact`, `artifact`,
+/// `decision`, `note`, …) keep free-form scopes per the charter, because they
+/// describe rather than reserve.
+///
+/// Rejects on the first of two conditions, checked in this order:
+///  1. any entry that is neither a parseable resource scope nor a lineage
+///     marker — a typo like `files:x` alongside a good scope still hides a
+///     resource the caller believed it had reserved;
+///  2. zero parseable resource scopes across the whole list.
+pub(crate) fn validate_claim_scopes(scopes: &[String]) -> Result<(), ClaimScopeRejection> {
+    let mut offenders = Vec::new();
+    let mut resources = 0usize;
+    for raw in scopes {
+        if ResourceScope::parse_claim_scope(raw).is_some() {
+            resources += 1;
+        } else if !is_lineage_or_marker_scope(raw.trim()) {
+            offenders.push(raw.clone());
+        }
+    }
+    if !offenders.is_empty() {
+        return Err(ClaimScopeRejection::Unparseable(offenders));
+    }
+    if resources == 0 {
+        return Err(ClaimScopeRejection::NoResource);
+    }
+    Ok(())
+}
+
 fn access_modes_conflict(a: AccessMode, b: AccessMode) -> bool {
     !matches!(
         (a, b),
@@ -281,6 +367,135 @@ fn path_contains(parent: &str, child: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scopes(raw: &[&str]) -> Vec<String> {
+        raw.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn claim_scope_validation_accepts_every_known_resource_type() {
+        // The eleven types the README documents must each survive the gate on
+        // their own, or the gate is narrower than the documented vocabulary.
+        for scope in [
+            "workspace:main",
+            "repo:agent-rally-point",
+            "file:src/lib.rs",
+            "dir:crates",
+            "branch:main",
+            "commit:abc123",
+            "port:8080",
+            "process:1234",
+            "service:postgres-dev",
+            "task:t-1",
+            "cross-repo:a+b",
+        ] {
+            assert_eq!(
+                validate_claim_scopes(&scopes(&[scope])),
+                Ok(()),
+                "documented resource type must be claimable: {scope}"
+            );
+        }
+    }
+
+    #[test]
+    fn claim_scope_validation_accepts_access_prefixed_scopes() {
+        assert_eq!(
+            validate_claim_scopes(&scopes(&["shared_read:file:src/lib.rs"])),
+            Ok(())
+        );
+        assert_eq!(
+            validate_claim_scopes(&scopes(&["advisory:service:postgres-dev"])),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn claim_scope_validation_rejects_unknown_type_prefix() {
+        // The reported defect: `garbage-scope` committed ok:true and reserved
+        // nothing.
+        assert_eq!(
+            validate_claim_scopes(&scopes(&["garbage-scope"])),
+            Err(ClaimScopeRejection::Unparseable(scopes(&["garbage-scope"])))
+        );
+        // A near-miss on a real type is the likelier field typo, and it must
+        // fail the same way rather than pass as prose.
+        assert_eq!(
+            validate_claim_scopes(&scopes(&["files:src/lib.rs"])),
+            Err(ClaimScopeRejection::Unparseable(scopes(&[
+                "files:src/lib.rs"
+            ])))
+        );
+    }
+
+    #[test]
+    fn claim_scope_validation_rejects_empty_scope_list() {
+        assert_eq!(
+            validate_claim_scopes(&[]),
+            Err(ClaimScopeRejection::NoResource)
+        );
+    }
+
+    #[test]
+    fn claim_scope_validation_rejects_type_prefix_with_no_identifier() {
+        // `file:` parses to an empty identifier, which reserves nothing.
+        assert_eq!(
+            validate_claim_scopes(&scopes(&["file:"])),
+            Err(ClaimScopeRejection::Unparseable(scopes(&["file:"])))
+        );
+    }
+
+    #[test]
+    fn claim_scope_validation_rejects_lineage_markers_alone() {
+        // Lineage records provenance, not ownership. A claim carrying only
+        // run/step markers is the empty-scope defect wearing a prefix.
+        assert_eq!(
+            validate_claim_scopes(&scopes(&["run:r1", "step:s1"])),
+            Err(ClaimScopeRejection::NoResource)
+        );
+    }
+
+    #[test]
+    fn claim_scope_validation_allows_lineage_markers_beside_a_real_resource() {
+        // The normal workstream shape: a path-scoped claim stamped with the
+        // run/step it belongs to.
+        assert_eq!(
+            validate_claim_scopes(&scopes(&["file:src/lib.rs", "run:r1", "step:s1"])),
+            Ok(())
+        );
+        // The external-intake sentinel `say` appends is a marker too.
+        assert_eq!(
+            validate_claim_scopes(&scopes(&["file:/tmp/outside.rs", "external-intake"])),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn claim_scope_validation_rejects_junk_mixed_with_a_valid_scope() {
+        // A typo'd second scope must not ride in on a valid first one: the
+        // caller believes both resources are reserved, and one is not.
+        assert_eq!(
+            validate_claim_scopes(&scopes(&["file:src/lib.rs", "garbage-scope"])),
+            Err(ClaimScopeRejection::Unparseable(scopes(&["garbage-scope"])))
+        );
+    }
+
+    #[test]
+    fn claim_scope_rejection_messages_name_the_fix() {
+        let unparseable = ClaimScopeRejection::Unparseable(scopes(&["garbage-scope"])).message();
+        assert!(
+            unparseable.contains("garbage-scope"),
+            "message must quote the offending scope: {unparseable}"
+        );
+        assert!(
+            unparseable.contains("cross-repo"),
+            "message must list the legal types: {unparseable}"
+        );
+        let empty = ClaimScopeRejection::NoResource.message();
+        assert!(
+            empty.contains("--path"),
+            "message must name the flag that fixes it: {empty}"
+        );
+    }
 
     #[test]
     fn resource_scope_canonicalizes_file_paths() {
