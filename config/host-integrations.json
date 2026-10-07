@@ -21,8 +21,8 @@
       "host-neutral"
     ],
     "descriptions": {
-      "claude_code": "Agent Rally Point — repo-local coordination surface for parallel coding agents. Claude Code has a plugin integration; Codex has Rally skills and needs project hook configuration; Cursor uses project hook configuration; Gemini and other hosts use the CLI loop. Records claims, checks write boundaries, routes handoffs, and exposes room state via the rally CLI. Skills: agent-rally-point (per-session loop), rally-workflows (fan-out + dynamic-workflows protocol), mini-loop (per-task quality gate). Hooks auto-fire only in supported, configured projects on SessionStart + PreToolUse to surface room awareness and deconflict before edits; advisory by default (the edit goes through), with opt-in strict and fail-closed switches that block. Backend: rally CLI (cargo install --path crates/rally-cli).",
-      "codex": "Agent Rally Point coordination skills (agent-rally-point, rally-workflows, mini-loop) for Codex. Repo-local coordination via the rally CLI: claims, write-boundary checks, handoffs, dynamic-workflow task packets."
+      "claude_code": "Agent Rally Point \u2014 repo-local coordination surface for parallel coding agents. Claude Code has a plugin integration; Codex has Rally skills and needs project hook configuration; Cursor uses project hook configuration; Gemini and other hosts use the CLI loop. Records claims, checks write boundaries, routes handoffs, and exposes room state via the rally CLI. Skills: agent-rally-point (per-session loop), rally-workflows (fan-out + dynamic-workflows protocol), mini-loop (per-task quality gate), rally-session-handoff (reviewed fresh-session transfer). Hooks auto-fire only in supported, configured projects on SessionStart + PreToolUse to surface room awareness and deconflict before edits; advisory by default (the edit goes through), with opt-in strict and fail-closed switches that block. Backend: rally CLI (cargo install --path crates/rally-cli).",
+      "codex": "Agent Rally Point coordination skills (agent-rally-point, rally-workflows, mini-loop, rally-session-handoff) for Codex. Repo-local coordination via the rally CLI: claims, write-boundary checks, handoffs, dynamic-workflow task packets."
     },
     "host_keywords": {
       "claude_code": [
@@ -36,7 +36,7 @@
     },
     "codex_interface": {
       "short_description": "Coordinate Codex work through Rally, dynamic workflow task packets, and a per-task quality loop.",
-      "long_description": "Agent Rally Point gives Codex a repo-local coordination surface for Rally claims, checks, artifacts, handoffs, and dynamic workflow task packets. Three skills: agent-rally-point (per-session loop), rally-workflows (fan-out + dynamic-workflows protocol), mini-loop (per-task assess/plan/execute/judge quality gate).",
+      "long_description": "Agent Rally Point gives Codex a repo-local coordination surface for Rally claims, checks, artifacts, handoffs, and dynamic workflow task packets. Four skills: agent-rally-point (per-session loop), rally-workflows (fan-out + dynamic-workflows protocol), mini-loop (per-task assess/plan/execute/judge quality gate), rally-session-handoff (reviewed fresh-session transfer).",
       "composer_icon": "./.codex-plugin/assets/app-icon-rally-point-v5.png",
       "logo": "./.codex-plugin/assets/app-icon-rally-point-v5.png",
       "capabilities": [
@@ -87,7 +87,7 @@
   "skills": {
     "agent-rally-point": {
       "name": "agent-rally-point",
-      "description": "Use when working in a repository that uses Rally/Agent Rally Point for cross-agent coordination — at session start, before editing files, when deciding what to do next, handing work to another agent, recording facts/artifacts/decisions, or resolving blockers through the `rally` CLI. NOT for authoring or fanning out a multi-agent workstream (use `rally-workflows`), and NOT the per-task quality gate (use `mini-loop`). This skill covers ONE session's own participation in a room.",
+      "description": "Use when working in a repository that uses Rally/Agent Rally Point for cross-agent coordination \u2014 at session start, before editing files, when deciding what to do next, handing work to another agent, recording facts/artifacts/decisions, or resolving blockers through the `rally` CLI. NOT for authoring or fanning out a multi-agent workstream (use `rally-workflows`), and NOT the per-task quality gate (use `mini-loop`). This skill covers ONE session's own participation in a room.",
       "overlays": {
         "claude_code": {},
         "codex": {}
@@ -95,7 +95,7 @@
     },
     "mini-loop": {
       "name": "mini-loop",
-      "description": "Ultra-light per-task quality loop for Rally Flow / dynamic-workflows fan-out. Wrap each fanned-out task in assess → plan → execute → mini-judge to raise accuracy, with zero tools or scripts. Use when running a workstream task and you want it to actually meet its validation + output contract, not just \"be done\".",
+      "description": "Ultra-light per-task quality loop for Rally Flow / dynamic-workflows fan-out. Wrap each fanned-out task in assess \u2192 plan \u2192 execute \u2192 mini-judge to raise accuracy, with zero tools or scripts. Use when running a workstream task and you want it to actually meet its validation + output contract, not just \"be done\".",
       "user-invocable": false,
       "overlays": {
         "claude_code": {},
@@ -106,6 +106,14 @@
       "name": "rally-workflows",
       "description": "Use when fanning out work across multiple agents, running a dynamic workflow, or splitting a workstream across hosts, terminals, or machines through Agent Rally Point. NOT for one session's own coordination loop (use `agent-rally-point`), and NOT the per-task quality gate (use `mini-loop`). Defines the workstream descriptor + task-packet protocol and the per-task rally coordination loop; host-neutral.",
       "user-invocable": false,
+      "overlays": {
+        "claude_code": {},
+        "codex": {}
+      }
+    },
+    "rally-session-handoff": {
+      "name": "rally-session-handoff",
+      "description": "Hand ongoing work to a separate fresh agent session, have the original review the successor reconstruction, and retire the original after acceptance. Use for context-limit handoffs or to compare handoff recall with compaction.",
       "overlays": {
         "claude_code": {},
         "codex": {}
@@ -134,7 +142,7 @@
         "Shell",
         "run_terminal_cmd"
       ],
-        "mutation": [
+      "mutation": [
         "apply_patch",
         "Write",
         "Edit",
