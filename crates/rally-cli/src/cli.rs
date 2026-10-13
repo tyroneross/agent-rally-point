@@ -367,6 +367,8 @@ pub(crate) struct DoctorArgs {
     pub(crate) prune_rooms: bool,
     /// Reap over-TTL in-room presence/claims/leads (dry-run by default; commit with --apply).
     pub(crate) reap_stale: bool,
+    /// Limit --reap-stale to this one active claim. It must have an expired lease.
+    pub(crate) claim_id: Option<String>,
     /// Apply the prune (rewrite index); only meaningful with --prune-rooms.
     /// Also activates writes for --reap-stale.
     pub(crate) apply: bool,
@@ -1868,10 +1870,9 @@ fn doctor_parser() -> impl Parser<DoctorArgs> {
         .help("Classify rooms registry entries as live/stale (dry-run by default)")
         .switch();
     let reap_stale = long("reap-stale")
-        .help(
-            "Reap over-TTL in-room presence/claims/leads (dry-run by default; commit with --apply)",
-        )
+        .help("Reap stale in-room state; --claim-id selects one active claim with an expired lease")
         .switch();
+    let claim_id = optional_string_arg("claim-id", "ID");
     let apply = long("apply")
         .help("Commit the change: rewrite the registry index for --prune-rooms, commit --reap-stale writes, archive --sweep-corrupt snapshots, write --repair-ledger renumbering")
         .switch();
@@ -1903,6 +1904,7 @@ fn doctor_parser() -> impl Parser<DoctorArgs> {
         canonical_paths,
         prune_rooms,
         reap_stale,
+        claim_id,
         apply,
         sweep_corrupt,
         ledger_health,
@@ -2958,6 +2960,32 @@ mod o26_db_only_migration_cli_tests {
         assert!(doctor.migrate_db_only);
         assert_eq!(doctor.engagement.as_deref(), Some("alpha"));
         assert!(doctor.apply);
+        assert!(doctor.json);
+    }
+}
+
+#[cfg(test)]
+mod doctor_claim_selector_cli_tests {
+    use super::*;
+
+    #[test]
+    fn doctor_parses_exact_claim_selector() {
+        let args = [
+            "doctor",
+            "--reap-stale",
+            "--claim-id",
+            "claim-123",
+            "--json",
+        ]
+        .map(str::to_string);
+        let CliParse::Command(command) = parse_cli(&args).expect("doctor selector parses") else {
+            panic!("doctor selector must parse as a command");
+        };
+        let CliCommand::Doctor(doctor) = *command else {
+            panic!("selector flags must route to doctor");
+        };
+        assert!(doctor.reap_stale);
+        assert_eq!(doctor.claim_id.as_deref(), Some("claim-123"));
         assert!(doctor.json);
     }
 }
