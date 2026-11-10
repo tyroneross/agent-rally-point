@@ -17600,6 +17600,94 @@ mod ledger_tests {
         assert!(after.facts.iter().all(|f| f.event_id != "claim-gone"));
     }
 
+    /// The readers path (snapshot plus per-tool read receipts) also projects
+    /// from the kept resolved copy. A stale copy here would show a withdrawn
+    /// fact to every reader, so: a retraction is honoured, a later retraction
+    /// is seen on the next call, the receipts follow the ledger, and each call
+    /// is exactly one projection.
+    #[test]
+    fn the_readers_snapshot_honours_retractions_and_counts_one_projection() {
+        let (root, _guard) = unique_root("resolved-facts-readers");
+        let mut store = DirectRoomStore::open_direct_at(root).unwrap();
+        store.install_warm_fact_store().unwrap();
+        let owned = |id: &str, scope: &str| {
+            let mut fact = make_fact(id, FactKind::Claim, scope, "owns it");
+            fact.tool = Some("victim:01".to_string());
+            fact.from_session_id = Some("sess:victim".to_string());
+            fact
+        };
+        let withdraw = |id: &str, target: &str| {
+            let mut fact = retraction_of(id, target, 0);
+            fact.tool = Some("victim:01".to_string());
+            fact.from_session_id = Some("sess:victim".to_string());
+            fact
+        };
+        store
+            .append_fact(&owned("claim-live", "file:src/a.rs"))
+            .unwrap();
+        let mut checkpoint = make_fact("read-1", FactKind::Read, "", "read_seq:1");
+        checkpoint.scope.clear();
+        checkpoint.tool = Some("reader:01".to_string());
+        store.append_fact(&checkpoint).unwrap();
+        store
+            .append_fact(&owned("claim-gone", "file:src/b.rs"))
+            .unwrap();
+        store
+            .append_fact(&withdraw("retract-gone", "claim-gone"))
+            .unwrap();
+
+        let claim_ids = |snapshot: &RoomSnapshot| {
+            let mut ids: Vec<String> = snapshot
+                .active_claims
+                .iter()
+                .map(|f| f.event_id.clone())
+                .collect();
+            ids.sort();
+            ids
+        };
+        let receipt = |snapshot: &RoomSnapshot| {
+            snapshot
+                .readers
+                .iter()
+                .find(|r| r.tool == "reader:01")
+                .map(|r| (r.last_read_seq, r.behind_by))
+                .expect("reader:01 has a read receipt")
+        };
+
+        history_probe::reset();
+        let first = store.snapshot_with_readers_archived(false).unwrap();
+        assert_eq!(
+            history_probe::counts().snapshot_folds,
+            1,
+            "one projection per call"
+        );
+        assert_eq!(
+            claim_ids(&first),
+            vec!["claim-live"],
+            "the withdrawn claim is not shown"
+        );
+        assert_eq!(receipt(&first), (1, first.max_seq - 1));
+
+        // No append: same answer, still one projection for the call.
+        let again = store.snapshot_with_readers_archived(false).unwrap();
+        assert_eq!(history_probe::counts().snapshot_folds, 2);
+        assert_eq!(claim_ids(&again), claim_ids(&first));
+        assert_eq!(receipt(&again), receipt(&first));
+
+        // A new retraction is honoured on the very next call, and the reader
+        // falls further behind because the ledger grew.
+        store
+            .append_fact(&withdraw("retract-live", "claim-live"))
+            .unwrap();
+        let after = store.snapshot_with_readers_archived(false).unwrap();
+        assert!(
+            claim_ids(&after).is_empty(),
+            "the new retraction is seen at once"
+        );
+        assert_eq!(receipt(&after), (1, after.max_seq - 1));
+        assert!(after.max_seq > first.max_seq);
+    }
+
     /// S9 RED control: an engagement/run read must derive participation from
     /// the selected segment instead of inheriting every repository squad.
     #[test]
