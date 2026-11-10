@@ -2873,17 +2873,36 @@ fn command_worktree_gc(args: WorktreeGcArgs) -> Result<Output> {
         .unwrap_or_default();
 
     let managed_owners = room_result.as_ref().ok().and_then(|room| {
-        active_session_views(room, bins.clone()).ok().map(|views| {
-            views
+        let facts = room.session_view_facts().ok()?;
+        // Each tool's newest presence: the latest sign of life a stale
+        // session's age is measured from.
+        let mut newest_presence: BTreeMap<String, String> = BTreeMap::new();
+        for fact in facts.iter().filter(|f| f.kind == FactKind::Presence) {
+            if let Some(tool) = &fact.tool {
+                let newest = newest_presence.entry(tool.clone()).or_default();
+                if fact.created_at > *newest {
+                    *newest = fact.created_at.clone();
+                }
+            }
+        }
+        let now = now_string();
+        Some(
+            active_session_views_from_facts(facts, bins.clone())
                 .into_iter()
-                .map(|(_, view)| worktree_gc::ManagedOwner {
+                .map(|(fact, view)| worktree_gc::ManagedOwner {
+                    stale_for_secs: worktree_gc::stale_for_secs(
+                        matches!(view.liveness, SessionLiveness::Stale),
+                        &fact.created_at,
+                        newest_presence.get(&view.session.tool).map(String::as_str),
+                        &now,
+                    ),
                     worktree_path: view.session.worktree_path,
                     branch: view.session.branch,
                     session_id: view.session.session_id,
                     tool: view.session.tool,
                 })
-                .collect()
-        })
+                .collect(),
+        )
     });
 
     let config = worktree_gc::GcConfig {

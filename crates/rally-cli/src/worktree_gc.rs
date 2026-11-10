@@ -67,6 +67,36 @@ pub struct ManagedOwner {
     pub branch: Option<String>,
     pub session_id: String,
     pub tool: String,
+    /// `Some(seconds)` when the session's backend is confirmed gone and this
+    /// long has passed since its newest sign of life; `None` while it is live
+    /// or its state is unknown. See [`stale_for_secs`].
+    pub stale_for_secs: Option<u64>,
+}
+
+/// A managed owner that has been stale this long no longer retains its
+/// worktree. A session record with no stop fact otherwise holds it for ever.
+pub const STALE_OWNER_RELEASE_SECS: u64 = 72 * 3600;
+
+/// How long a managed session has been stale: seconds from its newest sign of
+/// life (its session fact, or its tool's newest presence when that is later)
+/// to `now`. `None` when the session is not stale, or when a time cannot be
+/// read or lies in the future — unknown keeps the worktree.
+pub fn stale_for_secs(
+    is_stale: bool,
+    session_started: &str,
+    newest_presence: Option<&str>,
+    now: &str,
+) -> Option<u64> {
+    if !is_stale {
+        return None;
+    }
+    let parse = |text: &str| chrono::DateTime::parse_from_rfc3339(text).ok();
+    let now = parse(now)?;
+    let mut last = parse(session_started)?;
+    if let Some(presence) = newest_presence.and_then(parse) {
+        last = last.max(presence);
+    }
+    u64::try_from((now - last).num_seconds()).ok()
 }
 
 /// Configuration for a single GC run.
@@ -277,13 +307,41 @@ pub fn run_gc(config: GcConfig) -> Result<GcReport, String> {
             });
             continue;
         }
+        // An exact owner retains the worktree unless its session has been
+        // stale for `STALE_OWNER_RELEASE_SECS`. A released owner only stops
+        // blocking: merged, clean and disposable-only rules still decide.
+        let mut released_owner: Option<String> = None;
         if let Some(owner) = exact.first() {
-            skipped.push(GcSkipped {
-                worktree_path: entry.path.clone(),
-                branch: entry.branch.clone(),
-                reason: format!("active managed owner {}/{}", owner.tool, owner.session_id),
-            });
-            continue;
+            match owner.stale_for_secs {
+                Some(secs) if secs >= STALE_OWNER_RELEASE_SECS => {
+                    released_owner = Some(format!(
+                        "managed owner {}/{} stale for {} h",
+                        owner.tool,
+                        owner.session_id,
+                        secs / 3600
+                    ));
+                }
+                stale => {
+                    let age = stale
+                        .map(|secs| {
+                            format!(
+                                " (stale for {} h; released after {} h)",
+                                secs / 3600,
+                                STALE_OWNER_RELEASE_SECS / 3600
+                            )
+                        })
+                        .unwrap_or_default();
+                    skipped.push(GcSkipped {
+                        worktree_path: entry.path.clone(),
+                        branch: entry.branch.clone(),
+                        reason: format!(
+                            "active managed owner {}/{}{age}",
+                            owner.tool, owner.session_id
+                        ),
+                    });
+                    continue;
+                }
+            }
         }
 
         // Legacy presence is a secondary veto, never positive authority.
@@ -316,7 +374,10 @@ pub fn run_gc(config: GcConfig) -> Result<GcReport, String> {
             });
             continue;
         }
-        let reason = "branch merged into default and no live owner observed".to_string();
+        let reason = match released_owner {
+            Some(owner) => format!("branch merged into default; {owner}"),
+            None => "branch merged into default and no live owner observed".to_string(),
+        };
 
         candidates.push(GcCandidate {
             worktree_path: entry.path.clone(),

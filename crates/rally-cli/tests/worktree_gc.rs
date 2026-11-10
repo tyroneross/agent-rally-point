@@ -187,6 +187,7 @@ fn merged_worktree_with_exact_active_owner_is_retained() {
             branch: Some(format!("rally/{session_id}")),
             session_id: session_id.to_string(),
             tool: "codex:exact".to_string(),
+            stale_for_secs: None,
         }]),
         git_bin: "git".to_string(),
         backend_liveness_probe: None,
@@ -199,6 +200,149 @@ fn merged_worktree_with_exact_active_owner_is_retained() {
             .skipped
             .iter()
             .any(|row| row.worktree_path == wt && row.reason.contains(session_id))
+    );
+}
+
+fn gc_with_owner_stale_for(
+    label: &str,
+    merged: bool,
+    stale_for_secs: Option<u64>,
+) -> (PathBuf, rally_cli::worktree_gc::GcReport, TempRoot) {
+    let (repo, repo_guard) = tmp_dir(label);
+    init_repo(&repo);
+    let session_id = "claude-stale-01";
+    let wt = make_rally_worktree(&repo, session_id);
+    add_commit_in_worktree(&wt);
+    if merged {
+        merge_branch_into_main(&repo, &format!("rally/{session_id}"));
+    }
+    let report = rally_cli::worktree_gc::run_gc(rally_cli::worktree_gc::GcConfig {
+        repo_root: repo.clone(),
+        apply: false,
+        ttl_secs: 3600,
+        now_ts: None,
+        presence_facts: vec![],
+        managed_owners: Some(vec![rally_cli::worktree_gc::ManagedOwner {
+            worktree_path: Some(wt.clone()),
+            branch: Some(format!("rally/{session_id}")),
+            session_id: session_id.to_string(),
+            tool: "claude_code:stale".to_string(),
+            stale_for_secs,
+        }]),
+        git_bin: "git".to_string(),
+        backend_liveness_probe: None,
+    })
+    .unwrap();
+    (wt, report, repo_guard)
+}
+
+/// A managed-session record with no stop fact used to hold its worktree for
+/// ever, even after the session's backend was gone (three worktrees, 7.5 GiB,
+/// held by owners last seen 1 to 7 days earlier on 2026-11-10). An owner that
+/// has been stale for 72 hours no longer blocks; every other rule still does.
+#[test]
+fn owner_stale_for_72_hours_no_longer_retains_a_merged_worktree() {
+    if !git_available() {
+        return;
+    }
+    let hours = |n: u64| Some(n * 3600);
+    // Live owner (not stale): retained, as before.
+    let (wt, report, _guard) = gc_with_owner_stale_for("stale-owner-live", true, None);
+    assert!(report.candidates.is_empty());
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|row| row.worktree_path == wt && row.reason.contains("active managed owner"))
+    );
+
+    // Stale, but for less than 72 hours: still retained.
+    let (wt, report, _guard) = gc_with_owner_stale_for("stale-owner-71h", true, hours(71));
+    assert!(report.candidates.is_empty());
+    assert!(
+        report.skipped.iter().any(|row| row.worktree_path == wt
+            && row.reason.contains("active managed owner")
+            && row.reason.contains("stale for 71 h")),
+        "the dry run says how long the owner has been stale: {:?}",
+        report.skipped
+    );
+
+    // Stale for 72 hours: a candidate, and the dry run says why.
+    let (wt, report, _guard) = gc_with_owner_stale_for("stale-owner-72h", true, hours(72));
+    let candidate = report
+        .candidates
+        .iter()
+        .find(|row| row.worktree_path == wt)
+        .unwrap_or_else(|| panic!("a 72 h stale owner must not retain: {:?}", report.skipped));
+    assert!(
+        candidate.reason.contains("claude_code:stale")
+            && candidate.reason.contains("stale for 72 h"),
+        "{}",
+        candidate.reason
+    );
+    assert!(wt.exists(), "a dry run removes nothing");
+}
+
+#[test]
+fn owner_stale_for_72_hours_still_retains_an_unmerged_worktree() {
+    if !git_available() {
+        return;
+    }
+    let (wt, report, _guard) =
+        gc_with_owner_stale_for("stale-owner-unmerged", false, Some(400 * 3600));
+    assert!(report.candidates.is_empty());
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|row| row.worktree_path == wt && row.reason.contains("unmerged")),
+        "{:?}",
+        report.skipped
+    );
+}
+
+#[test]
+fn stale_for_secs_needs_a_stale_session_and_readable_times() {
+    use rally_cli::worktree_gc::stale_for_secs;
+    let now = "2026-11-10T12:00:00Z";
+    // Not stale: never released, whatever its age.
+    assert_eq!(
+        stale_for_secs(false, "2026-01-01T00:00:00Z", None, now),
+        None
+    );
+    // Stale: measured from the newest sign of life.
+    assert_eq!(
+        stale_for_secs(true, "2026-11-07T12:00:00Z", None, now),
+        Some(72 * 3600)
+    );
+    assert_eq!(
+        stale_for_secs(
+            true,
+            "2026-11-01T00:00:00Z",
+            Some("2026-11-10T11:00:00Z"),
+            now
+        ),
+        Some(3600)
+    );
+    // A presence older than the session start does not move the clock back.
+    assert_eq!(
+        stale_for_secs(
+            true,
+            "2026-11-10T10:00:00Z",
+            Some("2026-11-01T00:00:00Z"),
+            now
+        ),
+        Some(2 * 3600)
+    );
+    // Unreadable or future times: unknown, so the owner keeps its worktree.
+    assert_eq!(stale_for_secs(true, "not a time", None, now), None);
+    assert_eq!(
+        stale_for_secs(true, "2026-11-11T00:00:00Z", None, now),
+        None
+    );
+    assert_eq!(
+        stale_for_secs(true, "2026-11-07T12:00:00Z", None, "garbage"),
+        None
     );
 }
 
@@ -250,6 +394,7 @@ fn incomplete_managed_owner_retains_merged_tree() {
             branch: None,
             session_id: "incomplete-01".to_string(),
             tool: "codex:incomplete".to_string(),
+            stale_for_secs: None,
         }]),
         git_bin: "git".to_string(),
         backend_liveness_probe: None,
@@ -282,6 +427,7 @@ fn worktreeless_and_unrelated_owner_records_do_not_retain_merged_tree() {
             branch: branch.map(str::to_string),
             session_id: id.to_string(),
             tool: format!("claude_code:{id}"),
+            stale_for_secs: None,
         }
     };
     let report = rally_cli::worktree_gc::run_gc(rally_cli::worktree_gc::GcConfig {
