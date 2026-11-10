@@ -197,6 +197,15 @@ pub(crate) fn cleanup_against(
     git_bin: &str,
 ) -> CleanupOutcome {
     let mut warnings = Vec::new();
+    // Extra disposable paths come from the main repo's own config only: never
+    // the user-level config, and never the worktree being removed.
+    let (configured, rejected) = crate::hooks_config::worktree_disposable_paths(repo_root);
+    for entry in &rejected {
+        warnings.push(format!(
+            "rally: ignored worktree_cleanup.disposable_paths entry {entry:?}: it must be a repo-relative path with no globs, no '..' and not under .git"
+        ));
+    }
+    let rules = DisposableRules { configured };
 
     // A missing directory may still be registered as a prunable Git worktree.
     // Implicit cleanup never claims it was removed or deletes its branch.
@@ -241,13 +250,13 @@ pub(crate) fn cleanup_against(
             Ok(out)
                 if out.status.success()
                     && ignored_only(&out.stdout)
-                    && all_disposable_ignored(worktree_path, &out.stdout) => {}
+                    && all_disposable_ignored(worktree_path, &out.stdout, &rules) => {}
             Ok(out) if out.status.success() && ignored_only(&out.stdout) => {
                 let text = String::from_utf8_lossy(&out.stdout);
                 let ignored: Vec<&str> = text
                     .lines()
                     .filter_map(|line| line.strip_prefix("!! "))
-                    .filter(|path| !is_disposable_ignored(worktree_path, path))
+                    .filter(|path| !is_disposable_ignored(worktree_path, path, &rules))
                     .collect();
                 let sample = ignored
                     .iter()
@@ -593,19 +602,195 @@ fn is_host_cache(rel: &str) -> bool {
     path.file_name() == Some(OsStr::new(".DS_Store")) || path.extension() == Some(OsStr::new("pyc"))
 }
 
-/// True when removing `rel` loses nothing: regenerable build output,
-/// finished-session bookkeeping, or a host cache file.
-fn is_disposable_ignored(worktree: &Path, rel: &str) -> bool {
-    is_regenerable_build_output(worktree, rel) || is_session_bookkeeping(rel) || is_host_cache(rel)
+/// Why an ignored path may be removed with its worktree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum DisposableRule {
+    BuildOutput,
+    SessionBookkeeping,
+    HostCache,
+    CacheDirTag,
+    Configured,
+}
+
+impl DisposableRule {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::BuildOutput => "build-output",
+            Self::SessionBookkeeping => "session-bookkeeping",
+            Self::HostCache => "host-cache",
+            Self::CacheDirTag => "cachedir-tag",
+            Self::Configured => "configured",
+        }
+    }
+}
+
+/// Per-repo additions to the built-in disposable rules: validated entries of
+/// `worktree_cleanup.disposable_paths` in the main repo's `.rally/config.json`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DisposableRules {
+    pub(crate) configured: Vec<String>,
+}
+
+/// A configured disposable path, normalised, or `None` when it is not a plain
+/// repo-relative path: empty, absolute, `.`, containing `..` or an empty
+/// component, under `.git`, or carrying a glob character (entries are literal
+/// paths, so a glob would silently match nothing or the wrong thing).
+pub(crate) fn valid_disposable_entry(entry: &str) -> Option<String> {
+    let entry = entry.trim().trim_end_matches('/');
+    if entry.is_empty() || entry.starts_with('/') || entry.contains(['*', '?', '[', '\\']) {
+        return None;
+    }
+    let parts: Vec<&str> = entry.split('/').collect();
+    if parts
+        .iter()
+        .any(|part| part.is_empty() || *part == "." || *part == "..")
+    {
+        return None;
+    }
+    if parts[0] == ".git" {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+/// True when `rel` or any folder above it (inside the worktree) is a symlink.
+/// A rule that matched through a symlink could reach outside the worktree.
+fn passes_through_symlink(worktree: &Path, rel: &str) -> bool {
+    let mut path = worktree.to_path_buf();
+    for component in Path::new(rel.trim_end_matches('/')).components() {
+        path.push(component.as_os_str());
+        if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when `rel` is one of the repo's configured disposable paths or lies
+/// beneath one, reached without any symlink.
+fn is_configured_disposable(worktree: &Path, rel: &str, rules: &DisposableRules) -> bool {
+    let path = rel.trim_end_matches('/');
+    rules.configured.iter().any(|entry| {
+        (path == entry
+            || path
+                .strip_prefix(entry.as_str())
+                .is_some_and(|rest| rest.starts_with('/')))
+            && !passes_through_symlink(worktree, path)
+    })
+}
+
+/// First bytes of a valid `CACHEDIR.TAG` (the Cache Directory Tagging
+/// Specification): the folder holding it is a cache and may be discarded.
+const CACHEDIR_TAG_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+
+/// True when `rel` lies in a folder, below the worktree root, that carries a
+/// valid `CACHEDIR.TAG`. The worktree root itself never counts: a tag there
+/// would make every ignored file disposable.
+fn is_in_tagged_cache_dir(worktree: &Path, rel: &str) -> bool {
+    let is_dir = rel.ends_with('/');
+    let path = Path::new(rel.trim_end_matches('/'));
+    let mut folder = if is_dir { Some(path) } else { path.parent() };
+    while let Some(dir) = folder {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        if !passes_through_symlink(worktree, &dir.to_string_lossy()) {
+            let tag = worktree.join(dir).join("CACHEDIR.TAG");
+            let plain_file =
+                std::fs::symlink_metadata(&tag).is_ok_and(|meta| meta.file_type().is_file());
+            if plain_file
+                && std::fs::read(&tag).is_ok_and(|bytes| bytes.starts_with(CACHEDIR_TAG_SIGNATURE))
+            {
+                return true;
+            }
+        }
+        folder = dir.parent();
+    }
+    false
+}
+
+/// The rule that makes `rel` disposable, if any: removing it loses nothing a
+/// build, a new session or the host cannot recreate, or the repo listed it.
+pub(crate) fn disposable_rule(
+    worktree: &Path,
+    rel: &str,
+    rules: &DisposableRules,
+) -> Option<DisposableRule> {
+    if is_regenerable_build_output(worktree, rel) {
+        Some(DisposableRule::BuildOutput)
+    } else if is_session_bookkeeping(rel) {
+        Some(DisposableRule::SessionBookkeeping)
+    } else if is_host_cache(rel) {
+        Some(DisposableRule::HostCache)
+    } else if is_in_tagged_cache_dir(worktree, rel) {
+        Some(DisposableRule::CacheDirTag)
+    } else if is_configured_disposable(worktree, rel, rules) {
+        Some(DisposableRule::Configured)
+    } else {
+        None
+    }
+}
+
+fn is_disposable_ignored(worktree: &Path, rel: &str, rules: &DisposableRules) -> bool {
+    disposable_rule(worktree, rel, rules).is_some()
 }
 
 /// True when every ignored path in porcelain `stdout` is disposable, so
 /// removing the worktree loses nothing a build or a new session cannot recreate.
-fn all_disposable_ignored(worktree: &Path, stdout: &[u8]) -> bool {
+fn all_disposable_ignored(worktree: &Path, stdout: &[u8], rules: &DisposableRules) -> bool {
     String::from_utf8_lossy(stdout)
         .lines()
         .filter_map(|line| line.strip_prefix("!! "))
-        .all(|path| is_disposable_ignored(worktree, path))
+        .all(|path| is_disposable_ignored(worktree, path, rules))
+}
+
+/// What a merged worktree would leave behind, for a dry run to report: each
+/// gitignored path with the rule that makes it disposable (or none), and
+/// whether anything is uncommitted or untracked.
+pub(crate) struct IgnoredLeftovers {
+    pub(crate) dirty: bool,
+    pub(crate) disposable: Vec<(String, DisposableRule)>,
+    pub(crate) retained: Vec<String>,
+}
+
+/// `None` when git cannot report the worktree's status.
+pub(crate) fn ignored_leftovers(
+    repo_root: &Path,
+    worktree_path: &Path,
+    git_bin: &str,
+) -> Option<IgnoredLeftovers> {
+    let (configured, _) = crate::hooks_config::worktree_disposable_paths(repo_root);
+    let rules = DisposableRules { configured };
+    let out = Command::new(git_bin)
+        .arg("-C")
+        .arg(worktree_path)
+        .args([
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignored",
+        ])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())?;
+    let mut leftovers = IgnoredLeftovers {
+        dirty: false,
+        disposable: Vec::new(),
+        retained: Vec::new(),
+    };
+    for line in String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| !line.is_empty())
+    {
+        match line.strip_prefix("!! ") {
+            None => leftovers.dirty = true,
+            Some(path) => match disposable_rule(worktree_path, path, &rules) {
+                Some(rule) => leftovers.disposable.push((path.to_string(), rule)),
+                None => leftovers.retained.push(path.to_string()),
+            },
+        }
+    }
+    Some(leftovers)
 }
 
 #[cfg(test)]
@@ -1018,6 +1203,289 @@ mod tests {
         );
     }
 
+    /// A merged worktree in a repo whose `.gitignore` and `.rally/config.json`
+    /// the test chooses. `before_branch` runs in the main repo before the
+    /// worktree is cut (to commit tracked files); `setup` runs in the worktree.
+    fn cleanup_with(
+        name: &str,
+        gitignore: &str,
+        config: Option<&str>,
+        before_branch: impl FnOnce(&Path),
+        setup: impl FnOnce(&Path),
+    ) -> (
+        crate::test_temp_root::TempRoot,
+        CleanupOutcome,
+        ProvisionedWorktree,
+    ) {
+        let repo = tmp_dir(name);
+        init_test_repo(&repo);
+        fs::write(repo.join(".gitignore"), gitignore).unwrap();
+        crate::test_git_fixture::fixture_git(&repo, &["add", ".gitignore"]);
+        crate::test_git_fixture::fixture_git(&repo, &["commit", "-m", "ignore"]);
+        before_branch(&repo);
+        if let Some(config) = config {
+            fs::create_dir_all(repo.join(".rally")).unwrap();
+            fs::write(repo.join(".rally/config.json"), config).unwrap();
+        }
+        let pw = provision(&repo, &format!("{name}-01"), "git").expect("provision");
+        setup(&pw.path);
+        let outcome = cleanup(&repo, &pw.path, &pw.branch, "git");
+        (repo, outcome, pw)
+    }
+
+    const VENDOR_CONFIG: &str = r#"{"worktree_cleanup": {"disposable_paths": ["vendor/zed"]}}"#;
+
+    fn plant_vendored_fetch(wt: &Path) {
+        fs::create_dir_all(wt.join("vendor/zed/src")).unwrap();
+        fs::write(wt.join("vendor/zed/src/lib.rs"), b"fetched").unwrap();
+    }
+
+    /// A repo can name its own regenerable paths (a vendored fetch). One
+    /// merged worktree (2.08 GiB) was retained on 2026-11-10 only for these.
+    #[test]
+    fn cleanup_removes_merged_worktree_holding_only_a_configured_disposable_path() {
+        if !git_available() {
+            return;
+        }
+        let (_repo, outcome, pw) = cleanup_with(
+            "cleanup-configured",
+            ".rally/\nvendor/\n",
+            Some(VENDOR_CONFIG),
+            |_| {},
+            plant_vendored_fetch,
+        );
+        assert!(outcome.worktree_removed, "{:?}", outcome.warnings);
+        assert!(!pw.path.exists());
+
+        // The same leftovers without the config entry still retain.
+        let (_repo, outcome, pw) = cleanup_with(
+            "cleanup-unconfigured",
+            ".rally/\nvendor/\n",
+            None,
+            |_| {},
+            plant_vendored_fetch,
+        );
+        assert!(!outcome.worktree_removed);
+        assert_eq!(outcome.reason, "ignored_files");
+        assert!(pw.path.join("vendor/zed/src/lib.rs").exists());
+
+        // A listed path covers only itself and what is beneath it.
+        let (_repo, outcome, _pw) = cleanup_with(
+            "cleanup-configured-sibling",
+            ".rally/\nvendor/\n",
+            Some(VENDOR_CONFIG),
+            |_| {},
+            |wt| {
+                plant_vendored_fetch(wt);
+                fs::create_dir_all(wt.join("vendor/zed-notes")).unwrap();
+                fs::write(wt.join("vendor/zed-notes/keep.md"), b"notes").unwrap();
+            },
+        );
+        assert!(!outcome.worktree_removed);
+        let warning = outcome.warnings.join("\n");
+        assert!(
+            warning.contains("vendor/zed-notes/keep.md") && !warning.contains("vendor/zed/src"),
+            "{warning}"
+        );
+    }
+
+    /// Entries are literal repo-relative paths. Anything else is ignored and
+    /// reported, and never widens what cleanup may discard.
+    #[test]
+    fn malformed_configured_entries_are_rejected_and_reported() {
+        for (entry, expected) in [
+            ("vendor/zed", Some("vendor/zed")),
+            ("  vendor/zed/  ", Some("vendor/zed")),
+            ("a", Some("a")),
+            ("", None),
+            (".", None),
+            ("./vendor", None),
+            ("/abs/path", None),
+            ("../outside", None),
+            ("vendor/../../outside", None),
+            ("vendor//zed", None),
+            (".git", None),
+            (".git/hooks", None),
+            ("*.log", None),
+            ("vendor/*", None),
+            ("vendor/z?d", None),
+            ("vendor/[a-z]", None),
+        ] {
+            assert_eq!(
+                valid_disposable_entry(entry).as_deref(),
+                expected,
+                "entry {entry:?}"
+            );
+        }
+        if !git_available() {
+            return;
+        }
+        let (repo, outcome, _pw) = cleanup_with(
+            "cleanup-malformed-config",
+            ".rally/\nvendor/\n",
+            Some(
+                r#"{"worktree_cleanup": {"disposable_paths": ["../outside", "/abs", "*", 7, "vendor/zed"]}}"#,
+            ),
+            |_| {},
+            |wt| {
+                plant_vendored_fetch(wt);
+                fs::create_dir_all(wt.join("vendor/other")).unwrap();
+                fs::write(wt.join("vendor/other/keep"), b"x").unwrap();
+            },
+        );
+        assert!(!outcome.worktree_removed, "vendor/other is not listed");
+        let warning = outcome.warnings.join("\n");
+        for rejected in ["\"../outside\"", "\"/abs\"", "\"*\"", "\"7\""] {
+            assert!(
+                warning.contains(rejected),
+                "{rejected} must be reported: {warning}"
+            );
+        }
+        let (accepted, rejected) = crate::hooks_config::worktree_disposable_paths(&repo);
+        assert_eq!(accepted, vec!["vendor/zed"]);
+        assert_eq!(rejected.len(), 4);
+        // The list is read from the repo it is given and nowhere else: a
+        // folder with no `.rally/config.json` has none.
+        let elsewhere = tmp_dir("cleanup-no-config");
+        assert_eq!(
+            crate::hooks_config::worktree_disposable_paths(&elsewhere),
+            (Vec::new(), Vec::new())
+        );
+    }
+
+    /// A listed path reached through a symlink could point outside the
+    /// worktree: it is never disposable, at the entry or beneath it.
+    #[test]
+    fn a_configured_path_reached_through_a_symlink_is_not_disposable() {
+        if !git_available() {
+            return;
+        }
+        let outside = tmp_dir("cleanup-symlink-outside");
+        fs::write(outside.join("precious"), b"not ours").unwrap();
+        let target = outside.to_path_buf();
+
+        // The listed path itself is a symlink.
+        let link_target = target.clone();
+        let (_repo, outcome, pw) = cleanup_with(
+            "cleanup-symlink-entry",
+            ".rally/\nvendor\n",
+            Some(r#"{"worktree_cleanup": {"disposable_paths": ["vendor"]}}"#),
+            |_| {},
+            move |wt| std::os::unix::fs::symlink(&link_target, wt.join("vendor")).unwrap(),
+        );
+        assert!(!outcome.worktree_removed, "{:?}", outcome.warnings);
+        assert_eq!(outcome.reason, "ignored_files");
+        assert!(pw.path.join("vendor").exists());
+
+        // A symlink beneath a listed folder.
+        let link_target = target.clone();
+        let (_repo, outcome, _pw) = cleanup_with(
+            "cleanup-symlink-beneath",
+            ".rally/\ncache/\n",
+            Some(r#"{"worktree_cleanup": {"disposable_paths": ["cache"]}}"#),
+            |_| {},
+            move |wt| {
+                fs::create_dir_all(wt.join("cache")).unwrap();
+                fs::write(wt.join("cache/plain"), b"x").unwrap();
+                std::os::unix::fs::symlink(&link_target, wt.join("cache/link")).unwrap();
+            },
+        );
+        assert!(!outcome.worktree_removed, "{:?}", outcome.warnings);
+        let warning = outcome.warnings.join("\n");
+        assert!(
+            warning.contains("cache/link") && !warning.contains("cache/plain"),
+            "{warning}"
+        );
+        assert!(
+            outside.join("precious").exists(),
+            "nothing outside the worktree is touched"
+        );
+    }
+
+    /// Only gitignored leftovers are ever disposable. A tracked file under a
+    /// listed path that has uncommitted changes keeps the worktree.
+    #[test]
+    fn a_tracked_file_under_a_configured_path_is_never_treated_as_disposable() {
+        if !git_available() {
+            return;
+        }
+        let commit_tracked = |repo: &Path| {
+            fs::create_dir_all(repo.join("vendor/zed")).unwrap();
+            fs::write(repo.join("vendor/zed/pinned.txt"), b"v1").unwrap();
+            crate::test_git_fixture::fixture_git(repo, &["add", "-f", "vendor/zed/pinned.txt"]);
+            crate::test_git_fixture::fixture_git(repo, &["commit", "-m", "pin"]);
+        };
+        let (_repo, outcome, pw) = cleanup_with(
+            "cleanup-configured-tracked",
+            ".rally/\nvendor/\n",
+            Some(VENDOR_CONFIG),
+            commit_tracked,
+            |wt| {
+                plant_vendored_fetch(wt);
+                fs::write(wt.join("vendor/zed/pinned.txt"), b"edited, not committed").unwrap();
+            },
+        );
+        assert!(!outcome.worktree_removed, "{:?}", outcome.warnings);
+        assert_eq!(
+            outcome.dirty,
+            Some(true),
+            "an edited tracked file is uncommitted work"
+        );
+        assert_eq!(
+            fs::read(pw.path.join("vendor/zed/pinned.txt")).unwrap(),
+            b"edited, not committed"
+        );
+    }
+
+    /// A folder carrying a valid `CACHEDIR.TAG` is a cache by the published
+    /// convention (pytest's `.pytest_cache`, Cargo's `target`).
+    #[test]
+    fn a_tagged_cache_folder_is_disposable_and_an_untagged_one_is_not() {
+        if !git_available() {
+            return;
+        }
+        let tag = "Signature: 8a477f597d28d172789f06886806bc55\n# cache\n";
+        let plant = |wt: &Path, tag_text: &str| {
+            fs::create_dir_all(wt.join("tools/.pytest_cache/v/cache")).unwrap();
+            fs::write(wt.join("tools/.pytest_cache/CACHEDIR.TAG"), tag_text).unwrap();
+            fs::write(wt.join("tools/.pytest_cache/v/cache/lastfailed"), b"{}").unwrap();
+        };
+        let (_repo, outcome, _pw) = cleanup_with(
+            "cleanup-cachedir",
+            ".rally/\n.pytest_cache/\n",
+            None,
+            |_| {},
+            |wt| plant(wt, tag),
+        );
+        assert!(outcome.worktree_removed, "{:?}", outcome.warnings);
+
+        // The right file name with the wrong first line is not a cache tag.
+        let (_repo, outcome, _pw) = cleanup_with(
+            "cleanup-cachedir-bad",
+            ".rally/\n.pytest_cache/\n",
+            None,
+            |_| {},
+            |wt| plant(wt, "Signature: something else\n"),
+        );
+        assert!(!outcome.worktree_removed);
+        assert_eq!(outcome.reason, "ignored_files");
+
+        // A tag at the worktree root must not make every ignored file disposable.
+        let (_repo, outcome, pw) = cleanup_with(
+            "cleanup-cachedir-root",
+            ".rally/\nCACHEDIR.TAG\nmemory/\n",
+            None,
+            |_| {},
+            |wt| {
+                fs::write(wt.join("CACHEDIR.TAG"), tag).unwrap();
+                fs::create_dir_all(wt.join("memory")).unwrap();
+                fs::write(wt.join("memory/notes.md"), b"keep").unwrap();
+            },
+        );
+        assert!(!outcome.worktree_removed);
+        assert!(pw.path.join("memory/notes.md").exists());
+    }
+
     #[test]
     fn disposable_ignored_paths_are_exact() {
         let wt = Path::new("/nonexistent-worktree");
@@ -1031,7 +1499,10 @@ mod tests {
             ".build-loop/rally-hook-throttle/01a1afdd.stamp",
             ".build-loop/routing/last-verdict.json",
         ] {
-            assert!(is_disposable_ignored(wt, path), "{path} is disposable");
+            assert!(
+                is_disposable_ignored(wt, path, &DisposableRules::default()),
+                "{path} is disposable"
+            );
         }
         for path in [
             ".DS_Store/",
@@ -1052,7 +1523,7 @@ mod tests {
             "memory/notes.md",
         ] {
             assert!(
-                !is_disposable_ignored(wt, path),
+                !is_disposable_ignored(wt, path, &DisposableRules::default()),
                 "{path} must still retain the worktree"
             );
         }

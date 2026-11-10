@@ -140,6 +140,46 @@ pub struct GcReport {
     pub warnings: Vec<String>,
 }
 
+/// One dry-run line per candidate: whether cleanup would remove it, and which
+/// rule makes each kind of leftover disposable.
+fn dry_run_leftovers_note(path: &Path, found: &run_worktree::IgnoredLeftovers) -> String {
+    let prefix = format!("worktree gc (dry run): {}", path.display());
+    if found.dirty {
+        return format!("{prefix} would be retained: uncommitted or untracked files");
+    }
+    if !found.retained.is_empty() {
+        let sample: Vec<&str> = found.retained.iter().take(5).map(String::as_str).collect();
+        let more = found.retained.len().saturating_sub(sample.len());
+        return format!(
+            "{prefix} would be retained: {} gitignored path(s) not disposable: {}{}",
+            found.retained.len(),
+            sample.join(", "),
+            if more > 0 {
+                format!(" (+{more} more)")
+            } else {
+                String::new()
+            }
+        );
+    }
+    if found.disposable.is_empty() {
+        return format!("{prefix} would be removed: no leftovers");
+    }
+    let mut by_rule: std::collections::BTreeMap<run_worktree::DisposableRule, usize> =
+        std::collections::BTreeMap::new();
+    for (_, rule) in &found.disposable {
+        *by_rule.entry(*rule).or_default() += 1;
+    }
+    let rules: Vec<String> = by_rule
+        .iter()
+        .map(|(rule, count)| format!("{} {count}", rule.label()))
+        .collect();
+    format!(
+        "{prefix} would be removed: {} disposable leftover(s) ({})",
+        found.disposable.len(),
+        rules.join(", ")
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Core logic
 // ---------------------------------------------------------------------------
@@ -325,7 +365,11 @@ pub fn run_gc(config: GcConfig) -> Result<GcReport, String> {
         });
 
         if !config.apply {
-            // Dry-run: classify only.
+            // Dry-run: classify only, and say what cleanup would find, since
+            // a candidate can still be retained for its gitignored files.
+            if let Some(found) = run_worktree::ignored_leftovers(repo, &entry.path, git_bin) {
+                warnings.push(dry_run_leftovers_note(&entry.path, &found));
+            }
             continue;
         }
 

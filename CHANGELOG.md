@@ -7,6 +7,40 @@ All notable changes to Agent Rally Point are documented here.
 
 ## Unreleased
 
+### Added — a repository can name gitignored paths that worktree cleanup may discard
+
+Worktree cleanup (`rally stop`, `rally worktree gc --apply`) retains a merged
+worktree that still holds gitignored files it does not recognise as
+regenerable. A repository can now list its own regenerable paths, such as a
+vendored fetch, in its `.rally/config.json`:
+
+```json
+{ "worktree_cleanup": { "disposable_paths": ["vendor/fetched"] } }
+```
+
+Entries are literal paths relative to the repository root. An entry covers that
+path and everything beneath it. Entries that are empty, absolute, contain `..`,
+`.` or an empty component, lie under `.git`, or carry a glob character are
+ignored and reported in the cleanup warnings. The list is read only from the
+main repository's `.rally/config.json`: never from the user-level config, so one
+machine-wide list cannot widen deletion in every repository, and never from the
+worktree being removed. A listed path reached through a symlink is not
+disposable.
+
+A gitignored path inside a folder that carries a valid `CACHEDIR.TAG` (first
+line `Signature: 8a477f597d28d172789f06886806bc55`, the Cache Directory Tagging
+Specification) is also disposable, except when the tag sits at the worktree
+root.
+
+Both rules apply only to gitignored leftovers of a worktree that is already
+merged and has nothing uncommitted or untracked; tracked files are never
+involved.
+
+`rally worktree gc` without `--apply` now reports, for each candidate, whether
+cleanup would remove it, how many leftovers each rule covers (`build-output`,
+`session-bookkeeping`, `host-cache`, `cachedir-tag`, `configured`), or which
+gitignored paths would retain it.
+
 ## 0.2.9 — 2026-11-03
 
 ### Changed — lifecycle hooks declare their waiting allowance
