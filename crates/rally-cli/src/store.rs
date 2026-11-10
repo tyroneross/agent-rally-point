@@ -17528,6 +17528,78 @@ mod ledger_tests {
         );
     }
 
+    /// The same, through a daemon-style store (warm fact pool), which is the
+    /// only mode that keeps one fact list between requests: two captures with
+    /// no append reuse the very same resolved copy; an append replaces it and
+    /// the list grows in place rather than being copied; and each capture
+    /// counts as exactly one projection.
+    #[test]
+    fn a_warm_store_reuses_one_resolved_copy_between_appends() {
+        let (root, _guard) = unique_root("resolved-facts-warm");
+        let mut store = DirectRoomStore::open_direct_at(root).unwrap();
+        store.install_warm_fact_store().unwrap();
+        let mut claim = make_fact("claim-live", FactKind::Claim, "file:src/a.rs", "owns it");
+        claim.tool = Some("victim:01".to_string());
+        claim.from_session_id = Some("sess:victim".to_string());
+        store.append_fact(&claim).unwrap();
+        let mut gone = make_fact("claim-gone", FactKind::Claim, "file:src/b.rs", "owns it");
+        gone.tool = Some("victim:01".to_string());
+        gone.from_session_id = Some("sess:victim".to_string());
+        store.append_fact(&gone).unwrap();
+        let mut withdrawal = retraction_of("retract-gone", "claim-gone", 0);
+        withdrawal.tool = Some("victim:01".to_string());
+        withdrawal.from_session_id = Some("sess:victim".to_string());
+        store.append_fact(&withdrawal).unwrap();
+
+        history_probe::reset();
+        store.snapshot_cache_capture(false).unwrap();
+        assert_eq!(
+            history_probe::counts().snapshot_folds,
+            1,
+            "one projection per capture"
+        );
+        let facts = store.shared_facts().unwrap();
+        let first = store.resolved_shared_facts(&facts);
+        assert!(
+            !Arc::ptr_eq(&first.facts, &facts),
+            "a retraction exists: a resolved copy"
+        );
+
+        store.snapshot_cache_capture(false).unwrap();
+        let facts_again = store.shared_facts().unwrap();
+        assert!(
+            Arc::ptr_eq(&facts, &facts_again),
+            "no append: the same fact list"
+        );
+        let again = store.resolved_shared_facts(&facts_again);
+        assert!(
+            Arc::ptr_eq(&first.facts, &again.facts),
+            "no append: the same resolved copy"
+        );
+        assert_eq!(history_probe::counts().snapshot_folds, 2);
+
+        // Let go of every outside reference, then append: the store must drop
+        // its resolved copy so the fact list can grow in place.
+        let list_address = Arc::as_ptr(&facts);
+        drop((facts, facts_again, first, again));
+        let mut later = make_fact("claim-later", FactKind::Claim, "file:src/c.rs", "owns it");
+        later.tool = Some("victim:01".to_string());
+        later.from_session_id = Some("sess:victim".to_string());
+        store.append_fact(&later).unwrap();
+        let grown = store.shared_facts().unwrap();
+        assert_eq!(
+            Arc::as_ptr(&grown),
+            list_address,
+            "the list grew in place, not by copying every fact"
+        );
+        let after = store.resolved_shared_facts(&grown);
+        assert!(
+            after.facts.iter().any(|f| f.event_id == "claim-later"),
+            "the appended fact is in the new copy"
+        );
+        assert!(after.facts.iter().all(|f| f.event_id != "claim-gone"));
+    }
+
     /// S9 RED control: an engagement/run read must derive participation from
     /// the selected segment instead of inheriting every repository squad.
     #[test]
