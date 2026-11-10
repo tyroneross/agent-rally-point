@@ -301,49 +301,134 @@ fn owner_stale_for_72_hours_still_retains_an_unmerged_worktree() {
     );
 }
 
+/// The age that releases an owner is only computed when every piece of
+/// evidence agrees the session is gone. Each gate below was a way a LIVE
+/// session could have been released (independent review, 2026-11-10).
 #[test]
-fn stale_for_secs_needs_a_stale_session_and_readable_times() {
-    use rally_cli::worktree_gc::stale_for_secs;
+fn an_owner_is_only_aged_when_every_sign_says_its_session_is_gone() {
+    use rally_cli::worktree_gc::{OwnerSigns, owner_stale_for_secs};
     let now = "2026-11-10T12:00:00Z";
-    // Not stale: never released, whatever its age.
+    let gone = |signs_of_life: &[&str]| OwnerSigns {
+        probe_says_gone: true,
+        probe_is_trusted: true,
+        observed_live: false,
+        process_inside: Some(false),
+        signs_of_life: signs_of_life.iter().map(|s| s.to_string()).collect(),
+    };
+    // Everything agrees: aged from the NEWEST sign of life.
     assert_eq!(
-        stale_for_secs(false, "2026-01-01T00:00:00Z", None, now),
-        None
-    );
-    // Stale: measured from the newest sign of life.
-    assert_eq!(
-        stale_for_secs(true, "2026-11-07T12:00:00Z", None, now),
+        owner_stale_for_secs(&gone(&["2026-11-07T12:00:00Z"]), now),
         Some(72 * 3600)
     );
     assert_eq!(
-        stale_for_secs(
-            true,
-            "2026-11-01T00:00:00Z",
-            Some("2026-11-10T11:00:00Z"),
+        owner_stale_for_secs(
+            &gone(&["2026-11-01T00:00:00Z", "2026-11-10T11:00:00Z"]),
             now
         ),
-        Some(3600)
+        Some(3600),
+        "a fresh presence, commit or ledger write resets the clock"
     );
-    // A presence older than the session start does not move the clock back.
     assert_eq!(
-        stale_for_secs(
-            true,
-            "2026-11-10T10:00:00Z",
-            Some("2026-11-01T00:00:00Z"),
+        owner_stale_for_secs(
+            &gone(&["2026-11-07T12:00:00+00:00", "2026-11-07T03:59:59.250-08:00"]),
             now
         ),
-        Some(2 * 3600)
+        Some(72 * 3600),
+        "offsets and fractional seconds are compared as instants"
     );
-    // Unreadable or future times: unknown, so the owner keeps its worktree.
-    assert_eq!(stale_for_secs(true, "not a time", None, now), None);
+
+    // The backend probe did not say the session is gone.
+    let mut signs = gone(&["2026-01-01T00:00:00Z"]);
+    signs.probe_says_gone = false;
+    assert_eq!(owner_stale_for_secs(&signs, now), None);
+    // The verdict is not from a probe that can be trusted for this session:
+    // a heartbeat-derived stale, or a ptyd session probed through the default
+    // socket instead of the daemon it runs in.
+    let mut signs = gone(&["2026-01-01T00:00:00Z"]);
+    signs.probe_is_trusted = false;
+    assert_eq!(owner_stale_for_secs(&signs, now), None);
+    // An independent observation saw the owner's process alive.
+    let mut signs = gone(&["2026-01-01T00:00:00Z"]);
+    signs.observed_live = true;
+    assert_eq!(owner_stale_for_secs(&signs, now), None);
+    // A process is working inside the worktree, or that could not be checked.
+    let mut signs = gone(&["2026-01-01T00:00:00Z"]);
+    signs.process_inside = Some(true);
+    assert_eq!(owner_stale_for_secs(&signs, now), None);
+    signs.process_inside = None;
     assert_eq!(
-        stale_for_secs(true, "2026-11-11T00:00:00Z", None, now),
+        owner_stale_for_secs(&signs, now),
+        None,
+        "unknown is not 'nobody is there'"
+    );
+
+    // Any unreadable sign of life makes the age unknown: it must never be
+    // dropped, because the remaining, older signs would overstate the age.
+    assert_eq!(
+        owner_stale_for_secs(&gone(&["2026-11-01T00:00:00Z", "not a time"]), now),
+        None
+    );
+    // No sign of life at all, a future one, or an unreadable clock: unknown.
+    assert_eq!(owner_stale_for_secs(&gone(&[]), now), None);
+    assert_eq!(
+        owner_stale_for_secs(&gone(&["2026-11-11T00:00:00Z"]), now),
         None
     );
     assert_eq!(
-        stale_for_secs(true, "2026-11-07T12:00:00Z", None, "garbage"),
+        owner_stale_for_secs(&gone(&["2026-11-07T12:00:00Z"]), "garbage"),
         None
     );
+}
+
+/// A commit, checkout or staged change in the worktree is a sign of life even
+/// when the session posts nothing to the ledger.
+#[test]
+fn worktree_activity_times_report_the_latest_commit_and_git_writes() {
+    if !git_available() {
+        return;
+    }
+    let (repo, _repo_guard) = tmp_dir("stale-owner-activity");
+    init_repo(&repo);
+    let wt = make_rally_worktree(&repo, "claude-activity-01");
+    add_commit_in_worktree(&wt);
+    let times = rally_cli::worktree_gc::worktree_activity_times(&wt, "git");
+    assert!(
+        times.len() >= 2,
+        "commit time and at least one git file time: {times:?}"
+    );
+    let now = chrono::Utc::now();
+    for time in &times {
+        let at = chrono::DateTime::parse_from_rfc3339(time)
+            .unwrap_or_else(|e| panic!("{time} must be RFC 3339: {e}"));
+        let age = now
+            .signed_duration_since(at.with_timezone(&chrono::Utc))
+            .num_seconds();
+        assert!(
+            (0..120).contains(&age),
+            "{time} is {age} s old; the commit was just made"
+        );
+    }
+    assert!(
+        rally_cli::worktree_gc::worktree_activity_times(&repo.join("missing"), "git").is_empty()
+    );
+}
+
+/// The working-directory check sees this very test process.
+#[test]
+fn process_working_directories_include_the_current_process() {
+    let cwds = rally_cli::worktree_gc::process_working_directories()
+        .expect("lsof is available on the hosts rally supports");
+    let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+    assert!(
+        cwds.iter()
+            .any(|cwd| cwd.canonicalize().ok().as_deref() == Some(here.as_path())),
+        "this process's working directory {here:?} must be listed"
+    );
+    assert!(rally_cli::worktree_gc::any_process_inside(&cwds, &here));
+    assert!(!rally_cli::worktree_gc::any_process_inside(
+        &cwds,
+        Path::new("/nonexistent/worktree")
+    ));
 }
 
 #[test]

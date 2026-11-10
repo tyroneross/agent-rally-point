@@ -69,7 +69,7 @@ pub struct ManagedOwner {
     pub tool: String,
     /// `Some(seconds)` when the session's backend is confirmed gone and this
     /// long has passed since its newest sign of life; `None` while it is live
-    /// or its state is unknown. See [`stale_for_secs`].
+    /// or anything about it is uncertain. See [`owner_stale_for_secs`].
     pub stale_for_secs: Option<u64>,
 }
 
@@ -77,26 +77,112 @@ pub struct ManagedOwner {
 /// worktree. A session record with no stop fact otherwise holds it for ever.
 pub const STALE_OWNER_RELEASE_SECS: u64 = 72 * 3600;
 
-/// How long a managed session has been stale: seconds from its newest sign of
-/// life (its session fact, or its tool's newest presence when that is later)
-/// to `now`. `None` when the session is not stale, or when a time cannot be
-/// read or lies in the future — unknown keeps the worktree.
-pub fn stale_for_secs(
-    is_stale: bool,
-    session_started: &str,
-    newest_presence: Option<&str>,
-    now: &str,
-) -> Option<u64> {
-    if !is_stale {
+/// Everything known about whether a managed owner's session is gone. The age
+/// that releases its worktree is computed only when all of it agrees; any
+/// doubt keeps the worktree.
+#[derive(Clone, Debug)]
+pub struct OwnerSigns {
+    /// The backend probe reported the session's pane or process gone.
+    pub probe_says_gone: bool,
+    /// That verdict can be trusted for this session: it came from the backend
+    /// probe itself (not from a lapsed heartbeat), and the probe reached the
+    /// place the session runs (a ptyd session probed through the default
+    /// socket may live in another daemon and read as gone while alive).
+    pub probe_is_trusted: bool,
+    /// The independent observer (`observed_liveness`) saw the owner alive.
+    pub observed_live: bool,
+    /// Whether any process has its working directory inside the worktree.
+    /// `None` when that could not be checked.
+    pub process_inside: Option<bool>,
+    /// RFC 3339 times of every sign of life: the session fact, the tool's
+    /// newest presence and newest ledger write, the worktree's newest commit
+    /// and git writes.
+    pub signs_of_life: Vec<String>,
+}
+
+/// How long a managed owner has been gone: seconds from its newest sign of
+/// life to `now`. `None` unless the trusted probe says gone, nothing saw it
+/// alive, no process is inside its worktree, and every time can be read and
+/// lies in the past. An unreadable sign of life is never skipped: the older
+/// ones left over would overstate the age.
+pub fn owner_stale_for_secs(signs: &OwnerSigns, now: &str) -> Option<u64> {
+    if !signs.probe_says_gone
+        || !signs.probe_is_trusted
+        || signs.observed_live
+        || signs.process_inside != Some(false)
+    {
         return None;
     }
     let parse = |text: &str| chrono::DateTime::parse_from_rfc3339(text).ok();
     let now = parse(now)?;
-    let mut last = parse(session_started)?;
-    if let Some(presence) = newest_presence.and_then(parse) {
-        last = last.max(presence);
+    let mut newest = None;
+    for sign in &signs.signs_of_life {
+        let at = parse(sign)?;
+        newest = Some(newest.map_or(at, |known: chrono::DateTime<_>| known.max(at)));
     }
-    u64::try_from((now - last).num_seconds()).ok()
+    u64::try_from((now - newest?).num_seconds()).ok()
+}
+
+/// Times of the worktree's own activity, as RFC 3339: its newest commit, and
+/// the last write to its git HEAD log and index (a checkout, reset, commit or
+/// staged change). A session that works without posting to the ledger still
+/// moves these. Empty when the worktree cannot be read.
+pub fn worktree_activity_times(worktree: &Path, git_bin: &str) -> Vec<String> {
+    let mut times = Vec::new();
+    let git = |args: &[&str]| {
+        Command::new(git_bin)
+            .arg("-C")
+            .arg(worktree)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .filter(|text| !text.is_empty())
+    };
+    if let Some(commit_time) = git(&["log", "-1", "--format=%cI"]) {
+        times.push(commit_time);
+    }
+    if let Some(git_dir) = git(&["rev-parse", "--absolute-git-dir"]) {
+        for name in ["logs/HEAD", "index"] {
+            let modified = std::fs::metadata(Path::new(&git_dir).join(name))
+                .and_then(|meta| meta.modified())
+                .ok();
+            if let Some(modified) = modified {
+                let at: chrono::DateTime<chrono::Utc> = modified.into();
+                times.push(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            }
+        }
+    }
+    times
+}
+
+/// The working directory of every process visible to this user, from `lsof`.
+/// `None` when it cannot be listed; callers must then assume a worktree may be
+/// occupied.
+pub fn process_working_directories() -> Option<Vec<PathBuf>> {
+    let out = Command::new("lsof")
+        .args(["-a", "-d", "cwd", "-Fn"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    // lsof exits non-zero when some processes cannot be inspected and still
+    // prints the rest; an empty listing is the failure.
+    let cwds: Vec<PathBuf> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix('n'))
+        .map(PathBuf::from)
+        .collect();
+    (!cwds.is_empty()).then_some(cwds)
+}
+
+/// True when any listed working directory is `worktree` or inside it.
+pub fn any_process_inside(cwds: &[PathBuf], worktree: &Path) -> bool {
+    let canonical = worktree
+        .canonicalize()
+        .unwrap_or_else(|_| worktree.to_path_buf());
+    cwds.iter()
+        .any(|cwd| cwd.starts_with(worktree) || cwd.starts_with(&canonical))
 }
 
 /// Configuration for a single GC run.
