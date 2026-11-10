@@ -554,20 +554,49 @@ fn is_regenerable_build_output(worktree: &Path, rel: &str) -> bool {
 /// and the Bookmark plugin's per-session counter file
 /// (`.bookmark/sessions/<id>/state.json`). Every other path under `.rally/`
 /// or `.bookmark/` (snapshots, notes) still retains the worktree.
+///
+/// Two Build Loop hook files are the same kind of bookkeeping: the hook
+/// throttle's empty per-session stamp
+/// (`.build-loop/rally-hook-throttle/<id>.stamp`) and the cached routing
+/// verdict (`.build-loop/routing/last-verdict.json`, rewritten on each prompt;
+/// the prompt it copies is also in the session transcript). Only these exact
+/// paths: other `.build-loop/` content has held notes worth keeping.
 fn is_session_bookkeeping(rel: &str) -> bool {
     let parts: Vec<&str> = rel.split('/').collect();
     let named = |part: &str| !part.is_empty() && part != "." && part != "..";
     match parts.as_slice() {
         [".rally", ".hook-seen", file] => named(file),
         [".bookmark", "sessions", id, "state.json"] => named(id),
+        [".build-loop", "rally-hook-throttle", file] => {
+            file.strip_suffix(".stamp").is_some_and(named)
+        }
+        [".build-loop", "routing", "last-verdict.json"] => true,
         _ => false,
     }
 }
 
-/// True when removing `rel` loses nothing: regenerable build output or
-/// finished-session bookkeeping.
+/// True when `rel` is a file the host or an interpreter recreates on its own:
+/// Finder's `.DS_Store`, or Python bytecode (`*.pyc`, anything inside a
+/// `__pycache__` folder).
+fn is_host_cache(rel: &str) -> bool {
+    let is_dir = rel.ends_with('/');
+    let path = Path::new(rel.trim_end_matches('/'));
+    if path
+        .components()
+        .any(|component| component.as_os_str() == OsStr::new("__pycache__"))
+    {
+        return true;
+    }
+    if is_dir {
+        return false;
+    }
+    path.file_name() == Some(OsStr::new(".DS_Store")) || path.extension() == Some(OsStr::new("pyc"))
+}
+
+/// True when removing `rel` loses nothing: regenerable build output,
+/// finished-session bookkeeping, or a host cache file.
 fn is_disposable_ignored(worktree: &Path, rel: &str) -> bool {
-    is_regenerable_build_output(worktree, rel) || is_session_bookkeeping(rel)
+    is_regenerable_build_output(worktree, rel) || is_session_bookkeeping(rel) || is_host_cache(rel)
 }
 
 /// True when every ignored path in porcelain `stdout` is disposable, so
@@ -891,6 +920,142 @@ mod tests {
             .output()
             .unwrap();
         assert!(exists.status.success(), "unmerged branch must survive");
+    }
+
+    /// What a finished agent session leaves behind in every worktree on this
+    /// host: Finder metadata, Python bytecode, Rally's hook-throttle stamp and
+    /// Build Loop's cached routing verdict.
+    fn plant_host_caches(wt: &Path) {
+        fs::write(wt.join(".DS_Store"), b"finder").unwrap();
+        fs::create_dir_all(wt.join("docs")).unwrap();
+        fs::write(wt.join("docs/.DS_Store"), b"finder").unwrap();
+        fs::create_dir_all(wt.join("tools/__pycache__")).unwrap();
+        fs::write(wt.join("tools/__pycache__/a.cpython-314.pyc"), b"bytecode").unwrap();
+        fs::write(wt.join("stray.pyc"), b"bytecode").unwrap();
+        fs::create_dir_all(wt.join(".build-loop/rally-hook-throttle")).unwrap();
+        fs::write(wt.join(".build-loop/rally-hook-throttle/s1.stamp"), b"").unwrap();
+        fs::create_dir_all(wt.join(".build-loop/routing")).unwrap();
+        fs::write(
+            wt.join(".build-loop/routing/last-verdict.json"),
+            br#"{"verdict":"build"}"#,
+        )
+        .unwrap();
+    }
+
+    fn cleanup_with_host_cache_ignore(
+        name: &str,
+        setup: impl FnOnce(&Path),
+    ) -> (
+        crate::test_temp_root::TempRoot,
+        CleanupOutcome,
+        ProvisionedWorktree,
+    ) {
+        let repo = tmp_dir(name);
+        init_test_repo(&repo);
+        fs::write(
+            repo.join(".gitignore"),
+            b".DS_Store\n__pycache__/\n*.pyc\n.build-loop/\n",
+        )
+        .unwrap();
+        crate::test_git_fixture::fixture_git(&repo, &["add", ".gitignore"]);
+        crate::test_git_fixture::fixture_git(&repo, &["commit", "-m", "ignore"]);
+        let pw = provision(&repo, &format!("{name}-01"), "git").expect("provision");
+        setup(&pw.path);
+        let outcome = cleanup(&repo, &pw.path, &pw.branch, "git");
+        (repo, outcome, pw)
+    }
+
+    /// Six merged worktrees (2.9 GiB) were retained on 2026-11-10 only because
+    /// of these files; none of them holds anything a session cannot recreate.
+    #[test]
+    fn cleanup_removes_merged_worktree_holding_only_host_caches() {
+        if !git_available() {
+            return;
+        }
+        let (_repo, outcome, pw) =
+            cleanup_with_host_cache_ignore("cleanup-host-caches", plant_host_caches);
+        assert!(
+            outcome.worktree_removed,
+            "Finder metadata, bytecode and hook caches alone must not retain: {:?}",
+            outcome.warnings
+        );
+        assert!(outcome.branch_deleted);
+        assert!(!pw.path.exists());
+    }
+
+    /// Only the two named Build Loop files are disposable. Anything else under
+    /// `.build-loop/` has held notes worth keeping and still retains.
+    #[test]
+    fn cleanup_retains_other_build_loop_state_beside_host_caches() {
+        if !git_available() {
+            return;
+        }
+        let (_repo, outcome, pw) =
+            cleanup_with_host_cache_ignore("cleanup-host-caches-other", |wt| {
+                plant_host_caches(wt);
+                fs::write(wt.join(".build-loop/notes.md"), b"notes").unwrap();
+                fs::write(wt.join(".build-loop/routing/other.json"), b"{}").unwrap();
+                fs::write(wt.join(".build-loop/rally-hook-throttle/readme.txt"), b"x").unwrap();
+                fs::create_dir_all(wt.join(".build-loop/rally-hook-throttle/nested")).unwrap();
+                fs::write(
+                    wt.join(".build-loop/rally-hook-throttle/nested/s.stamp"),
+                    b"",
+                )
+                .unwrap();
+            });
+        assert!(!outcome.worktree_removed);
+        assert_eq!(outcome.reason, "ignored_files");
+        assert!(pw.path.join(".build-loop/notes.md").exists());
+        let warning = outcome.warnings.join("\n");
+        assert!(
+            warning.contains("4 gitignored path(s)")
+                && warning.contains(".build-loop/notes.md")
+                && !warning.contains("last-verdict.json")
+                && !warning.contains(".DS_Store")
+                && !warning.contains(".pyc")
+                && !warning.contains("s1.stamp"),
+            "only the non-disposable paths are listed for review: {warning}"
+        );
+    }
+
+    #[test]
+    fn disposable_ignored_paths_are_exact() {
+        let wt = Path::new("/nonexistent-worktree");
+        for path in [
+            ".DS_Store",
+            "docs/deep/.DS_Store",
+            "tools/__pycache__/",
+            "tools/__pycache__/a.cpython-314.pyc",
+            "a/b/__pycache__/sub/x.txt",
+            "stray.pyc",
+            ".build-loop/rally-hook-throttle/01a1afdd.stamp",
+            ".build-loop/routing/last-verdict.json",
+        ] {
+            assert!(is_disposable_ignored(wt, path), "{path} is disposable");
+        }
+        for path in [
+            ".DS_Store/",
+            ".DS_Store.bak",
+            "__pycache__x/notes.md",
+            "notes.pyc.md",
+            "pyc",
+            ".build-loop/",
+            ".build-loop/notes.md",
+            ".build-loop/routing/",
+            ".build-loop/routing/other.json",
+            ".build-loop/routing/last-verdict.json/x",
+            ".build-loop/rally-hook-throttle/readme.txt",
+            ".build-loop/rally-hook-throttle/nested/s.stamp",
+            ".build-loop/rally-hook-throttle/.stamp/",
+            "sub/.build-loop/routing/last-verdict.json",
+            ".env",
+            "memory/notes.md",
+        ] {
+            assert!(
+                !is_disposable_ignored(wt, path),
+                "{path} must still retain the worktree"
+            );
+        }
     }
 
     #[test]
