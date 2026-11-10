@@ -160,7 +160,13 @@ fn is_ignored(root: &Path, rel: &str) -> bool {
     // developer's own global ignore file (for example `.rally/`) decides the
     // answer, and the same commit passes on one machine and fails on another.
     let out = fixture_git_command(root)
-        .args(["-c", "core.excludesFile=/dev/null", "check-ignore", "-q", rel])
+        .args([
+            "-c",
+            "core.excludesFile=/dev/null",
+            "check-ignore",
+            "-q",
+            rel,
+        ])
         .output()
         .expect("git check-ignore invocation");
     match out.status.code() {
