@@ -199,13 +199,10 @@ pub(crate) fn cleanup_against(
     let mut warnings = Vec::new();
     // Extra disposable paths come from the main repo's own config only: never
     // the user-level config, and never the worktree being removed.
-    let (configured, rejected) = crate::hooks_config::worktree_disposable_paths(repo_root);
+    let (rules, rejected) = configured_rules(repo_root, worktree_path);
     for entry in &rejected {
-        warnings.push(format!(
-            "rally: ignored worktree_cleanup.disposable_paths entry {entry:?}: it must be a repo-relative path with no globs, no '..' and not under .git"
-        ));
+        warnings.push(rejected_entry_note(entry));
     }
-    let rules = DisposableRules { configured };
 
     // A missing directory may still be registered as a prunable Git worktree.
     // Implicit cleanup never claims it was removed or deletes its branch.
@@ -637,7 +634,16 @@ pub(crate) struct DisposableRules {
 /// paths, so a glob would silently match nothing or the wrong thing).
 pub(crate) fn valid_disposable_entry(entry: &str) -> Option<String> {
     let entry = entry.trim().trim_end_matches('/');
-    if entry.is_empty() || entry.starts_with('/') || entry.contains(['*', '?', '[', '\\']) {
+    if entry.is_empty() || entry.starts_with('/') || entry.contains(['*', '?', '[', '\\', '"']) {
+        return None;
+    }
+    // git quotes a path holding whitespace, a control character or a
+    // non-ASCII character in its status output, so such an entry could never
+    // match: refuse it loudly instead of accepting a rule that does nothing.
+    if entry
+        .chars()
+        .any(|c| !c.is_ascii() || c.is_ascii_whitespace() || c.is_ascii_control())
+    {
         return None;
     }
     let parts: Vec<&str> = entry.split('/').collect();
@@ -647,10 +653,63 @@ pub(crate) fn valid_disposable_entry(entry: &str) -> Option<String> {
     {
         return None;
     }
-    if parts[0] == ".git" {
+    // Never the repository itself, and never the folders where agents keep
+    // notes and session state: those are covered only by the exact built-in
+    // bookkeeping rules.
+    if PROTECTED_FIRST_COMPONENTS.contains(&parts[0]) {
         return None;
     }
     Some(parts.join("/"))
+}
+
+/// First path components a configured entry may never name.
+const PROTECTED_FIRST_COMPONENTS: &[&str] = &[".git", ".rally", ".bookmark", ".build-loop"];
+
+/// The repo's configured disposable paths for removing `worktree_path`, and
+/// the entries rejected as malformed. The list is honoured only when
+/// `repo_root` is a different checkout from the worktree being removed: a
+/// caller that could not resolve the main repository must not let the worktree
+/// authorise its own deletion.
+fn configured_rules(repo_root: &Path, worktree_path: &Path) -> (DisposableRules, Vec<String>) {
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if canonical(repo_root).starts_with(canonical(worktree_path)) {
+        return (DisposableRules::default(), Vec::new());
+    }
+    let (configured, rejected) = crate::hooks_config::worktree_disposable_paths(repo_root);
+    (DisposableRules { configured }, rejected)
+}
+
+pub(crate) fn rejected_entry_note(entry: &str) -> String {
+    format!(
+        "rally: ignored worktree_cleanup.disposable_paths entry {entry:?}: it must be a plain ASCII path relative to the repository, with no spaces, globs or '..', and not under .git, .rally, .bookmark or .build-loop"
+    )
+}
+
+/// True when `rel` is, or lies inside, a nested git repository in the
+/// worktree. A nested clone can hold commits and stashes that exist nowhere
+/// else, so neither a configured path nor a cache tag makes it disposable.
+fn is_in_nested_repository(worktree: &Path, rel: &str) -> bool {
+    let mut path = worktree.to_path_buf();
+    for component in Path::new(rel.trim_end_matches('/')).components() {
+        path.push(component.as_os_str());
+        if std::fs::symlink_metadata(path.join(".git")).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reads only the signature's length: a tag file can be any size.
+fn starts_with_cachedir_signature(tag: &Path) -> bool {
+    use std::io::Read;
+    let mut head = Vec::with_capacity(CACHEDIR_TAG_SIGNATURE.len());
+    std::fs::File::open(tag)
+        .and_then(|file| {
+            file.take(CACHEDIR_TAG_SIGNATURE.len() as u64)
+                .read_to_end(&mut head)
+        })
+        .is_ok()
+        && head == CACHEDIR_TAG_SIGNATURE
 }
 
 /// True when `rel` or any folder above it (inside the worktree) is a symlink.
@@ -698,9 +757,7 @@ fn is_in_tagged_cache_dir(worktree: &Path, rel: &str) -> bool {
             let tag = worktree.join(dir).join("CACHEDIR.TAG");
             let plain_file =
                 std::fs::symlink_metadata(&tag).is_ok_and(|meta| meta.file_type().is_file());
-            if plain_file
-                && std::fs::read(&tag).is_ok_and(|bytes| bytes.starts_with(CACHEDIR_TAG_SIGNATURE))
-            {
+            if plain_file && starts_with_cachedir_signature(&tag) {
                 return true;
             }
         }
@@ -722,6 +779,8 @@ pub(crate) fn disposable_rule(
         Some(DisposableRule::SessionBookkeeping)
     } else if is_host_cache(rel) {
         Some(DisposableRule::HostCache)
+    } else if is_in_nested_repository(worktree, rel) {
+        None
     } else if is_in_tagged_cache_dir(worktree, rel) {
         Some(DisposableRule::CacheDirTag)
     } else if is_configured_disposable(worktree, rel, rules) {
@@ -751,6 +810,8 @@ pub(crate) struct IgnoredLeftovers {
     pub(crate) dirty: bool,
     pub(crate) disposable: Vec<(String, DisposableRule)>,
     pub(crate) retained: Vec<String>,
+    /// Configured entries that were ignored as malformed.
+    pub(crate) rejected_entries: Vec<String>,
 }
 
 /// `None` when git cannot report the worktree's status.
@@ -759,8 +820,7 @@ pub(crate) fn ignored_leftovers(
     worktree_path: &Path,
     git_bin: &str,
 ) -> Option<IgnoredLeftovers> {
-    let (configured, _) = crate::hooks_config::worktree_disposable_paths(repo_root);
-    let rules = DisposableRules { configured };
+    let (rules, rejected) = configured_rules(repo_root, worktree_path);
     let out = Command::new(git_bin)
         .arg("-C")
         .arg(worktree_path)
@@ -777,6 +837,7 @@ pub(crate) fn ignored_leftovers(
         dirty: false,
         disposable: Vec::new(),
         retained: Vec::new(),
+        rejected_entries: rejected,
     };
     for line in String::from_utf8_lossy(&out.stdout)
         .lines()
@@ -1310,6 +1371,22 @@ mod tests {
             ("vendor/*", None),
             ("vendor/z?d", None),
             ("vendor/[a-z]", None),
+            // Literal names that only look odd are fine.
+            ("...", Some("...")),
+            ("a/..b", Some("a/..b")),
+            ("-x", Some("-x")),
+            // Folders where agents keep notes and session state.
+            (".rally", None),
+            (".rally/notes", None),
+            (".bookmark", None),
+            (".bookmark/snapshots", None),
+            (".build-loop", None),
+            (".build-loop/routing", None),
+            // git would quote these, so they could never match.
+            ("my folder/cache", None),
+            ("caf\u{e9}/cache", None),
+            ("a\"b", None),
+            ("tab\tname", None),
         ] {
             assert_eq!(
                 valid_disposable_entry(entry).as_deref(),
@@ -1402,6 +1479,50 @@ mod tests {
         );
     }
 
+    /// A nested clone can hold commits that exist nowhere else: neither a
+    /// configured path nor a cache tag makes it disposable.
+    #[test]
+    fn a_nested_repository_is_never_disposable() {
+        if !git_available() {
+            return;
+        }
+        let (_repo, outcome, pw) = cleanup_with(
+            "cleanup-nested-repo",
+            ".rally/\nvendor/\n",
+            Some(VENDOR_CONFIG),
+            |_| {},
+            |wt| {
+                fs::create_dir_all(wt.join("vendor/zed")).unwrap();
+                init_test_repo(&wt.join("vendor/zed"));
+                fs::write(
+                    wt.join("vendor/zed/CACHEDIR.TAG"),
+                    "Signature: 8a477f597d28d172789f06886806bc55\n",
+                )
+                .unwrap();
+            },
+        );
+        assert!(!outcome.worktree_removed, "{:?}", outcome.warnings);
+        assert_eq!(outcome.reason, "ignored_files");
+        assert!(pw.path.join("vendor/zed/.git").exists());
+    }
+
+    /// The configured list comes from the main repository. A caller that
+    /// passes the worktree itself as the repository gets no configured rules.
+    #[test]
+    fn a_worktree_cannot_authorise_its_own_deletion() {
+        let worktree = tmp_dir("cleanup-self-config");
+        fs::create_dir_all(worktree.join(".rally")).unwrap();
+        fs::write(worktree.join(".rally/config.json"), VENDOR_CONFIG).unwrap();
+        let (rules, rejected) = configured_rules(&worktree, &worktree);
+        assert!(rules.configured.is_empty() && rejected.is_empty());
+        let (rules, _) = configured_rules(&worktree.join(".rally"), &worktree);
+        assert!(rules.configured.is_empty());
+        // The same file read as a separate main repository is honoured.
+        let other = tmp_dir("cleanup-self-config-wt");
+        let (rules, _) = configured_rules(&worktree, &other);
+        assert_eq!(rules.configured, vec!["vendor/zed"]);
+    }
+
     /// Only gitignored leftovers are ever disposable. A tracked file under a
     /// listed path that has uncommitted changes keeps the worktree.
     #[test]
@@ -1469,6 +1590,67 @@ mod tests {
         );
         assert!(!outcome.worktree_removed);
         assert_eq!(outcome.reason, "ignored_files");
+
+        // Only a plain file counts as a tag: a symlink to a valid tag does not.
+        let outside = tmp_dir("cleanup-cachedir-outside");
+        fs::write(outside.join("real-tag"), tag).unwrap();
+        let link_to = outside.join("real-tag");
+        let (_repo, outcome, _pw) = cleanup_with(
+            "cleanup-cachedir-symlink-tag",
+            ".rally/\n.pytest_cache/\n",
+            None,
+            |_| {},
+            move |wt| {
+                fs::create_dir_all(wt.join(".pytest_cache")).unwrap();
+                fs::write(wt.join(".pytest_cache/data"), b"x").unwrap();
+                std::os::unix::fs::symlink(&link_to, wt.join(".pytest_cache/CACHEDIR.TAG"))
+                    .unwrap();
+            },
+        );
+        assert!(!outcome.worktree_removed, "a symlinked tag is not a tag");
+
+        // A folder named like the tag does not count either.
+        let (_repo, outcome, _pw) = cleanup_with(
+            "cleanup-cachedir-dir-tag",
+            ".rally/\n.pytest_cache/\n",
+            None,
+            |_| {},
+            |wt| {
+                fs::create_dir_all(wt.join(".pytest_cache/CACHEDIR.TAG")).unwrap();
+                fs::write(wt.join(".pytest_cache/data"), b"x").unwrap();
+            },
+        );
+        assert!(!outcome.worktree_removed, "a folder is not a tag");
+
+        // A large tag file is accepted from its first bytes alone.
+        let (_repo, outcome, _pw) = cleanup_with(
+            "cleanup-cachedir-large-tag",
+            ".rally/\n.pytest_cache/\n",
+            None,
+            |_| {},
+            |wt| {
+                fs::create_dir_all(wt.join(".pytest_cache")).unwrap();
+                let mut body = tag.as_bytes().to_vec();
+                body.resize(4 * 1024 * 1024, b'#');
+                fs::write(wt.join(".pytest_cache/CACHEDIR.TAG"), body).unwrap();
+                fs::write(wt.join(".pytest_cache/data"), b"x").unwrap();
+            },
+        );
+        assert!(outcome.worktree_removed, "{:?}", outcome.warnings);
+
+        // A tag in a folder covers everything beneath it, as the convention says.
+        let (_repo, outcome, _pw) = cleanup_with(
+            "cleanup-cachedir-deep",
+            ".rally/\ncache/\n",
+            None,
+            |_| {},
+            |wt| {
+                fs::create_dir_all(wt.join("cache/a/b/c")).unwrap();
+                fs::write(wt.join("cache/CACHEDIR.TAG"), tag).unwrap();
+                fs::write(wt.join("cache/a/b/c/blob"), b"x").unwrap();
+            },
+        );
+        assert!(outcome.worktree_removed, "{:?}", outcome.warnings);
 
         // A tag at the worktree root must not make every ignored file disposable.
         let (_repo, outcome, pw) = cleanup_with(

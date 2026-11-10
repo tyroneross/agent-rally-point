@@ -20,8 +20,10 @@ vendored fetch, in its `.rally/config.json`:
 
 Entries are literal paths relative to the repository root. An entry covers that
 path and everything beneath it. Entries that are empty, absolute, contain `..`,
-`.` or an empty component, lie under `.git`, or carry a glob character are
-ignored and reported in the cleanup warnings. The list is read only from the
+`.` or an empty component, lie under `.git`, `.rally`, `.bookmark` or
+`.build-loop`, or carry a glob, quote, space or non-ASCII character are ignored
+and reported in the cleanup warnings and in the `gc` dry run. A nested git
+repository is never disposable, whether listed or tagged. The list is read only from the
 main repository's `.rally/config.json`: never from the user-level config, so one
 machine-wide list cannot widen deletion in every repository, and never from the
 worktree being removed. A listed path reached through a symlink is not

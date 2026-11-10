@@ -368,6 +368,12 @@ pub fn run_gc(config: GcConfig) -> Result<GcReport, String> {
             // Dry-run: classify only, and say what cleanup would find, since
             // a candidate can still be retained for its gitignored files.
             if let Some(found) = run_worktree::ignored_leftovers(repo, &entry.path, git_bin) {
+                for rejected in &found.rejected_entries {
+                    let note = run_worktree::rejected_entry_note(rejected);
+                    if !warnings.contains(&note) {
+                        warnings.push(note);
+                    }
+                }
                 warnings.push(dry_run_leftovers_note(&entry.path, &found));
             }
             continue;

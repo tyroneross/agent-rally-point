@@ -222,7 +222,7 @@ fn dry_run_names_the_rule_for_each_leftover_and_says_what_would_be_retained() {
     fs::create_dir_all(repo.join(".rally")).unwrap();
     fs::write(
         repo.join(".rally/config.json"),
-        r#"{"worktree_cleanup": {"disposable_paths": ["vendor/zed"]}}"#,
+        r#"{"worktree_cleanup": {"disposable_paths": ["vendor/zed", ".bookmark", "my folder"]}}"#,
     )
     .unwrap();
     let merged_worktree = |session_id: &str| {
@@ -282,6 +282,15 @@ fn dry_run_names_the_rule_for_each_leftover_and_says_what_would_be_retained() {
         "{}",
         note(&dirty)
     );
+    // A rejected entry is reported once, before anything is removed.
+    for entry in ["\".bookmark\"", "\"my folder\""] {
+        let hits = report
+            .warnings
+            .iter()
+            .filter(|line| line.contains("ignored worktree_cleanup") && line.contains(entry))
+            .count();
+        assert_eq!(hits, 1, "{entry}: {:?}", report.warnings);
+    }
     assert!(
         clean.exists() && kept.exists() && dirty.exists(),
         "a dry run removes nothing"
