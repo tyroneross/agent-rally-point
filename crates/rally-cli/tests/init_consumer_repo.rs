@@ -156,8 +156,11 @@ fn markdown_links(block: &str) -> Vec<(String, String)> {
 /// exist. That is what lets these tests name artifacts (`rallyd.sock`, a
 /// crash-scratch tempfile) that only a running daemon or a crash produces.
 fn is_ignored(root: &Path, rel: &str) -> bool {
+    // Judge only the rules `rally init` wrote. Without this, a rule in the
+    // developer's own global ignore file (for example `.rally/`) decides the
+    // answer, and the same commit passes on one machine and fails on another.
     let out = fixture_git_command(root)
-        .args(["check-ignore", "-q", rel])
+        .args(["-c", "core.excludesFile=/dev/null", "check-ignore", "-q", rel])
         .output()
         .expect("git check-ignore invocation");
     match out.status.code() {
