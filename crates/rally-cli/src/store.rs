@@ -1937,6 +1937,8 @@ pub(crate) struct CallerProjection {
     pub(crate) overdue_handoffs_total: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) open_queue_revalidate_total: Option<usize>,
+    #[serde(skip)]
+    pub(crate) inbox_probe: Option<crate::open_queue::FsSignals>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize)]
@@ -2742,6 +2744,14 @@ pub(crate) fn snapshot_to_wire_value(
     if let Value::Object(map) = &mut value {
         map.insert(WIRE_INTERNALS_KEY.to_string(), internals);
     }
+    if let Some(probe) = snapshot
+        .caller_projection
+        .as_ref()
+        .and_then(|p| p.inbox_probe.as_ref())
+        && let Value::Object(map) = &mut value
+    {
+        map.insert("__inbox_probe".into(), serde_json::to_value(probe)?);
+    }
     Ok(value)
 }
 
@@ -2761,9 +2771,16 @@ pub(crate) fn snapshot_from_wire_value(
             .transpose()?,
         _ => None,
     };
+    let probe = value
+        .as_object_mut()
+        .and_then(|map| map.remove("__inbox_probe"))
+        .and_then(|probe| serde_json::from_value(probe).ok());
     let mut snapshot: RoomSnapshot = serde_json::from_value(value)?;
     if let Some(internals) = internals {
         snapshot.restore_internals(internals);
+    }
+    if let Some(projection) = &mut snapshot.caller_projection {
+        projection.inbox_probe = probe;
     }
     Ok(snapshot)
 }
@@ -2814,6 +2831,8 @@ impl RoomSnapshot {
         request: Option<&rally_protocol::store_wire::CallerProjectionRequest>,
         root: Option<&Path>,
     ) -> Result<Self> {
+        let probe_inputs = (root.is_some() && request.is_some_and(|r| r.reuse_inbox_probe))
+            .then(|| crate::open_queue::probe_inputs(&self, tool));
         let fs = root
             .map(|root| crate::open_queue::probe_fs(&self, tool, root))
             .unwrap_or_default();
@@ -2904,7 +2923,19 @@ impl RoomSnapshot {
         self.open_obligations_total = total;
         self.open_obligations_handoffs = handoffs;
         self.open_obligations_artifacts = artifacts;
-        self.bound_for_caller_sized(tool, sizes)
+        let (mut bounded, reply_bytes) = self.bound_for_caller_sized(tool, sizes)?;
+        if let Some(inputs) = probe_inputs
+            && inputs == crate::open_queue::probe_inputs(&bounded, tool)
+            && serde_json::to_vec(&fs).is_ok_and(|bytes| {
+                bytes.len() <= 16 * 1024
+                    && reply_bytes + bytes.len() + r#","__inbox_probe":"#.len()
+                        <= MAX_CALLER_REPLY_BYTES
+            })
+            && let Some(projection) = &mut bounded.caller_projection
+        {
+            projection.inbox_probe = Some(fs);
+        }
+        Ok(bounded)
     }
 
     /// A maximal peer payload must still expose an answerable id. Full text remains in locate.
@@ -3151,9 +3182,14 @@ impl RoomSnapshot {
     pub(crate) fn bound_for_caller(self, tool: &str) -> Result<Self> {
         let sizes = CallerRowSizes::new(&self);
         self.bound_for_caller_sized(tool, sizes)
+            .map(|(snapshot, _)| snapshot)
     }
 
-    fn bound_for_caller_sized(mut self, tool: &str, mut sizes: CallerRowSizes) -> Result<Self> {
+    fn bound_for_caller_sized(
+        mut self,
+        tool: &str,
+        mut sizes: CallerRowSizes,
+    ) -> Result<(Self, usize)> {
         if self.caller_projection.is_none() {
             self.compact_addressed_rows(tool, &mut sizes);
             self.page_addressed(
@@ -3166,10 +3202,10 @@ impl RoomSnapshot {
         let mut budgets = CallerBudgets::DEFAULT;
         loop {
             self = self.project_for_caller(tool, budgets, &sizes)?;
-            if cached_caller_reply_bytes(&mut self, &sizes)
-                .is_some_and(|bytes| bytes <= MAX_CALLER_REPLY_BYTES)
+            if let Some(bytes) = cached_caller_reply_bytes(&mut self, &sizes)
+                && bytes <= MAX_CALLER_REPLY_BYTES
             {
-                return Ok(self);
+                return Ok((self, bytes));
             }
             if !budgets.shrink() {
                 return Err(self.over_budget_after_trimming(tool));

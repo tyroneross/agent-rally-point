@@ -5586,6 +5586,7 @@ fn command_inbox(args: cli::InboxArgs) -> Result<Output> {
     let row_limit = args.limit.max(1) as usize;
     let request = rally_protocol::store_wire::CallerProjectionRequest {
         before: args.before,
+        reuse_inbox_probe: true,
         ..Default::default()
     };
     let item_limit = args.limit.max(0) as usize;
@@ -5667,9 +5668,19 @@ fn inbox_for(
     stale_wait_secs: i64,
     repo_root: &Path,
 ) -> InboxResult {
-    let fs = crate::open_queue::probe_fs(snapshot, tool, repo_root);
+    let fresh;
+    let fs = if let Some(probe) = snapshot
+        .caller_projection
+        .as_ref()
+        .and_then(|p| p.inbox_probe.as_ref())
+    {
+        probe
+    } else {
+        fresh = crate::open_queue::probe_fs(snapshot, tool, repo_root);
+        &fresh
+    };
     let open_queue =
-        crate::open_queue::open_queue_items(snapshot, tool, &fs, chrono::Utc::now().timestamp());
+        crate::open_queue::open_queue_items(snapshot, tool, fs, chrono::Utc::now().timestamp());
     build_inbox(snapshot, tool, item_limit, stale_wait_secs, open_queue)
 }
 
