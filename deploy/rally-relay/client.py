@@ -26,7 +26,7 @@ def request(action, body):
     if addr.scheme != "https" and not (addr.scheme == "http" and addr.hostname in {"localhost", "127.0.0.1", "::1"}):
         raise ValueError("use HTTPS for remote relays")
     room = quote(os.environ["RALLY_ROOM"], safe=":")
-    headers = {"Authorization": "Bearer " + os.environ["RALLY_RELAY_TOKEN"], "Content-Type": "application/json"}
+    headers = {"User-Agent": "Rally-Relay/1.0", "Authorization": "Bearer " + os.environ["RALLY_RELAY_TOKEN"], "Content-Type": "application/json"}
     req = urllib.request.Request(f"{base}/rooms/{room}/{action}", json.dumps(body).encode(), headers)
     with urllib.request.build_opener(NoRedirect).open(req, timeout=20) as response:
         return json.load(response)

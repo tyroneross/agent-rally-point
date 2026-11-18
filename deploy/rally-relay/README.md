@@ -55,3 +55,5 @@ python3 client.py status nightly-123
 ```
 
 The verification handler checks out the requested commit in a temporary clone and runs Git's whitespace/error check. The worker returns its exit code and the first 2,000 output bytes. Replace the handler with a locally configured executable to support another job. A crash after execution starts and before the result reaches the journal leaves the run pending for manual inspection. Keep each journal with its worker. Relay credentials, repository access, and handler privileges are configured independently.
+
+The included Dockerfile runs the public Rally repository verifier as a persistent cloud worker. Mount a writable volume at `/data` to retain execution receipts across redeploys. Supply the relay URL, room and verifier credential at runtime. The worker needs only outbound network access. Each running instance polls once every ten seconds.
