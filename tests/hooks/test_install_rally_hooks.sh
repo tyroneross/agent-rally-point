@@ -386,6 +386,7 @@ shim="$H/.codex/rally-hook.sh"
 bak="$H/.codex/rally-hook.sh.bak"
 if [ "$rc" = "0" ] \
    && [ -f "$shim" ] \
+   && grep -qx "export RALLY_HOOK_SOURCE=global" "$shim" \
    && grep -q "rally-coordination-hook.sh" "$shim" \
    && [ -f "$bak" ] \
    && [ "$(cat "$bak")" = "$old_content" ]; then

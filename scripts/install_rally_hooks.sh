@@ -358,8 +358,8 @@ if [ "$REPOINT_CODEX" = "1" ]; then
     SHIM_CONTENT="#!/usr/bin/env bash
 # Auto-installed by $REPO_ROOT/scripts/install_rally_hooks.sh
 # Delegates to the version-controlled hook so it cannot desync from the CLI.
-exec \"$HOOK_PATH\" \"\$@\"
-"
+export RALLY_HOOK_SOURCE=global
+exec \"$HOOK_PATH\" \"\$@\""
     EXISTING=""
     [ -f "$CODEX_HOOK" ] && EXISTING="$(cat "$CODEX_HOOK")"
     if [ "$EXISTING" != "$SHIM_CONTENT" ]; then
@@ -373,7 +373,7 @@ exec \"$HOOK_PATH\" \"\$@\"
           cp "$CODEX_HOOK" "${CODEX_HOOK}.bak"
           say "    backed up existing codex hook to ${CODEX_HOOK}.bak"
         fi
-        printf '%s' "$SHIM_CONTENT" > "$CODEX_HOOK"
+        printf '%s\n' "$SHIM_CONTENT" > "$CODEX_HOOK"
         chmod +x "$CODEX_HOOK"
       fi
     else
