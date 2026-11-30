@@ -745,6 +745,7 @@ branch refs/heads/rally/codex-bar-01
             "codex"
         );
         assert_eq!(derive_owner_prefix("rally/gemini-foo-01"), "gemini");
+        assert_eq!(derive_owner_prefix("rally/agy-foo-01"), "agy");
     }
 
     #[test]

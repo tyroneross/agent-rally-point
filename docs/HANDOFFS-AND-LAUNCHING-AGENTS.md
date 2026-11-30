@@ -10,7 +10,7 @@ Terminal redesign).
 ```bash
 cd <repo>                                   # rally is repo-local — cwd must be the repo
 rally run codex --name <label> --task "<bounded prompt>"  # exits when done
-rally run <claude|codex|opencode|gemini> --name <label>   # persistent TUI
+rally run <claude|codex|opencode|gemini|agy> --name <label>   # persistent TUI
 rally inject <session> --text "<prompt>"    # deliver and submit the first instruction
 rally capture <session> --lines 30          # snapshot what it's doing
 rally attach <session>                      # watch live  ·  rally stop <session> to halt
@@ -55,7 +55,7 @@ prove queue consumption, but cannot establish which unobserved transport ran.
 
 ## 1. Launching a managed agent
 
-`rally run <claude|codex|opencode|gemini> [--name <label>] [--task <prompt>] [--resource task:<work-context>] [--backend tmux|cmux] [--dry-run] [--json]`
+`rally run <claude|codex|opencode|gemini|agy> [--name <label>] [--task <prompt>] [--resource task:<work-context>] [--backend tmux|cmux] [--dry-run] [--json]`
 
 - **Always `--dry-run --json` first** to see the exact `tmux new-session …` command and the resolved `session_id` / `target` / `tool` before spawning.
 - Pass `--resource task:<stable-work-context-id>` when only one harness may own

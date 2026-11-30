@@ -150,6 +150,7 @@ Use a stable id that names the runtime and, when needed, the lane:
 | Claude Code | `claude_code` or `claude_code:<lane>` |
 | Codex CLI | `codex` or `codex:<lane>` |
 | Gemini CLI | `gemini` or `gemini:<lane>` |
+| Antigravity CLI | `agy` or `agy:<lane>` |
 | OpenCode | `opencode` or `opencode:<lane>` |
 | Cursor agent | `cursor` or `cursor:<lane>` |
 | Qwen-based CLI | `qwen` or `qwen:<lane>` |
@@ -177,6 +178,7 @@ rally run claude --name <lane> --json
 rally run codex --name <lane> --task "<bounded assignment>" --json
 rally run opencode --name <lane> --json
 rally run gemini --name <lane> --json
+rally run agy --name <lane> --json
 ```
 
 Add `--resource task:<stable-work-context-id>` when the lane opens a context

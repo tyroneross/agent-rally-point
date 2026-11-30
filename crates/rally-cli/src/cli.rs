@@ -852,7 +852,7 @@ pub(crate) struct AdoptArgs {
     pub(crate) cmux: Option<String>,
     /// Optional `--tool` identity. Defaults to `<agent>:adopted-<n>`.
     pub(crate) tool: Option<String>,
-    /// Agent name (claude|codex|opencode|gemini). Defaults to `claude`.
+    /// Agent name (claude|codex|opencode|gemini|agy). Defaults to `claude`.
     pub(crate) agent: Option<String>,
     /// Backend hint (tmux|cmux). Auto-inferred from --tmux/--cmux when omitted.
     pub(crate) backend: Option<Backend>,

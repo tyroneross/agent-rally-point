@@ -79,6 +79,12 @@ impl AgentSpec {
                 command: "gemini".into(),
                 command_override: None,
             }),
+            "agy" | "antigravity" => Ok(Self {
+                agent: "agy".into(),
+                tool: "agy".into(),
+                command: "agy".into(),
+                command_override: None,
+            }),
             other
                 if !other.is_empty()
                     && other.len() <= 128
@@ -2867,6 +2873,14 @@ mod tests {
 
         let claude = super::AgentSpec::from_name("claude").unwrap();
         assert!(claude.task_command_line(result).is_err());
+
+        for alias in ["agy", "antigravity"] {
+            let agy = super::AgentSpec::from_name(alias).unwrap();
+            assert_eq!(agy.agent, "agy");
+            assert_eq!(agy.tool, "agy");
+            assert_eq!(agy.command_line("worker"), vec!["agy"]);
+            assert!(agy.task_command_line(result).is_err());
+        }
     }
 
     #[test]
