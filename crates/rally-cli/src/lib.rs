@@ -2900,17 +2900,67 @@ fn command_worktree_gc(args: WorktreeGcArgs) -> Result<Output> {
         .unwrap_or_default();
 
     let managed_owners = room_result.as_ref().ok().and_then(|room| {
-        active_session_views(room, bins.clone()).ok().map(|views| {
-            views
+        // Every fact, not the narrow session view: any ledger write by the
+        // owner's tool is a sign of life, and the observer reads its stamps.
+        let all_facts = room.facts().ok()?;
+        // Newest write per tool, compared as instants. An unreadable time is
+        // kept as it is, so the age below comes out unknown instead of old.
+        let mut newest_authored: BTreeMap<String, String> = BTreeMap::new();
+        let instant = |text: &str| chrono::DateTime::parse_from_rfc3339(text).ok();
+        for fact in all_facts.iter().filter(|f| !store::is_system_authored(f)) {
+            let Some(tool) = &fact.tool else { continue };
+            let replace = match newest_authored.get(tool) {
+                None => true,
+                Some(known) => match (instant(known), instant(&fact.created_at)) {
+                    (Some(known), Some(new)) => new > known,
+                    // Keep an unreadable time once seen; adopt a new one.
+                    (None, _) => false,
+                    (Some(_), None) => true,
+                },
+            };
+            if replace {
+                newest_authored.insert(tool.clone(), fact.created_at.clone());
+            }
+        }
+        let observed = observed_liveness::observe_sessions(&repo, &all_facts);
+        let process_cwds = worktree_gc::process_working_directories();
+        let now = now_string();
+        let session_facts = room.session_view_facts().ok()?;
+        Some(
+            active_session_views_from_facts(session_facts, bins.clone())
                 .into_iter()
-                .map(|(_, view)| worktree_gc::ManagedOwner {
-                    worktree_path: view.session.worktree_path,
-                    branch: view.session.branch,
-                    session_id: view.session.session_id,
-                    tool: view.session.tool,
+                .map(|(fact, view)| {
+                    let mut signs_of_life = vec![fact.created_at.clone()];
+                    signs_of_life.extend(newest_authored.get(&view.session.tool).cloned());
+                    if let Some(path) = &view.session.worktree_path {
+                        signs_of_life.extend(worktree_gc::worktree_activity_times(path, "git"));
+                    }
+                    let signs = worktree_gc::OwnerSigns {
+                        probe_says_gone: matches!(view.liveness, SessionLiveness::Stale),
+                        // A ptyd session is probed here through the default
+                        // socket, which may not be the daemon it runs in.
+                        probe_is_trusted: view.liveness_source == "backend_probe"
+                            && view.session.backend != "ptyd",
+                        observed_live: observed.for_claim(Some(&view.session.tool), None)
+                            == observed_liveness::ObservedLiveness::Live,
+                        process_inside: match (&process_cwds, &view.session.worktree_path) {
+                            (Some(cwds), Some(path)) => {
+                                Some(worktree_gc::any_process_inside(cwds, path))
+                            }
+                            _ => None,
+                        },
+                        signs_of_life,
+                    };
+                    worktree_gc::ManagedOwner {
+                        stale_for_secs: worktree_gc::owner_stale_for_secs(&signs, &now),
+                        worktree_path: view.session.worktree_path,
+                        branch: view.session.branch,
+                        session_id: view.session.session_id,
+                        tool: view.session.tool,
+                    }
                 })
-                .collect()
-        })
+                .collect(),
+        )
     });
 
     let config = worktree_gc::GcConfig {

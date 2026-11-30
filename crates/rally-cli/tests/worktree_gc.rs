@@ -187,6 +187,7 @@ fn merged_worktree_with_exact_active_owner_is_retained() {
             branch: Some(format!("rally/{session_id}")),
             session_id: session_id.to_string(),
             tool: "codex:exact".to_string(),
+            stale_for_secs: None,
         }]),
         git_bin: "git".to_string(),
         backend_liveness_probe: None,
@@ -200,6 +201,234 @@ fn merged_worktree_with_exact_active_owner_is_retained() {
             .iter()
             .any(|row| row.worktree_path == wt && row.reason.contains(session_id))
     );
+}
+
+fn gc_with_owner_stale_for(
+    label: &str,
+    merged: bool,
+    stale_for_secs: Option<u64>,
+) -> (PathBuf, rally_cli::worktree_gc::GcReport, TempRoot) {
+    let (repo, repo_guard) = tmp_dir(label);
+    init_repo(&repo);
+    let session_id = "claude-stale-01";
+    let wt = make_rally_worktree(&repo, session_id);
+    add_commit_in_worktree(&wt);
+    if merged {
+        merge_branch_into_main(&repo, &format!("rally/{session_id}"));
+    }
+    let report = rally_cli::worktree_gc::run_gc(rally_cli::worktree_gc::GcConfig {
+        repo_root: repo.clone(),
+        apply: false,
+        ttl_secs: 3600,
+        now_ts: None,
+        presence_facts: vec![],
+        managed_owners: Some(vec![rally_cli::worktree_gc::ManagedOwner {
+            worktree_path: Some(wt.clone()),
+            branch: Some(format!("rally/{session_id}")),
+            session_id: session_id.to_string(),
+            tool: "claude_code:stale".to_string(),
+            stale_for_secs,
+        }]),
+        git_bin: "git".to_string(),
+        backend_liveness_probe: None,
+    })
+    .unwrap();
+    (wt, report, repo_guard)
+}
+
+/// A managed-session record with no stop fact used to hold its worktree for
+/// ever, even after the session's backend was gone (three worktrees, 7.5 GiB,
+/// held by owners last seen 1 to 7 days earlier on 2026-11-10). An owner that
+/// has been stale for 72 hours no longer blocks; every other rule still does.
+#[test]
+fn owner_stale_for_72_hours_no_longer_retains_a_merged_worktree() {
+    if !git_available() {
+        return;
+    }
+    let hours = |n: u64| Some(n * 3600);
+    // Live owner (not stale): retained, as before.
+    let (wt, report, _guard) = gc_with_owner_stale_for("stale-owner-live", true, None);
+    assert!(report.candidates.is_empty());
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|row| row.worktree_path == wt && row.reason.contains("active managed owner"))
+    );
+
+    // Stale, but for less than 72 hours: still retained.
+    let (wt, report, _guard) = gc_with_owner_stale_for("stale-owner-71h", true, hours(71));
+    assert!(report.candidates.is_empty());
+    assert!(
+        report.skipped.iter().any(|row| row.worktree_path == wt
+            && row.reason.contains("active managed owner")
+            && row.reason.contains("stale for 71 h")),
+        "the dry run says how long the owner has been stale: {:?}",
+        report.skipped
+    );
+
+    // Stale for 72 hours: a candidate, and the dry run says why.
+    let (wt, report, _guard) = gc_with_owner_stale_for("stale-owner-72h", true, hours(72));
+    let candidate = report
+        .candidates
+        .iter()
+        .find(|row| row.worktree_path == wt)
+        .unwrap_or_else(|| panic!("a 72 h stale owner must not retain: {:?}", report.skipped));
+    assert!(
+        candidate.reason.contains("claude_code:stale")
+            && candidate.reason.contains("stale for 72 h"),
+        "{}",
+        candidate.reason
+    );
+    assert!(wt.exists(), "a dry run removes nothing");
+}
+
+#[test]
+fn owner_stale_for_72_hours_still_retains_an_unmerged_worktree() {
+    if !git_available() {
+        return;
+    }
+    let (wt, report, _guard) =
+        gc_with_owner_stale_for("stale-owner-unmerged", false, Some(400 * 3600));
+    assert!(report.candidates.is_empty());
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|row| row.worktree_path == wt && row.reason.contains("unmerged")),
+        "{:?}",
+        report.skipped
+    );
+}
+
+/// The age that releases an owner is only computed when every piece of
+/// evidence agrees the session is gone. Each gate below was a way a LIVE
+/// session could have been released (independent review, 2026-11-10).
+#[test]
+fn an_owner_is_only_aged_when_every_sign_says_its_session_is_gone() {
+    use rally_cli::worktree_gc::{OwnerSigns, owner_stale_for_secs};
+    let now = "2026-11-10T12:00:00Z";
+    let gone = |signs_of_life: &[&str]| OwnerSigns {
+        probe_says_gone: true,
+        probe_is_trusted: true,
+        observed_live: false,
+        process_inside: Some(false),
+        signs_of_life: signs_of_life.iter().map(|s| s.to_string()).collect(),
+    };
+    // Everything agrees: aged from the NEWEST sign of life.
+    assert_eq!(
+        owner_stale_for_secs(&gone(&["2026-11-07T12:00:00Z"]), now),
+        Some(72 * 3600)
+    );
+    assert_eq!(
+        owner_stale_for_secs(
+            &gone(&["2026-11-01T00:00:00Z", "2026-11-10T11:00:00Z"]),
+            now
+        ),
+        Some(3600),
+        "a fresh presence, commit or ledger write resets the clock"
+    );
+    assert_eq!(
+        owner_stale_for_secs(
+            &gone(&["2026-11-07T12:00:00+00:00", "2026-11-07T03:59:59.250-08:00"]),
+            now
+        ),
+        Some(72 * 3600),
+        "offsets and fractional seconds are compared as instants"
+    );
+
+    // The backend probe did not say the session is gone.
+    let mut signs = gone(&["2026-01-01T00:00:00Z"]);
+    signs.probe_says_gone = false;
+    assert_eq!(owner_stale_for_secs(&signs, now), None);
+    // The verdict is not from a probe that can be trusted for this session:
+    // a heartbeat-derived stale, or a ptyd session probed through the default
+    // socket instead of the daemon it runs in.
+    let mut signs = gone(&["2026-01-01T00:00:00Z"]);
+    signs.probe_is_trusted = false;
+    assert_eq!(owner_stale_for_secs(&signs, now), None);
+    // An independent observation saw the owner's process alive.
+    let mut signs = gone(&["2026-01-01T00:00:00Z"]);
+    signs.observed_live = true;
+    assert_eq!(owner_stale_for_secs(&signs, now), None);
+    // A process is working inside the worktree, or that could not be checked.
+    let mut signs = gone(&["2026-01-01T00:00:00Z"]);
+    signs.process_inside = Some(true);
+    assert_eq!(owner_stale_for_secs(&signs, now), None);
+    signs.process_inside = None;
+    assert_eq!(
+        owner_stale_for_secs(&signs, now),
+        None,
+        "unknown is not 'nobody is there'"
+    );
+
+    // Any unreadable sign of life makes the age unknown: it must never be
+    // dropped, because the remaining, older signs would overstate the age.
+    assert_eq!(
+        owner_stale_for_secs(&gone(&["2026-11-01T00:00:00Z", "not a time"]), now),
+        None
+    );
+    // No sign of life at all, a future one, or an unreadable clock: unknown.
+    assert_eq!(owner_stale_for_secs(&gone(&[]), now), None);
+    assert_eq!(
+        owner_stale_for_secs(&gone(&["2026-11-11T00:00:00Z"]), now),
+        None
+    );
+    assert_eq!(
+        owner_stale_for_secs(&gone(&["2026-11-07T12:00:00Z"]), "garbage"),
+        None
+    );
+}
+
+/// A commit, checkout or staged change in the worktree is a sign of life even
+/// when the session posts nothing to the ledger.
+#[test]
+fn worktree_activity_times_report_the_latest_commit_and_git_writes() {
+    if !git_available() {
+        return;
+    }
+    let (repo, _repo_guard) = tmp_dir("stale-owner-activity");
+    init_repo(&repo);
+    let wt = make_rally_worktree(&repo, "claude-activity-01");
+    add_commit_in_worktree(&wt);
+    let times = rally_cli::worktree_gc::worktree_activity_times(&wt, "git");
+    assert!(
+        times.len() >= 2,
+        "commit time and at least one git file time: {times:?}"
+    );
+    let now = chrono::Utc::now();
+    for time in &times {
+        let at = chrono::DateTime::parse_from_rfc3339(time)
+            .unwrap_or_else(|e| panic!("{time} must be RFC 3339: {e}"));
+        let age = now
+            .signed_duration_since(at.with_timezone(&chrono::Utc))
+            .num_seconds();
+        assert!(
+            (0..120).contains(&age),
+            "{time} is {age} s old; the commit was just made"
+        );
+    }
+    assert!(
+        rally_cli::worktree_gc::worktree_activity_times(&repo.join("missing"), "git").is_empty()
+    );
+}
+
+/// The working-directory check sees this very test process.
+#[test]
+fn process_working_directories_include_the_current_process() {
+    let cwds = rally_cli::worktree_gc::process_working_directories()
+        .expect("lsof is available on the hosts rally supports");
+    let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+    assert!(
+        cwds.iter()
+            .any(|cwd| cwd.canonicalize().ok().as_deref() == Some(here.as_path())),
+        "this process's working directory {here:?} must be listed"
+    );
+    assert!(rally_cli::worktree_gc::any_process_inside(&cwds, &here));
+    assert!(!rally_cli::worktree_gc::any_process_inside(
+        &cwds,
+        Path::new("/nonexistent/worktree")
+    ));
 }
 
 #[test]
@@ -250,6 +479,7 @@ fn incomplete_managed_owner_retains_merged_tree() {
             branch: None,
             session_id: "incomplete-01".to_string(),
             tool: "codex:incomplete".to_string(),
+            stale_for_secs: None,
         }]),
         git_bin: "git".to_string(),
         backend_liveness_probe: None,
@@ -282,6 +512,7 @@ fn worktreeless_and_unrelated_owner_records_do_not_retain_merged_tree() {
             branch: branch.map(str::to_string),
             session_id: id.to_string(),
             tool: format!("claude_code:{id}"),
+            stale_for_secs: None,
         }
     };
     let report = rally_cli::worktree_gc::run_gc(rally_cli::worktree_gc::GcConfig {
