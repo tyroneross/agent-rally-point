@@ -4254,6 +4254,9 @@ pub(crate) struct DirectRoomStore {
     /// ⇒ per-op opens, byte-identical to main. Installed by Chunk B at startup.
     warm_fact_store: Option<SqliteStore>,
     decoded_facts: RefCell<Option<DecodedFacts>>,
+    /// The retraction-resolved copy of the facts it was built from, reused
+    /// while the daemon's fact list is unchanged.
+    resolved_facts: RefCell<Option<ResolvedMemo>>,
     cursor_path: PathBuf,
     repo_root: PathBuf,
     facts_db_path: PathBuf,
@@ -6474,6 +6477,7 @@ impl DirectRoomStore {
             // main (G1). Chunk B installs a warm pool for daemon mode.
             warm_fact_store: None,
             decoded_facts: RefCell::new(None),
+            resolved_facts: RefCell::new(None),
             cursor_path: dir.join("cursors.json"),
             repo_root: root,
             facts_db_path: fact_store_path,
@@ -6508,6 +6512,7 @@ impl DirectRoomStore {
             // Direct-CLI mode: no warm pool ⇒ per-op opens (G1).
             warm_fact_store: None,
             decoded_facts: RefCell::new(None),
+            resolved_facts: RefCell::new(None),
             cursor_path: dir.join("cursors.json"),
             repo_root: root,
             facts_db_path: fact_store_path,
@@ -8223,6 +8228,27 @@ impl DirectRoomStore {
         self.shared_facts_under_lock()
     }
 
+    /// `facts` with retracted facts removed, computed once per fact list. The
+    /// projection used to make this copy of every fact on each request
+    /// whenever the ledger held any retraction.
+    fn resolved_shared_facts(&self, facts: &Arc<Vec<Fact>>) -> ResolvedFacts {
+        let mut cached = self.resolved_facts.borrow_mut();
+        if let Some(memo) = cached.as_ref() {
+            // Same allocation and same length: the list this copy was made
+            // from. An append either replaces the allocation or, after
+            // `shared_facts_under_lock` dropped this entry, grows it in place.
+            if Arc::ptr_eq(&memo.source, facts) && memo.source.len() == facts.len() {
+                return memo.resolved.clone();
+            }
+        }
+        let resolved = resolve_retractions(facts);
+        *cached = Some(ResolvedMemo {
+            source: Arc::clone(facts),
+            resolved: resolved.clone(),
+        });
+        resolved
+    }
+
     fn shared_facts_under_lock(&self) -> Result<Arc<Vec<Fact>>> {
         // A failed existing reconcile proof means history may have been
         // repaired/replaced, even if its high-water did not change.
@@ -8263,6 +8289,10 @@ impl DirectRoomStore {
                     proof: proof.cache.clone(),
                 });
                 if !tail.is_empty() {
+                    // The resolved copy is stale once facts are appended, and
+                    // its reference to this list would force `make_mut` to
+                    // copy every fact instead of extending in place.
+                    self.resolved_facts.borrow_mut().take();
                     Arc::make_mut(&mut old.facts).extend(tail);
                     old.last_sequence = last_sequence;
                 }
@@ -8610,12 +8640,15 @@ impl DirectRoomStore {
         };
         #[cfg(test)]
         let pause_dir = rally_dir.to_path_buf();
+        let resolved = self.resolved_shared_facts(&facts);
         Ok(Box::new(move || {
             #[cfg(test)]
             pause_snapshot_projection_after_capture(&pause_dir);
 
-            let snapshot = snapshot_from_facts_with_policy_at(
-                &facts,
+            history_probe::note(history_probe::Work::SnapshotFold);
+            let snapshot = snapshot_from_resolved_facts_at(
+                &resolved.facts,
+                &resolved.retracted,
                 &coord,
                 include_archived,
                 projection_unix_sec,
@@ -9071,9 +9104,16 @@ impl DirectRoomStore {
         let coord = crate::hooks_config::resolve_coordination(&self.repo_root).unwrap_or_default();
         let now_secs = projection_unix_sec();
         let cursors = read_cursors_at(&self.cursor_path).unwrap_or_default();
+        let resolved = self.resolved_shared_facts(&facts);
         Ok(Box::new(move || {
-            let mut snapshot =
-                snapshot_from_facts_with_policy_at(&facts, &coord, include_archived, now_secs);
+            history_probe::note(history_probe::Work::SnapshotFold);
+            let mut snapshot = snapshot_from_resolved_facts_at(
+                &resolved.facts,
+                &resolved.retracted,
+                &coord,
+                include_archived,
+                now_secs,
+            );
             snapshot.readers =
                 project_read_receipts_from_captured_facts(&facts, snapshot.max_seq, cursors)?;
             Ok(snapshot)
@@ -11787,17 +11827,72 @@ fn snapshot_from_facts_with_policy_at(
     // directly, so filtering in the wrapper alone would let a cached snapshot
     // keep showing facts that a freshly-computed one had already dropped.
     let retracted = crate::retraction::retracted_ids(facts);
-    let resolved_facts: Vec<Fact>;
-    let facts: &[Fact] = if retracted.is_empty() {
-        facts
+    if retracted.is_empty() {
+        return snapshot_from_resolved_facts_at(
+            facts,
+            &retracted,
+            coord,
+            include_archived,
+            now_secs,
+        );
+    }
+    let resolved_facts: Vec<Fact> = facts
+        .iter()
+        .filter(|f| !retracted.contains(&f.event_id))
+        .cloned()
+        .collect();
+    snapshot_from_resolved_facts_at(
+        &resolved_facts,
+        &retracted,
+        coord,
+        include_archived,
+        now_secs,
+    )
+}
+
+/// A fact list with its retractions resolved: the retracted ids, and the
+/// facts with those removed (the same allocation when nothing is retracted).
+#[derive(Clone)]
+struct ResolvedFacts {
+    facts: Arc<Vec<Fact>>,
+    retracted: Arc<BTreeSet<String>>,
+}
+
+/// The fact list a `ResolvedFacts` was made from, kept to recognise it again.
+struct ResolvedMemo {
+    source: Arc<Vec<Fact>>,
+    resolved: ResolvedFacts,
+}
+
+fn resolve_retractions(facts: &Arc<Vec<Fact>>) -> ResolvedFacts {
+    let retracted = crate::retraction::retracted_ids(facts);
+    let resolved = if retracted.is_empty() {
+        Arc::clone(facts)
     } else {
-        resolved_facts = facts
-            .iter()
-            .filter(|f| !retracted.contains(&f.event_id))
-            .cloned()
-            .collect();
-        &resolved_facts
+        Arc::new(
+            facts
+                .iter()
+                .filter(|f| !retracted.contains(&f.event_id))
+                .cloned()
+                .collect(),
+        )
     };
+    ResolvedFacts {
+        facts: resolved,
+        retracted: Arc::new(retracted),
+    }
+}
+
+/// The projection core. `facts` must already have the facts named in
+/// `retracted` removed (`snapshot_from_facts_with_policy_at` or
+/// `resolve_retractions` does that).
+fn snapshot_from_resolved_facts_at(
+    facts: &[Fact],
+    retracted: &BTreeSet<String>,
+    coord: &crate::hooks_config::CoordinationConfig,
+    include_archived: bool,
+    now_secs: i64,
+) -> RoomSnapshot {
     let half_life_secs = coord.half_life_secs();
     let floor = coord.archive_floor_weight;
     let is_archived = |fact: &Fact| -> bool {
@@ -12103,7 +12198,7 @@ fn snapshot_from_facts_with_policy_at(
     let pending_wakes = {
         let closed = WakeTargetClosure::new(
             facts,
-            &retracted,
+            retracted,
             [
                 open_handoffs.as_slice(),
                 open_obligations.as_slice(),
@@ -17226,6 +17321,371 @@ mod ledger_tests {
                 .any(|f| f.event_id == "retract-cached"),
             "the retraction itself must survive so the correction stays visible"
         );
+    }
+
+    fn wire_text(snapshot: &RoomSnapshot) -> String {
+        serde_json::to_string(&snapshot_to_wire_value(snapshot).unwrap()).unwrap()
+    }
+
+    fn retraction_of(event_id: &str, target: &str, seq: i64) -> Fact {
+        let mut fact = make_fact(event_id, FactKind::Artifact, "", "withdrawn");
+        fact.scope.clear();
+        fact.subject = crate::retraction::subject_for(target);
+        fact.ref_id = Some(target.to_string());
+        fact.seq = seq;
+        fact
+    }
+
+    /// A small ledger that reaches every time-dependent branch: a live claim,
+    /// an open handoff, a decision and an artifact that decay into the archive
+    /// class when projected weeks later.
+    fn reuse_ledger() -> Vec<Fact> {
+        let mut claim = make_fact("claim-1", FactKind::Claim, "file:src/a.rs", "owns it");
+        let mut other = make_fact("claim-2", FactKind::Claim, "file:src/b.rs", "owns it");
+        let mut handoff = make_fact("handoff-1", FactKind::Handoff, "", "please review");
+        handoff.target = Some("peer:01".to_string());
+        let mut decision = make_fact("decision-1", FactKind::Decision, "", "use plan B");
+        let mut artifact = make_fact("artifact-1", FactKind::Artifact, "", "report");
+        let mut risk = make_fact("risk-1", FactKind::Risk, "", "disk is full");
+        for (seq, fact) in [
+            &mut claim,
+            &mut other,
+            &mut handoff,
+            &mut decision,
+            &mut artifact,
+            &mut risk,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            fact.seq = seq as i64 + 1;
+        }
+        vec![claim, other, handoff, decision, artifact, risk]
+    }
+
+    /// The projection is now two steps: resolve retractions (a pure function
+    /// of the ledger, which the daemon keeps), then the core. Both routes must
+    /// serialize to the same bytes, with and without retractions, with and
+    /// without archived rows, now and after time-based decay.
+    #[test]
+    fn projection_core_over_resolved_facts_is_byte_identical_to_the_one_step_projection() {
+        let coord = crate::hooks_config::CoordinationConfig::default();
+        let now = projection_unix_sec();
+        let much_later = now + 400 * 24 * 60 * 60;
+        for with_retraction in [false, true] {
+            let mut ledger = reuse_ledger();
+            if with_retraction {
+                ledger.push(retraction_of("retract-1", "handoff-1", 7));
+                ledger.push(retraction_of("retract-2", "decision-1", 8));
+            }
+            let shared = Arc::new(ledger.clone());
+            let resolved = resolve_retractions(&shared);
+            assert_eq!(
+                Arc::ptr_eq(&resolved.facts, &shared),
+                !with_retraction,
+                "no retraction: no copy; any retraction: one resolved copy"
+            );
+            assert_eq!(
+                resolved.retracted.len(),
+                if with_retraction { 2 } else { 0 }
+            );
+            for include_archived in [false, true] {
+                for at in [now, much_later] {
+                    let one_step =
+                        snapshot_from_facts_with_policy_at(&ledger, &coord, include_archived, at);
+                    let two_step = snapshot_from_resolved_facts_at(
+                        &resolved.facts,
+                        &resolved.retracted,
+                        &coord,
+                        include_archived,
+                        at,
+                    );
+                    assert_eq!(
+                        wire_text(&one_step),
+                        wire_text(&two_step),
+                        "retraction={with_retraction} archived={include_archived} at={at}"
+                    );
+                    assert_eq!(
+                        one_step
+                            .open_handoffs
+                            .iter()
+                            .any(|f| f.event_id == "handoff-1"),
+                        !with_retraction,
+                        "the withdrawn handoff leaves the projection"
+                    );
+                }
+            }
+            // The later instant really exercises time: the old decision and
+            // artifact have decayed into the archive class.
+            let aged = snapshot_from_facts_with_policy_at(&ledger, &coord, false, much_later);
+            assert!(
+                !aged.stale_facts.is_empty(),
+                "time-based decay was exercised"
+            );
+        }
+    }
+
+    /// The daemon makes the retraction-resolved copy once per fact list. It
+    /// used to copy every fact on every projection whenever the ledger held a
+    /// retraction (62 among 101k facts in the room that showed this).
+    #[test]
+    fn the_daemon_resolves_retractions_once_per_fact_list() {
+        let (root, _guard) = unique_root("resolved-facts-reuse");
+        let store = DirectRoomStore::open_direct_at(root).unwrap();
+        let ids = |facts: &[Fact]| facts.iter().map(|f| f.event_id.clone()).collect::<Vec<_>>();
+
+        let mut ledger = reuse_ledger();
+        ledger.push(retraction_of("retract-1", "handoff-1", 7));
+        let list = Arc::new(ledger.clone());
+        let first = store.resolved_shared_facts(&list);
+        let again = store.resolved_shared_facts(&list);
+        assert!(
+            Arc::ptr_eq(&first.facts, &again.facts),
+            "same list: the copy is reused"
+        );
+        assert!(Arc::ptr_eq(&first.retracted, &again.retracted));
+        assert!(!ids(&first.facts).contains(&"handoff-1".to_string()));
+
+        // Equal content in a different allocation is a different list.
+        let twin = Arc::new(ledger.clone());
+        let from_twin = store.resolved_shared_facts(&twin);
+        assert!(!Arc::ptr_eq(&first.facts, &from_twin.facts));
+        assert_eq!(ids(&first.facts), ids(&from_twin.facts));
+
+        // An append that adds a retraction is seen on the next call.
+        let mut grown = ledger.clone();
+        grown.push(retraction_of("retract-2", "claim-2", 8));
+        let grown = Arc::new(grown);
+        let after = store.resolved_shared_facts(&grown);
+        assert!(after.retracted.contains("claim-2"));
+        assert!(!ids(&after.facts).contains(&"claim-2".to_string()));
+
+        // A reader that took the earlier result keeps a consistent view while
+        // the list moves on, including from another thread.
+        let reader = std::thread::spawn(move || {
+            let coord = crate::hooks_config::CoordinationConfig::default();
+            let snapshot = snapshot_from_resolved_facts_at(
+                &first.facts,
+                &first.retracted,
+                &coord,
+                false,
+                projection_unix_sec(),
+            );
+            snapshot
+                .active_claims
+                .iter()
+                .map(|f| f.event_id.clone())
+                .collect::<Vec<_>>()
+        });
+        let later = store.resolved_shared_facts(&grown);
+        assert!(Arc::ptr_eq(&after.facts, &later.facts));
+        let seen = reader.join().unwrap();
+        assert!(
+            seen.contains(&"claim-2".to_string()),
+            "the earlier reader still sees claim-2"
+        );
+    }
+
+    /// End to end through the store: repeated captures with no append reuse
+    /// the resolved copy; an appended retraction drops its target at once.
+    #[test]
+    fn snapshot_capture_reuses_the_resolved_copy_until_a_fact_is_appended() {
+        let (root, _guard) = unique_root("resolved-facts-capture");
+        let store = DirectRoomStore::open_direct_at(root).unwrap();
+        let mut claim = make_fact("claim-live", FactKind::Claim, "file:src/a.rs", "owns it");
+        claim.tool = Some("victim:01".to_string());
+        claim.from_session_id = Some("sess:victim".to_string());
+        store.append_fact(&claim).unwrap();
+        let mut other = make_fact("claim-gone", FactKind::Claim, "file:src/b.rs", "owns it");
+        other.tool = Some("victim:01".to_string());
+        other.from_session_id = Some("sess:victim".to_string());
+        store.append_fact(&other).unwrap();
+        let mut withdrawal = retraction_of("retract-gone", "claim-gone", 0);
+        withdrawal.tool = Some("victim:01".to_string());
+        withdrawal.from_session_id = Some("sess:victim".to_string());
+        store.append_fact(&withdrawal).unwrap();
+
+        let claims = |store: &DirectRoomStore| {
+            let snapshot = store.snapshot_cache_capture(false).unwrap().snapshot;
+            let mut ids: Vec<String> = snapshot
+                .active_claims
+                .iter()
+                .map(|f| f.event_id.clone())
+                .collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(claims(&store), vec!["claim-live"]);
+        assert_eq!(claims(&store), vec!["claim-live"]);
+
+        let mut second = retraction_of("retract-live", "claim-live", 0);
+        second.tool = Some("victim:01".to_string());
+        second.from_session_id = Some("sess:victim".to_string());
+        store.append_fact(&second).unwrap();
+        assert!(
+            claims(&store).is_empty(),
+            "the new retraction is seen on the next read"
+        );
+    }
+
+    /// The same, through a daemon-style store (warm fact pool), which is the
+    /// only mode that keeps one fact list between requests: two captures with
+    /// no append reuse the very same resolved copy; an append replaces it and
+    /// the list grows in place rather than being copied; and each capture
+    /// counts as exactly one projection.
+    #[test]
+    fn a_warm_store_reuses_one_resolved_copy_between_appends() {
+        let (root, _guard) = unique_root("resolved-facts-warm");
+        let mut store = DirectRoomStore::open_direct_at(root).unwrap();
+        store.install_warm_fact_store().unwrap();
+        let mut claim = make_fact("claim-live", FactKind::Claim, "file:src/a.rs", "owns it");
+        claim.tool = Some("victim:01".to_string());
+        claim.from_session_id = Some("sess:victim".to_string());
+        store.append_fact(&claim).unwrap();
+        let mut gone = make_fact("claim-gone", FactKind::Claim, "file:src/b.rs", "owns it");
+        gone.tool = Some("victim:01".to_string());
+        gone.from_session_id = Some("sess:victim".to_string());
+        store.append_fact(&gone).unwrap();
+        let mut withdrawal = retraction_of("retract-gone", "claim-gone", 0);
+        withdrawal.tool = Some("victim:01".to_string());
+        withdrawal.from_session_id = Some("sess:victim".to_string());
+        store.append_fact(&withdrawal).unwrap();
+
+        history_probe::reset();
+        store.snapshot_cache_capture(false).unwrap();
+        assert_eq!(
+            history_probe::counts().snapshot_folds,
+            1,
+            "one projection per capture"
+        );
+        let facts = store.shared_facts().unwrap();
+        let first = store.resolved_shared_facts(&facts);
+        assert!(
+            !Arc::ptr_eq(&first.facts, &facts),
+            "a retraction exists: a resolved copy"
+        );
+
+        store.snapshot_cache_capture(false).unwrap();
+        let facts_again = store.shared_facts().unwrap();
+        assert!(
+            Arc::ptr_eq(&facts, &facts_again),
+            "no append: the same fact list"
+        );
+        let again = store.resolved_shared_facts(&facts_again);
+        assert!(
+            Arc::ptr_eq(&first.facts, &again.facts),
+            "no append: the same resolved copy"
+        );
+        assert_eq!(history_probe::counts().snapshot_folds, 2);
+
+        // Let go of every outside reference, then append: the store must drop
+        // its resolved copy so the fact list can grow in place.
+        let list_address = Arc::as_ptr(&facts);
+        drop((facts, facts_again, first, again));
+        let mut later = make_fact("claim-later", FactKind::Claim, "file:src/c.rs", "owns it");
+        later.tool = Some("victim:01".to_string());
+        later.from_session_id = Some("sess:victim".to_string());
+        store.append_fact(&later).unwrap();
+        let grown = store.shared_facts().unwrap();
+        assert_eq!(
+            Arc::as_ptr(&grown),
+            list_address,
+            "the list grew in place, not by copying every fact"
+        );
+        let after = store.resolved_shared_facts(&grown);
+        assert!(
+            after.facts.iter().any(|f| f.event_id == "claim-later"),
+            "the appended fact is in the new copy"
+        );
+        assert!(after.facts.iter().all(|f| f.event_id != "claim-gone"));
+    }
+
+    /// The readers path (snapshot plus per-tool read receipts) also projects
+    /// from the kept resolved copy. A stale copy here would show a withdrawn
+    /// fact to every reader, so: a retraction is honoured, a later retraction
+    /// is seen on the next call, the receipts follow the ledger, and each call
+    /// is exactly one projection.
+    #[test]
+    fn the_readers_snapshot_honours_retractions_and_counts_one_projection() {
+        let (root, _guard) = unique_root("resolved-facts-readers");
+        let mut store = DirectRoomStore::open_direct_at(root).unwrap();
+        store.install_warm_fact_store().unwrap();
+        let owned = |id: &str, scope: &str| {
+            let mut fact = make_fact(id, FactKind::Claim, scope, "owns it");
+            fact.tool = Some("victim:01".to_string());
+            fact.from_session_id = Some("sess:victim".to_string());
+            fact
+        };
+        let withdraw = |id: &str, target: &str| {
+            let mut fact = retraction_of(id, target, 0);
+            fact.tool = Some("victim:01".to_string());
+            fact.from_session_id = Some("sess:victim".to_string());
+            fact
+        };
+        store
+            .append_fact(&owned("claim-live", "file:src/a.rs"))
+            .unwrap();
+        let mut checkpoint = make_fact("read-1", FactKind::Read, "", "read_seq:1");
+        checkpoint.scope.clear();
+        checkpoint.tool = Some("reader:01".to_string());
+        store.append_fact(&checkpoint).unwrap();
+        store
+            .append_fact(&owned("claim-gone", "file:src/b.rs"))
+            .unwrap();
+        store
+            .append_fact(&withdraw("retract-gone", "claim-gone"))
+            .unwrap();
+
+        let claim_ids = |snapshot: &RoomSnapshot| {
+            let mut ids: Vec<String> = snapshot
+                .active_claims
+                .iter()
+                .map(|f| f.event_id.clone())
+                .collect();
+            ids.sort();
+            ids
+        };
+        let receipt = |snapshot: &RoomSnapshot| {
+            snapshot
+                .readers
+                .iter()
+                .find(|r| r.tool == "reader:01")
+                .map(|r| (r.last_read_seq, r.behind_by))
+                .expect("reader:01 has a read receipt")
+        };
+
+        history_probe::reset();
+        let first = store.snapshot_with_readers_archived(false).unwrap();
+        assert_eq!(
+            history_probe::counts().snapshot_folds,
+            1,
+            "one projection per call"
+        );
+        assert_eq!(
+            claim_ids(&first),
+            vec!["claim-live"],
+            "the withdrawn claim is not shown"
+        );
+        assert_eq!(receipt(&first), (1, first.max_seq - 1));
+
+        // No append: same answer, still one projection for the call.
+        let again = store.snapshot_with_readers_archived(false).unwrap();
+        assert_eq!(history_probe::counts().snapshot_folds, 2);
+        assert_eq!(claim_ids(&again), claim_ids(&first));
+        assert_eq!(receipt(&again), receipt(&first));
+
+        // A new retraction is honoured on the very next call, and the reader
+        // falls further behind because the ledger grew.
+        store
+            .append_fact(&withdraw("retract-live", "claim-live"))
+            .unwrap();
+        let after = store.snapshot_with_readers_archived(false).unwrap();
+        assert!(
+            claim_ids(&after).is_empty(),
+            "the new retraction is seen at once"
+        );
+        assert_eq!(receipt(&after), (1, after.max_seq - 1));
+        assert!(after.max_seq > first.max_seq);
     }
 
     /// S9 RED control: an engagement/run read must derive participation from
