@@ -326,6 +326,12 @@ pub(crate) fn probe_identity_within(
     let req = StoreRequest::new(None, StoreOp::Ping);
     let reply = match round_trip(&socket, &req, per_attempt, true) {
         Ok(reply) => reply,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            return Err(RallyError::Command(format!(
+                "daemon-socket-permission-denied: a rallyd socket exists at {} but Unix socket access was denied ({e}). If running inside an agent sandbox, run outside the sandbox or stop the host daemon (`rally daemon stop`) before retrying.",
+                socket.display()
+            )));
+        }
         Err(_) => return Ok(None),
     };
     match reply {

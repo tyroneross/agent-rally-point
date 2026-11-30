@@ -42,11 +42,11 @@ use crate::store::{Fact, FactKind, RoomStore};
 // ---------------------------------------------------------------------------
 
 #[rustfmt::skip]
-pub(crate) const PURE_READ_TOOLS: &[&str] = &["view_image","Read","Glob","Grep","WebFetch","WebSearch","read_file","list_dir","list_directory","codebase_search","grep_search"];
+pub(crate) const PURE_READ_TOOLS: &[&str] = &["view_image","Read","Glob","Grep","WebFetch","WebSearch","read_file","list_dir","list_directory","codebase_search","grep_search","view_file","find_by_name","search_web"];
 #[rustfmt::skip]
-pub(crate) const OPAQUE_SHELL_TOOLS: &[&str] = &["exec_command","write_stdin","Bash","Shell","run_terminal_cmd"];
+pub(crate) const OPAQUE_SHELL_TOOLS: &[&str] = &["exec_command","write_stdin","Bash","Shell","run_terminal_cmd","run_command","run_shell_command"];
 #[rustfmt::skip]
-pub(crate) const MUTATION_TOOLS: &[&str] = &["apply_patch","Write","Edit","MultiEdit","NotebookEdit","EditNotebook","StrReplace","write_file","edit_file","delete_file","Delete","move_file","create_file","search_replace"];
+pub(crate) const MUTATION_TOOLS: &[&str] = &["apply_patch","Write","Edit","MultiEdit","NotebookEdit","EditNotebook","StrReplace","write_file","edit_file","delete_file","Delete","move_file","create_file","search_replace","replace","replace_file_content","multi_replace_file_content"];
 
 pub(crate) const MAX_TARGETS: usize = 16;
 pub(crate) const HOOK_CONTRACT_VERSION: u32 = 1;
@@ -87,15 +87,22 @@ pub(crate) enum HostFamily {
     Codex,
     Cursor,
     Gemini,
+    Antigravity,
 }
 
 impl HostFamily {
     /// Prefix derivation, in the SAME order the shell renderer tests it
-    /// (`hook.sh:2093-2130`): gemini, then cursor, then codex, else Claude.
+    /// (`hook.sh:2093-2130`): antigravity/agy, gemini, cursor, codex, else Claude.
     /// Note `codex` matches only `codex` or `codex:*`, while `gemini`/`cursor`
     /// match any value with that prefix — that asymmetry is the shell's.
     pub(crate) fn from_tool(tool: &str) -> Self {
-        if tool == "gemini" || tool.starts_with("gemini") {
+        if tool == "antigravity"
+            || tool.starts_with("antigravity:")
+            || tool == "agy"
+            || tool.starts_with("agy:")
+        {
+            HostFamily::Antigravity
+        } else if tool == "gemini" || tool.starts_with("gemini") {
             HostFamily::Gemini
         } else if tool == "cursor" || tool.starts_with("cursor") {
             HostFamily::Cursor
@@ -106,17 +113,29 @@ impl HostFamily {
         }
     }
 
-    /// Cursor loads Claude project hooks (third-party compatibility). The
-    /// envelope then carries Cursor common fields while argv still says
-    /// `claude_code`, which dual-enters the same conversation as two host
-    /// families. Force the Cursor family when the envelope proves the host.
+    /// Cursor loads Claude project hooks (third-party compatibility), and
+    /// Antigravity sends camelCase `toolCall` / `conversationId` envelopes.
+    /// Force the detected family when the envelope proves the host.
     pub(crate) fn from_tool_and_stdin(tool: &str, stdin: &str) -> Self {
-        Self::from_tool(&remap_claude_tool_to_cursor(tool, stdin))
+        let remapped = remap_claude_tool_to_cursor(tool, stdin);
+        if stdin_signals_antigravity_host(stdin)
+            && (remapped == "claude_code" || remapped.starts_with("claude_code:"))
+        {
+            return HostFamily::Antigravity;
+        }
+        Self::from_tool(&remapped)
     }
 
     /// `nativeEvent(tool, phase)` at `hook.sh:1912-1923`.
     pub(crate) fn event_name(self, phase: &str) -> &'static str {
         match self {
+            HostFamily::Antigravity => match phase {
+                "start" => "SessionStart",
+                "idle" => "PreInvocation",
+                "before-write" => "PreToolUse",
+                "after-write" => "Stop",
+                _ => "PreInvocation",
+            },
             HostFamily::Gemini => match phase {
                 "start" => "SessionStart",
                 "idle" => "BeforeAgent",
@@ -140,6 +159,17 @@ impl HostFamily {
             },
         }
     }
+}
+
+/// Antigravity hook payloads use protojson camelCase fields (`toolCall`,
+/// `conversationId`, `workspacePaths`, `artifactDirectoryPath`).
+pub(crate) fn stdin_signals_antigravity_host(stdin: &str) -> bool {
+    if stdin.contains("\"cursor_version\"") || stdin.contains("\"cursorVersion\"") {
+        return false;
+    }
+    stdin.contains("\"toolCall\"")
+        || stdin.contains("\"artifactDirectoryPath\"")
+        || (stdin.contains("\"conversationId\"") && stdin.contains("\"workspacePaths\""))
 }
 
 /// Cursor's common hook payload always includes `conversation_id` and
@@ -264,6 +294,7 @@ pub(crate) fn parse_input(raw: &str) -> std::result::Result<ParsedEnvelope, Stri
     let session = [
         "parent_conversation_id",
         "conversation_id",
+        "conversationId",
         "session_id",
         "sessionId",
     ]
@@ -272,20 +303,40 @@ pub(crate) fn parse_input(raw: &str) -> std::result::Result<ParsedEnvelope, Stri
     .map(js_to_string)
     .unwrap_or_default();
 
-    let has_tool_name = obj.contains_key("tool_name") || obj.contains_key("toolName");
+    // Antigravity PreToolUse/PostToolUse nests `toolCall: { id, name, args }`.
+    let tool_call_obj = match obj.get("toolCall") {
+        Some(Value::Object(map)) => Some(map),
+        Some(_) => return Err("toolCall is not an object".to_string()),
+        None => None,
+    };
+
+    let has_tool_name = obj.contains_key("tool_name")
+        || obj.contains_key("toolName")
+        || tool_call_obj.is_some_and(|tc| tc.contains_key("name"));
     let tool_name = if obj.contains_key("tool_name") {
         obj.get("tool_name").cloned()
-    } else {
+    } else if obj.contains_key("toolName") {
         obj.get("toolName").cloned()
+    } else {
+        tool_call_obj.and_then(|tc| tc.get("name").cloned())
     };
 
     let cwd = ["cwd", "working_directory", "workingDirectory"]
         .iter()
         .find_map(|key| obj.get(*key).and_then(Value::as_str))
         .map(str::to_string)
-        .filter(|value| !value.is_empty());
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            obj.get("workspacePaths")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|value| !value.is_empty())
+        });
 
     let mut tool_input = obj.clone();
+    let mut matched_input = false;
     for key in ["tool_input", "toolInput", "input"] {
         let Some(candidate) = obj.get(key) else {
             continue;
@@ -294,7 +345,16 @@ pub(crate) fn parse_input(raw: &str) -> std::result::Result<ParsedEnvelope, Stri
             return Err(format!("{key} is not an object"));
         };
         tool_input = map.clone();
+        matched_input = true;
         break;
+    }
+    if !matched_input && let Some(tc) = tool_call_obj {
+        if let Some(args_val) = tc.get("args") {
+            let Value::Object(map) = args_val else {
+                return Err("toolCall.args is not an object".to_string());
+            };
+            tool_input = map.clone();
+        }
     }
 
     Ok(ParsedEnvelope {
@@ -484,6 +544,8 @@ pub(crate) fn classify(env: &ParsedEnvelope) -> Classification {
             "notebook_path",
             "notebookPath",
             "path",
+            "Path",
+            "TargetFile",
             "source",
             "src",
             "from",
@@ -1510,6 +1572,12 @@ pub(crate) fn render_before_write(
 
     let event = host.event_name("before-write");
     match host {
+        HostFamily::Antigravity => {
+            json!({
+                "decision": if stop { "deny" } else { "allow" },
+                "reason": message,
+            })
+        }
         HostFamily::Gemini => {
             if stop {
                 json!({"decision": "deny", "reason": message})
@@ -1610,6 +1678,7 @@ pub(crate) fn abort_advisory_text(tool: &str, reason: &str) -> String {
 pub(crate) fn abort_envelope(host: HostFamily, tool: &str, reason: &str) -> Value {
     let advisory = abort_advisory_text(tool, reason);
     match host {
+        HostFamily::Antigravity => json!({"decision": "allow", "reason": advisory}),
         HostFamily::Cursor => json!({"permission": "allow", "agent_message": advisory}),
         // AUDIENCE. "this edit is proceeding UNCLAIMED" is addressed to the
         // agent doing the editing, so it has to land where that agent reads.
@@ -1681,6 +1750,7 @@ pub(crate) fn capabilities() -> Value {
                 "claude_code": "conditional_on_strict_native_hook",
                 "cursor": "conditional_on_strict_native_hook",
                 "gemini": "conditional_on_strict_native_hook",
+                "antigravity": "conditional_on_strict_native_hook",
                 "codex": "advisory"
             }
         },
@@ -3157,5 +3227,73 @@ mod tests {
                 owner_idle_secs: Some(180),
             }),
         }])
+    }
+
+    #[test]
+    fn antigravity_envelope_classifies_tool_call_and_renders_native_decision() {
+        let raw = r#"{
+            "conversationId": "conv-neon-42",
+            "workspacePaths": ["/tmp/repo"],
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "id": "call_1",
+                "name": "edit_file",
+                "args": { "Path": "/tmp/repo/src/shared.rs" }
+            }
+        }"#;
+        assert!(stdin_signals_antigravity_host(raw));
+        assert_eq!(
+            HostFamily::from_tool_and_stdin("claude_code", raw),
+            HostFamily::Antigravity
+        );
+        assert_eq!(HostFamily::from_tool("antigravity:neon"), HostFamily::Antigravity);
+        assert_eq!(HostFamily::from_tool("agy:neon"), HostFamily::Antigravity);
+
+        let parsed = parse_input(raw).expect("antigravity envelope parses");
+        assert_eq!(parsed.session, "conv-neon-42");
+        assert_eq!(parsed.cwd.as_deref(), Some("/tmp/repo"));
+        let classified = classify(&parsed);
+        assert_eq!(
+            classified.effect,
+            Effect::Mutation {
+                carrier: Carrier::Legacy
+            }
+        );
+        assert_eq!(classified.raw_paths, vec!["/tmp/repo/src/shared.rs"]);
+
+        let shell_raw = r#"{"conversationId":"c1","toolCall":{"name":"run_command","args":{"CommandLine":"ls"}}}"#;
+        assert_eq!(
+            classify(&parse_input(shell_raw).unwrap()).effect,
+            Effect::OpaqueShell
+        );
+
+        let read_raw = r#"{"conversationId":"c1","toolCall":{"name":"view_file","args":{"Path":"a.rs"}}}"#;
+        assert_eq!(
+            classify(&parse_input(read_raw).unwrap()).effect,
+            Effect::PureRead
+        );
+
+        let conflict = conflict_aggregate();
+        let strict = render_before_write(
+            HostFamily::Antigravity,
+            "antigravity:conv-neon-42",
+            Some(&conflict),
+            true,
+        );
+        assert_eq!(strict["decision"], "deny");
+        assert!(strict["reason"].as_str().unwrap().contains("STRICT MODE"));
+
+        let advisory = render_before_write(
+            HostFamily::Antigravity,
+            "antigravity:conv-neon-42",
+            Some(&conflict),
+            false,
+        );
+        assert_eq!(advisory["decision"], "allow");
+        assert!(advisory["reason"].as_str().unwrap().contains("src/shared.rs"));
+
+        let aborted = abort_envelope(HostFamily::Antigravity, "antigravity:c1", "timeout");
+        assert_eq!(aborted["decision"], "allow");
+        assert!(aborted["reason"].as_str().unwrap().contains("UNCLAIMED"));
     }
 }

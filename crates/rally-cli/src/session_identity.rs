@@ -186,7 +186,7 @@ impl SessionCapabilities {
         let adapter = adapter.trim().to_ascii_lowercase();
         let host_can_block = matches!(
             adapter.as_str(),
-            "claude" | "claude_code" | "cursor" | "gemini" | "gemini-cli"
+            "claude" | "claude_code" | "cursor" | "gemini" | "gemini-cli" | "antigravity" | "agy"
         );
         let blocking = if native_hook && strict && host_can_block {
             CapabilityLevel::Enforced
@@ -489,6 +489,8 @@ fn legible_name(tool_type: &str, actor_id: Option<&str>, endpoint: &EndpointReso
     let display_tool = match tool_type {
         "claude_code" => "Claude",
         "codex" => "Codex",
+        "antigravity" | "agy" => "Antigravity",
+        "gemini" => "Gemini",
         other => other,
     };
     let place = match endpoint.source {
@@ -522,6 +524,11 @@ impl EndpointInputs {
         use std::env;
         let nonempty = |v: Result<String, env::VarError>| v.ok().filter(|s| !s.is_empty());
         let raw_session = nonempty(env::var("RALLY_SESSION_ID"));
+        // Antigravity spawns each shell tool call in a fresh subshell without
+        // persisting `export RALLY_SESSION_ID`, but always injects a stable
+        // per-conversation `ANTIGRAVITY_CONVERSATION_ID`. Fall back to it as an
+        // ordinary parent lease so claims remain releasable across tool calls.
+        let antigravity_session = nonempty(env::var("ANTIGRAVITY_CONVERSATION_ID"));
         // `session ensure` and ordinary onboarding also export RALLY_SESSION_ID.
         // Identity is not proof that a terminal runner exists. Older managed
         // children already carry this marker; unknown modes remain external.
@@ -547,7 +554,7 @@ impl EndpointInputs {
             tmux_window: None,
             tmux_pane: nonempty(env::var("TMUX_PANE")),
             managed_session_id: raw_session.clone().filter(|_| managed),
-            parent_session_id: raw_session.filter(|_| !managed),
+            parent_session_id: raw_session.filter(|_| !managed).or(antigravity_session),
             cloud_provider: if env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
                 Some("github-actions".to_string())
             } else {
@@ -668,6 +675,8 @@ mod tests {
             ("cursor", CapabilityLevel::Enforced),
             ("gemini", CapabilityLevel::Enforced),
             ("gemini-cli", CapabilityLevel::Enforced),
+            ("antigravity", CapabilityLevel::Enforced),
+            ("agy", CapabilityLevel::Enforced),
             ("codex", CapabilityLevel::Advisory),
             ("generic-shell", CapabilityLevel::Advisory),
         ];

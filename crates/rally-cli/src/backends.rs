@@ -79,6 +79,12 @@ impl AgentSpec {
                 command: "gemini".into(),
                 command_override: None,
             }),
+            "antigravity" | "agy" => Ok(Self {
+                agent: "antigravity".into(),
+                tool: "antigravity".into(),
+                command: "agy".into(),
+                command_override: None,
+            }),
             other
                 if !other.is_empty()
                     && other.len() <= 128
