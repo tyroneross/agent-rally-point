@@ -1086,3 +1086,34 @@ fn direct_oversized_sender_can_be_acknowledged_by_ref() {
     let after = room.json(&["inbox", "--tool", ME, "--json"]);
     assert_eq!(after["data"]["inbox"]["count"], json!(0));
 }
+
+#[test]
+fn inbox_queue_filesystem_reasons_match_direct_and_routed_and_refresh() {
+    let mut room = Room::new("inbox-probe");
+    let plan = room.cwd.join("queue-plan.md");
+    fs::write(&plan, "Status: completed\n").unwrap();
+    room.fact(json!({
+        "kind": "handoff",
+        "tool": "sender",
+        "target": "all",
+        "subject": "Queue work",
+        "uri": "queue-plan.md",
+    }));
+    room.seal();
+
+    let inbox = || room.json(&["inbox", "--tool", ME, "--json"])["data"]["inbox"].clone();
+    let reasons = |inbox: &Value| inbox["open_queue"]["items"][0]["reasons"].clone();
+    let direct = inbox();
+    assert_eq!(direct["open_queue"]["revalidate_total"], 1);
+    assert_eq!(reasons(&direct)[0]["code"], "linked_plan_marks_done");
+
+    let _daemon = Daemon::start(&room);
+    let routed = inbox();
+    assert_eq!(routed["open_queue"]["revalidate_total"], 1);
+    assert_eq!(reasons(&routed), reasons(&direct));
+
+    fs::write(&plan, "Status: in progress\n").unwrap();
+    let refreshed = inbox();
+    assert_eq!(refreshed["open_queue"]["revalidate_total"], 0);
+    assert_eq!(reasons(&refreshed), json!([]));
+}

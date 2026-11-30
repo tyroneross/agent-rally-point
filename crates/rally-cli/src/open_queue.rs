@@ -107,6 +107,27 @@ pub(crate) struct RevalidateReason {
     pub(crate) detail: String,
 }
 
+impl<'de> Deserialize<'de> for RevalidateReason {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Reason {
+            code: String,
+            detail: String,
+        }
+        let Reason { code, detail } = Reason::deserialize(de)?;
+        let code = match code.as_str() {
+            "scope_changed_since_posted" => "scope_changed_since_posted",
+            "linked_plan_marks_done" => "linked_plan_marks_done",
+            other => {
+                return Err(serde::de::Error::custom(format!(
+                    "unknown filesystem reason {other}"
+                )));
+            }
+        };
+        Ok(Self { code, detail })
+    }
+}
+
 /// One open-queue item as `next` and `inbox` both see it.
 #[derive(Clone, Debug, JsonSchema, Serialize)]
 pub(crate) struct OpenQueueItem {
@@ -129,7 +150,7 @@ pub(crate) struct OpenQueueItem {
 }
 
 /// Filesystem-derived reasons keyed by item id. Empty is always safe.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(crate) struct FsSignals {
     pub(crate) by_event: BTreeMap<String, Vec<RevalidateReason>>,
 }
@@ -758,15 +779,9 @@ pub(crate) fn probe_fs(snapshot: &RoomSnapshot, tool: &str, root: &Path) -> FsSi
     let Ok(root) = root.canonicalize() else {
         return FsSignals::default();
     };
-    let mut items = snapshot
-        .open_handoffs
-        .iter()
-        .filter(|fact| is_open_queue_item_for(fact, tool))
-        .collect::<Vec<_>>();
-    items.sort_by_key(|fact| std::cmp::Reverse(fact.seq));
     let mut by_event = BTreeMap::new();
     let mut budget = MAX_PROBE_BYTES;
-    for fact in items.into_iter().take(MAX_PROBED_ITEMS) {
+    for fact in probe_items(snapshot, tool) {
         let mut reasons = Vec::new();
         reasons.extend(scope_changes(fact, &root, &mut budget));
         reasons.extend(linked_plan_done(fact, &root, &mut budget));
@@ -775,6 +790,41 @@ pub(crate) fn probe_fs(snapshot: &RoomSnapshot, tool: &str, root: &Path) -> FsSi
         }
     }
     FsSignals { by_event }
+}
+
+fn probe_items<'a>(snapshot: &'a RoomSnapshot, tool: &str) -> Vec<&'a Fact> {
+    let mut items = snapshot
+        .open_handoffs
+        .iter()
+        .filter(|fact| is_open_queue_item_for(fact, tool))
+        .collect::<Vec<_>>();
+    items.sort_by_key(|fact| std::cmp::Reverse(fact.seq));
+    items.truncate(MAX_PROBED_ITEMS);
+    items
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct ProbeInput {
+    event_id: String,
+    seq: i64,
+    created_at: String,
+    scope: Vec<String>,
+    evidence: Vec<String>,
+    uri: Option<String>,
+}
+
+pub(crate) fn probe_inputs(snapshot: &RoomSnapshot, tool: &str) -> Vec<ProbeInput> {
+    probe_items(snapshot, tool)
+        .into_iter()
+        .map(|fact| ProbeInput {
+            event_id: fact.event_id.clone(),
+            seq: fact.seq,
+            created_at: fact.created_at.clone(),
+            scope: fact.scope.clone(),
+            evidence: fact.evidence.clone(),
+            uri: fact.uri.clone(),
+        })
+        .collect()
 }
 
 /// Resolve a fact-supplied path under `root`, or `None` if it escapes the room,
@@ -1448,6 +1498,92 @@ mod tests {
             codes,
             vec!["scope_changed_since_posted", "linked_plan_marks_done"]
         );
+    }
+
+    #[test]
+    fn inbox_reuses_matching_probe_over_wire_and_reads_file_changes_on_next_request() {
+        let (_guard, root) = temp_root("inbox-probe");
+        let plan = root.join("plan.md");
+        std::fs::write(&plan, "Status: done\n").unwrap();
+        let mut item = handoff("q", 1, None, &at(0));
+        item.uri = Some("plan.md".into());
+        let base = RoomSnapshot {
+            open_handoffs: vec![item],
+            ..Default::default()
+        };
+        let request = rally_protocol::store_wire::CallerProjectionRequest {
+            reuse_inbox_probe: true,
+            ..Default::default()
+        };
+        let page = |request: &rally_protocol::store_wire::CallerProjectionRequest| {
+            base.clone()
+                .for_obligation_page_at("codex", 20, Some(request), Some(&root))
+                .unwrap()
+        };
+        let scoped = page(&request);
+        let old = page(&Default::default());
+        assert_eq!(
+            serde_json::to_value(&scoped).unwrap(),
+            serde_json::to_value(&old).unwrap()
+        );
+        let wire = crate::store::snapshot_to_wire_value(&scoped).unwrap();
+        let decoded = crate::store::snapshot_from_wire_value(wire).unwrap();
+        let reused = crate::inbox_for(&decoded, "codex", 20, 86400, &root);
+        let fresh = crate::inbox_for(&old, "codex", 20, 86400, &root);
+        let codes = |inbox: &crate::InboxResult| {
+            inbox.open_queue.items[0]
+                .reasons
+                .iter()
+                .map(|reason| reason.code)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(codes(&reused), codes(&fresh));
+        assert!(codes(&reused).contains(&"linked_plan_marks_done"));
+
+        std::fs::write(&plan, "Status: in progress\n").unwrap();
+        // Rendering this response keeps the original observation. A new
+        // request probes again and sees the edit.
+        assert!(
+            codes(&crate::inbox_for(&decoded, "codex", 20, 86400, &root))
+                .contains(&"linked_plan_marks_done")
+        );
+        let new = page(&request);
+        assert!(
+            !codes(&crate::inbox_for(&new, "codex", 20, 86400, &root))
+                .contains(&"linked_plan_marks_done")
+        );
+
+        let old_wire = crate::store::snapshot_to_wire_value(&old).unwrap();
+        let old_peer = crate::store::snapshot_from_wire_value(old_wire).unwrap();
+        assert!(
+            !codes(&crate::inbox_for(&old_peer, "codex", 20, 86400, &root))
+                .contains(&"linked_plan_marks_done")
+        );
+    }
+
+    #[test]
+    fn inbox_skips_probe_reuse_when_paging_removes_a_probed_item() {
+        let (_guard, root) = temp_root("inbox-probe-trim");
+        let mut large = handoff("large", 2, None, &at(0));
+        large.summary = Some("x".repeat(crate::store::MAX_CALLER_BUCKET_BYTES + 1));
+        let base = RoomSnapshot {
+            open_handoffs: vec![handoff("small", 1, None, &at(0)), large],
+            ..Default::default()
+        };
+        let request = rally_protocol::store_wire::CallerProjectionRequest {
+            reuse_inbox_probe: true,
+            ..Default::default()
+        };
+        let bounded = base
+            .for_obligation_page_at("codex", 20, Some(&request), Some(&root))
+            .unwrap();
+        assert!(
+            bounded
+                .open_handoffs
+                .iter()
+                .all(|fact| fact.event_id != "large")
+        );
+        assert!(bounded.caller_projection.unwrap().inbox_probe.is_none());
     }
 
     #[test]

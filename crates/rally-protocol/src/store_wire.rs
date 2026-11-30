@@ -166,6 +166,9 @@ pub struct CallerProjectionRequest {
     /// Enter's relevance filter for peer claims.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
+    /// Let inbox reuse the store's filesystem probe when paging preserves its inputs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reuse_inbox_probe: bool,
 }
 
 /// The closed set of ROUTED store operations — exactly one variant per
