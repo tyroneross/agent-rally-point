@@ -5,7 +5,7 @@
 //! The native before-write contract's C2 table with
 //! the binding plan-critic revisions (R2, R4, R5, R7, R8) folded in.
 //!
-//! Exactly ten `#[test]` fns. The operator's contract is FEW AND FLAWLESS: a
+//! Golden tests plus focused acquisition regression coverage. The operator's contract is FEW AND FLAWLESS: a
 //! test that flakes is worse than no test, so timing-sensitive assertions are
 //! relative (R8) or driven by deterministic debug-only seams
 //! (`RALLY_TEST_HOOK_FORCE_DEADLINE`) rather than a sleep+race wherever one
@@ -1618,4 +1618,53 @@ fn duplicate_event_runs_once() {
     );
 
     fx.cleanup();
+}
+
+/// A successful snapshot check must not hide a failed claim append. Exercise
+/// the final native envelope, not just the renderer's synthetic input.
+#[test]
+#[cfg(debug_assertions)]
+fn claim_acquisition_failure_reaches_host_decision() {
+    warm_up();
+    for strict in [false, true] {
+        let fx = Fixture::new(if strict {
+            "claim-failure-strict"
+        } else {
+            "claim-failure-advisory"
+        });
+        let input =
+            json!({"tool_name":"Write","tool_input":{"file_path":"src/new.rs"}}).to_string();
+        let out = fx.run_bin_stdin(
+            &["hook", "before-write", "--tool", "claude_code"],
+            &input,
+            &[
+                ("RALLY_SESSION_ID", "claim-failure-session"),
+                ("RALLY_HOOK_STRICT", if strict { "1" } else { "0" }),
+                ("RALLY_TEST_HOOK_CLAIM_FAILURE", "1"),
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(
+            body.to_string()
+                .contains("Auto-claim acquisition was not confirmed"),
+            "{body}"
+        );
+        if strict {
+            assert_eq!(
+                body["hookSpecificOutput"]["permissionDecision"], "deny",
+                "{body}"
+            );
+        } else {
+            assert_ne!(
+                body["hookSpecificOutput"]["permissionDecision"], "deny",
+                "{body}"
+            );
+        }
+        fx.cleanup();
+    }
 }

@@ -1999,7 +1999,7 @@ pub(crate) fn run_before_write(req: HookRequest) -> Value {
             }
         }
     }
-    let aggregate = aggregate_checks(judgments);
+    let mut aggregate = aggregate_checks(judgments);
     trace.mark("check");
 
     if aggregate.allow && !paths.is_empty() {
@@ -2010,7 +2010,25 @@ pub(crate) fn run_before_write(req: HookRequest) -> Value {
         if !claimable.is_empty()
             && let Err(error) = append_auto_claim(&room, &root, &tool, &claimable, paths.len())
         {
-            // RC-037: report a failed auto-claim instead of swallowing it.
+            // A clean snapshot is not acquired ownership. Preserve the append
+            // result in the host envelope, including ambiguous commit outcomes.
+            // Never retry here: an unknown outcome may already be durable.
+            aggregate.allow = false;
+            let prior = aggregate
+                .agent_visible
+                .take()
+                .map(|visible| format!("{} ", visible.message))
+                .unwrap_or_default();
+            aggregate.agent_visible = Some(Visible {
+                severity: "stop".to_string(),
+                message: format!(
+                    "{prior}Auto-claim acquisition was not confirmed. Do not assume ownership. \
+                     Reconcile the claim outcome before retrying: {error}"
+                ),
+                owner: None,
+                path: None,
+                owner_idle_secs: None,
+            });
             advise_claim_failed(
                 &root,
                 &session,
@@ -2216,6 +2234,13 @@ fn append_auto_claim(
     claimable: &[String],
     total_paths: usize,
 ) -> RallyResult<()> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("RALLY_TEST_HOOK_CLAIM_FAILURE").is_some() {
+        return Err(crate::error::RallyError::Message(
+            "injected claim acquisition failure".to_string(),
+        ));
+    }
+
     let scope = crate::scopes_from(Vec::new(), Vec::new(), claimable.to_vec());
     let coord = crate::hooks_config::resolve_coordination(room.repo_root()).unwrap_or_default();
     let resource_scopes: Vec<crate::resource_scope::ResourceScope> = scope
@@ -2370,7 +2395,7 @@ fn advise_claim_failed(root: &Path, session: &str, path: &str, error: &str) {
     }
     let detail: String = error.replace('\n', " ").chars().take(400).collect();
     eprintln!(
-        "rally-hook: auto-claim FAILED for {path} \u{2014} this edit is proceeding UNCLAIMED, so peers will not see it as yours. rally said: {detail}"
+        "rally-hook: auto-claim FAILED for {path} \u{2014} ownership is UNCONFIRMED; the host decision depends on strict-mode support. rally said: {detail}"
     );
     if let Some(parent) = marker.parent() {
         let _ = fs::create_dir_all(parent);
