@@ -409,9 +409,9 @@ _rally_native_capable() {  # $1=root $2=absolute resolved binary path
 # classifier is the correctness boundary when a host sends every PreToolUse
 # event to the hook. Keep these JSON arrays in parity with
 # config/host-integrations.json (generator tests pin that relationship).
-_RALLY_NATIVE_PURE_READ_TOOLS='["view_image","Read","Glob","Grep","WebFetch","WebSearch","read_file","list_dir","list_directory","codebase_search","grep_search"]'
-_RALLY_NATIVE_OPAQUE_SHELL_TOOLS='["exec_command","write_stdin","Bash","Shell","run_terminal_cmd"]'
-_RALLY_NATIVE_MUTATION_TOOLS='["apply_patch","Write","Edit","MultiEdit","NotebookEdit","EditNotebook","StrReplace","write_file","edit_file","delete_file","Delete","move_file","create_file","search_replace"]'
+_RALLY_NATIVE_PURE_READ_TOOLS='["view_image","Read","Glob","Grep","WebFetch","WebSearch","read_file","list_dir","list_directory","codebase_search","grep_search","view_file","find_by_name","search_web"]'
+_RALLY_NATIVE_OPAQUE_SHELL_TOOLS='["exec_command","write_stdin","Bash","Shell","run_terminal_cmd","run_command","run_shell_command"]'
+_RALLY_NATIVE_MUTATION_TOOLS='["apply_patch","Write","Edit","MultiEdit","NotebookEdit","EditNotebook","StrReplace","write_file","edit_file","delete_file","Delete","move_file","create_file","search_replace","replace","replace_file_content","multi_replace_file_content"]'
 _RALLY_NATIVE_MAX_TARGETS=16
 
 phase="${1:-idle}"

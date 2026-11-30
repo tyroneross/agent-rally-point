@@ -20,6 +20,7 @@ pub(crate) struct RoutesArgs {
     pub probe: Option<String>,
     pub tool: Option<String>,
     pub timeout_seconds: u64,
+    pub active: bool,
 }
 
 pub(crate) fn parser() -> impl Parser<RoutesArgs> {
@@ -30,11 +31,15 @@ pub(crate) fn parser() -> impl Parser<RoutesArgs> {
         .argument::<u64>("SECONDS")
         .fallback(20)
         .guard(|n| (1..=120).contains(n), "timeout must be 1..120 seconds");
+    let active = long("active")
+        .help("Omit stale polling-only historical squads from the routes list.")
+        .switch();
     construct!(RoutesArgs {
         json,
         probe,
         tool,
-        timeout_seconds
+        timeout_seconds,
+        active
     })
 }
 
@@ -73,11 +78,15 @@ struct Probe {
     expires_at: i64,
 }
 
-fn role_for(facts: &[Fact], tool: &str, lead: Option<&str>) -> Option<String> {
+fn role_for(
+    facts: &[Fact],
+    withdrawn: &std::collections::BTreeSet<String>,
+    tool: &str,
+    lead: Option<&str>,
+) -> Option<String> {
     if lead == Some(tool) {
         return Some("lead".into());
     }
-    let withdrawn = crate::retraction::retracted_ids(facts);
     facts
         .iter()
         .rev()
@@ -288,7 +297,9 @@ fn run_probe(args: &RoutesArgs, room: &RoomStore, views: &[SessionView]) -> Resu
     // that normal admission transition, so a fresh-room probe can pass.
     crate::ensure_presence(room, sender)?;
     let snapshot = room.snapshot()?;
-    let role = role_for(&room.facts()?, target, snapshot.lead.as_deref());
+    let probe_facts = room.facts()?;
+    let probe_withdrawn = crate::retraction::retracted_ids(&probe_facts);
+    let role = role_for(&probe_facts, &probe_withdrawn, target, snapshot.lead.as_deref());
     let nonce = format!("RALLY_CONNECTION_{}", uuid::Uuid::new_v4().simple());
     let delivery_token = format!("RALLY_ROUTE_DELIVERY_{}", uuid::Uuid::new_v4().simple());
     let probe = Probe {
@@ -397,12 +408,13 @@ pub(crate) fn command(args: RoutesArgs) -> Result<Output> {
     }
     let snapshot = room.snapshot()?;
     let facts = room.facts()?;
+    let withdrawn = crate::retraction::retracted_ids(&facts);
     let now = chrono::Utc::now().timestamp();
     let mut routes = vec![];
     // Put the explicitly tested target in the bounded projection.
     views.sort_by_key(|v| args.probe.as_deref() != Some(v.session.tool.as_str()));
     for view in views.iter().take(MAX_ROUTES) {
-        let role = role_for(&facts, &view.session.tool, snapshot.lead.as_deref());
+        let role = role_for(&facts, &withdrawn, &view.session.tool, snapshot.lead.as_deref());
         routes.push(route(
             view,
             &facts,
@@ -432,12 +444,21 @@ pub(crate) fn command(args: RoutesArgs) -> Result<Output> {
     // Ledger sequence, not timestamp text: `last_seen_ts` is a verbatim
     // `created_at`, and mixed offsets or precision misorder as strings.
     unmanaged.sort_by_key(|s| std::cmp::Reverse(s.last_seen_seq));
+    let mut stale_polling_omitted: usize = 0;
     for s in unmanaged {
         if routes.len() >= MAX_ROUTES {
             break;
         }
         let binding = crate::select_pane_wake_binding(&s.tool, bound.clone());
         let pane = crate::classify_pane_route(room.repo_root(), &s.tool, binding, now_ms);
+        if args.active
+            && s.freshness != "fresh"
+            && matches!(pane, crate::PaneRoute::Unbound)
+            && args.probe.as_deref() != Some(s.tool.as_str())
+        {
+            stale_polling_omitted += 1;
+            continue;
+        }
         // Opening another room here could take its direct-owner lock
         // while this process still owns the sender's room.
         let (state, reason, queued) = match &pane {
@@ -464,7 +485,7 @@ pub(crate) fn command(args: RoutesArgs) -> Result<Output> {
                 matches!(other, crate::PaneRoute::Pane { .. }),
             ),
         };
-        routes.push(json!({"actor":s.tool,"role":role_for(&facts,&s.tool,snapshot.lead.as_deref()),"state":state,"reason":reason,"capabilities":{"ledger_queue":true,"live_prompt":false,"pane_inbox":queued,"receiver_ack":false},"next_action":{"command":"rally next","tool":s.tool}}));
+        routes.push(json!({"actor":s.tool,"role":role_for(&facts,&withdrawn,&s.tool,snapshot.lead.as_deref()),"state":state,"reason":reason,"capabilities":{"ledger_queue":true,"live_prompt":false,"pane_inbox":queued,"receiver_ack":false},"next_action":{"command":"rally next","tool":s.tool}}));
     }
     let total = views.len() + polling_total;
     let passed = args.probe.as_ref().is_none_or(|target| {
@@ -485,7 +506,7 @@ pub(crate) fn command(args: RoutesArgs) -> Result<Output> {
     let body = crate::envelope_value(
         "routes",
         "agent-rally.command.routes.v1",
-        json!({"routes":{"items":routes,"total":total,"omitted":total.saturating_sub(MAX_ROUTES),"observed_at":now,"lead":snapshot.lead,"lead_epoch":snapshot.lead_epoch,"probe":probe,"policy":"Revalidate on send. Queued or transport-sent is not receiver acknowledgement."}}),
+        json!({"routes":{"items":routes,"total":total,"omitted":total.saturating_sub(routes.len()),"stale_polling_omitted":stale_polling_omitted,"observed_at":now,"lead":snapshot.lead,"lead_epoch":snapshot.lead_epoch,"probe":probe,"policy":"Revalidate on send. Queued or transport-sent is not receiver acknowledgement."}}),
     )?;
     Ok(Output::new(args.json, text, body).with_exit_code(if passed { 0 } else { 4 }))
 }

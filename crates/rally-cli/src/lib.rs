@@ -7012,8 +7012,24 @@ fn command_check_ci(args: CheckCiArgs) -> Result<Output> {
     Ok(Output::new(args.json, text, body).with_exit_code(outcome.exit_code))
 }
 
+fn detect_rally_distribution(executable_path: Option<&str>) -> String {
+    if let Some(path) = executable_path {
+        if path.contains("Easy Terminal.app")
+            || path.contains("/rally-core/")
+            || path.contains("/rally-bin/")
+        {
+            return "easy-terminal-bundled".to_string();
+        }
+    }
+    "local-standalone".to_string()
+}
+
 fn command_version(args: VersionArgs) -> Result<Output> {
-    let text = format!("rally {}", BUILD_ID);
+    let executable_path = env::current_exe()
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned());
+    let distribution = detect_rally_distribution(executable_path.as_deref());
+    let text = format!("rally {} ({distribution})", BUILD_ID);
     let body = envelope(
         "version",
         SCHEMA_VERSION,
@@ -7022,9 +7038,8 @@ fn command_version(args: VersionArgs) -> Result<Output> {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 build_id: BUILD_ID.to_string(),
                 wire_version: rally_protocol::store_wire::WIRE_VERSION,
-                executable_path: env::current_exe()
-                    .ok()
-                    .map(|path| path.to_string_lossy().into_owned()),
+                distribution,
+                executable_path,
                 release_check_url: error::RELEASE_CHECK_URL.to_string(),
                 upgrade_guide_url: error::UPGRADE_GUIDE_URL.to_string(),
             },
@@ -7252,8 +7267,13 @@ fn command_whoami(args: WhoamiArgs) -> Result<Output> {
         .map(|snap| build_lead_context(snap, args.tool.as_deref(), None));
     let host_runtime = detect_host_runtime();
     let protocol_session = current_protocol_session(args.tool.as_deref());
+    let executable_path = env::current_exe()
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned());
+    let distribution = detect_rally_distribution(executable_path.as_deref());
     let text = format!(
-        "repo_root={repo_root} repo_id={repo_id} room_id={room_id} build_id={BUILD_ID} branch={} ptyd_ambiguous={} lead={}",
+        "repo_root={repo_root} repo_id={repo_id} room_id={room_id} build_id={BUILD_ID} distribution={distribution} wire_version={} branch={} ptyd_ambiguous={} lead={}",
+        rally_protocol::store_wire::WIRE_VERSION,
         branch.as_deref().unwrap_or("<none>"),
         host_runtime.ambiguous,
         lead.as_deref().unwrap_or("<none>"),
@@ -7270,6 +7290,8 @@ fn command_whoami(args: WhoamiArgs) -> Result<Output> {
                 worktree,
                 branch,
                 build_id: BUILD_ID.to_string(),
+                wire_version: rally_protocol::store_wire::WIRE_VERSION,
+                distribution,
                 cwd,
                 host_runtime,
                 lead,
@@ -7582,6 +7604,8 @@ struct StatusPostData {
 struct StatusPostResult {
     fact: store::Fact,
     state: agent_state::AgentState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coalesced: Option<bool>,
 }
 
 /// Envelope for `rally status read`: result under `data["status_read"]`.
@@ -7593,6 +7617,8 @@ struct StatusReadData {
 #[derive(JsonSchema, Serialize)]
 struct StatusReadResult {
     states: Vec<agent_state::AgentStateEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stale_omitted: Option<usize>,
 }
 
 /// Schema marker for status_post envelopes.
@@ -7733,12 +7759,49 @@ fn command_status_post(json: bool, mut args: cli::StatusPostArgs) -> Result<Outp
     ensure_presence(&room, &args.tool)?;
 
     let subject = build_status_subject(&args.state, &args);
+    let session_id = current_protocol_session(Some(&args.tool))
+        .from_session_id()
+        .to_string();
+
+    // Coalesce identical non-terminal status heartbeats from the same tool and
+    // session within 60s (far inside IDLE_THRESHOLD_SECS = 900s) to prevent
+    // rapid-fire presence bloat in facts.db / JSONL logs while preserving full
+    // wire-9 and Easy Terminal ledger.rs compatibility.
+    const STATUS_COALESCE_WINDOW_SECS: i64 = 60;
+    if args.state != "done"
+        && env::var("RALLY_COALESCE_PRESENCE").as_deref() != Ok("0")
+        && let Ok(existing_facts) = room.facts()
+        && let Some(prev) = existing_facts.iter().rev().find(|f| {
+            f.kind == store::FactKind::Presence
+                && f.tool.as_deref() == Some(args.tool.as_str())
+                && f.from_session_id.as_deref() == Some(session_id.as_str())
+        })
+        && prev.subject == subject
+        && let (Ok(now_dt), Ok(prev_dt)) = (
+            chrono::DateTime::parse_from_rfc3339(&now_string()),
+            chrono::DateTime::parse_from_rfc3339(&prev.created_at),
+        )
+        && (now_dt.timestamp() - prev_dt.timestamp()).abs() < STATUS_COALESCE_WINDOW_SECS
+    {
+        let state = agent_state::project_presence_to_state(prev)
+            .unwrap_or(agent_state::AgentState::Idle { wake_after: None });
+        let text = format!("status post tool={} seq={} coalesced=true", args.tool, prev.seq);
+        let body = envelope(
+            "status_post",
+            SCHEMA_STATUS_POST,
+            StatusPostData {
+                status_post: StatusPostResult {
+                    fact: prev.clone(),
+                    state,
+                    coalesced: Some(true),
+                },
+            },
+        )?;
+        return Ok(Output::new(json, text, body));
+    }
+
     let fact = store::Fact {
-        from_session_id: Some(
-            current_protocol_session(Some(&args.tool))
-                .from_session_id()
-                .to_string(),
-        ),
+        from_session_id: Some(session_id),
         schema: FACT_SCHEMA.to_string(),
         event_id: new_id("fact"),
         seq: 0,
@@ -7790,6 +7853,7 @@ fn command_status_post(json: bool, mut args: cli::StatusPostArgs) -> Result<Outp
             status_post: StatusPostResult {
                 fact: appended.fact,
                 state,
+                coalesced: None,
             },
         },
     )?;
@@ -7804,12 +7868,25 @@ fn command_status_read(json: bool, args: cli::StatusReadArgs) -> Result<Output> 
     if let Some(filter_tool) = args.tool.as_deref() {
         states.retain(|s| s.tool == filter_tool);
     }
-    let text = format!("status read tools={}", states.len());
+    let stale_omitted = if args.active {
+        let before = states.len();
+        states.retain(|s| !s.stale);
+        Some(before - states.len())
+    } else {
+        None
+    };
+    let text = match stale_omitted {
+        Some(omitted) => format!("status read tools={} stale_omitted={omitted}", states.len()),
+        None => format!("status read tools={}", states.len()),
+    };
     let body = envelope(
         "status_read",
         SCHEMA_STATUS_READ,
         StatusReadData {
-            status_read: StatusReadResult { states },
+            status_read: StatusReadResult {
+                states,
+                stale_omitted,
+            },
         },
     )?;
     Ok(Output::new(json, text, body))
@@ -21694,6 +21771,7 @@ mod tests {
             true,
             cli::StatusReadArgs {
                 tool: Some("alpha".to_string()),
+                active: false,
             },
         )
         .expect("status read must succeed");
@@ -22314,6 +22392,7 @@ struct VersionPayload {
     version: String,
     build_id: String,
     wire_version: u32,
+    distribution: String,
     executable_path: Option<String>,
     release_check_url: String,
     upgrade_guide_url: String,
@@ -22340,6 +22419,8 @@ struct WhoamiPayload {
     /// shared-checkout-on-non-main hazards without manual git).
     branch: Option<String>,
     build_id: String,
+    wire_version: u32,
+    distribution: String,
     cwd: String,
     /// Self-location: which host runtime (ptyd) this process is bound to.
     /// Stop only when `host_runtime.actionable` is false — stale socket files

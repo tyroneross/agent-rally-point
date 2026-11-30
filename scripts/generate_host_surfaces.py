@@ -425,6 +425,22 @@ def render_hook_surfaces(config: dict[str, Any]) -> dict[Path, str]:
         "model channel; preToolUse matches Write|StrReplace|Delete|EditNotebook "
         "and can inject agent_message. See docs/AUTO-COORDINATION-HOOKS.md."
     )
+    antigravity_hooks = {
+        "agent-rally-point": {
+            "PreToolUse": [
+                {
+                    "matcher": "write_file|edit_file|replace_file_content|multi_replace_file_content",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "RALLY_HOOK_HOST_TIMEOUT_MS=10000 rally hook before-write --tool antigravity",
+                            "timeout": 10,
+                        }
+                    ],
+                }
+            ]
+        }
+    }
     return {
         Path("hooks/hooks.json"): json_text(
             {"$comment": plugin_comment, "hooks": claude_plugin_hooks}
@@ -441,6 +457,7 @@ def render_hook_surfaces(config: dict[str, Any]) -> dict[Path, str]:
         CURSOR_PLUGIN_HOOKS: json_text({"version": 1, "hooks": cursor_plugin_hooks}),
         Path(config["providers"]["cursor"]["hooks"]): json_text({"version": 1, "hooks": cursor_plugin_hooks}),
         Path(config["providers"]["muse"]["hooks"]): json_text({"hooks": muse_hooks}),
+        Path(config["providers"]["antigravity"]["hooks"]): json_text(antigravity_hooks),
     }
 
 
@@ -661,7 +678,8 @@ def copy_muse_artifact(
     write_text(dest / Path(provider["manifest"]).relative_to(root), manifest)
     if hooks is not None:
         write_text(dest / Path(provider["hooks"]).relative_to(root), hooks)
-        shutil.copy2(source_root / "hooks/rally-coordination-hook.sh", dest / "hooks/rally-coordination-hook.sh")
+        if host != "antigravity":
+            shutil.copy2(source_root / "hooks/rally-coordination-hook.sh", dest / "hooks/rally-coordination-hook.sh")
     return dest
 
 

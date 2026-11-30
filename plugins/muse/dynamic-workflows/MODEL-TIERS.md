@@ -12,11 +12,11 @@ own family (COORDINATION.md rule 5 — never dictate a Claude tier to a GPT host
 
 ## The tiers
 
-| Tier | Use for | Claude *(runtime: 4.x)* | OpenAI / Codex *(GPT-5.4, 2026-03)* |
-|------|---------|--------------------------|--------------------------------------|
-| **Frontier** | Lead / orchestration, planning & spec, architecture, novel/ambiguous reasoning, adversarial judgment, cross-lane rulings | **Opus** (4.8) | **GPT-5.4 Pro / Thinking** |
-| **Executing** | Defined implementation, code edits, bounded multi-step work, structured extraction, the workhorse | **Sonnet** (4.6) | **GPT-5.4 Mini** |
-| **Fast** | Mechanical / classification / ranking, high-volume cheap checks, idle-poll & heartbeat, large fan-out of clearly-defined sub-tasks | **Haiku** (4.5) | **GPT-5.4 Nano** |
+| Tier | Use for | Claude *(runtime: 4.x)* | OpenAI / Codex *(GPT-5.4+, 2026)* | Google / Gemini *(Gemini 3.x / 4.x, 2026)* |
+|------|---------|--------------------------|-----------------------------------|--------------------------------------------|
+| **Frontier** | Lead / orchestration, planning & spec, architecture, novel/ambiguous reasoning, adversarial judgment, cross-lane rulings | **Opus** (4.8) | **GPT-5.4 Pro / Thinking** | **Gemini 4 Neon** (High) |
+| **Executing** | Defined implementation, code edits, bounded multi-step work, structured extraction, the workhorse | **Sonnet** (4.6) | **GPT-5.4 Mini** | **Gemini 4 Carbon / Gemini 3.1 Pro / Gemini 3.8 Flash** |
+| **Fast** | Mechanical / classification / ranking, high-volume cheap checks, idle-poll & heartbeat, large fan-out of clearly-defined sub-tasks | **Haiku** (4.5) | **GPT-5.4 Nano** | **Gemini 3.5 Flash-Lite / Gemini 3.1 Flash-Lite** |
 
 *Names mutable — verify per-squad. The GPT names above were from a 2026-03 search (GPT-5.4 family);
 **GPT-5.5 is now observed in a live Codex squad** (5.5 > 5.4 — the generation moved). The **tier** is the

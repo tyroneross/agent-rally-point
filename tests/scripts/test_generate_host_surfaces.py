@@ -112,7 +112,7 @@ class GenerateHostSurfacesTests(unittest.TestCase):
             expected["hooks/cursor.json"] = (dest / "hooks/cursor.json").read_bytes()
             self.assertEqual(snapshot(dest / GEN.CURSOR_ARTIFACT), expected)
 
-    def test_antigravity_portable_bundle_contains_skills_without_host_hooks(self) -> None:
+    def test_antigravity_portable_bundle_contains_skills_and_native_hooks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp)
             GEN.generate(ROOT, dest)
@@ -121,11 +121,15 @@ class GenerateHostSurfacesTests(unittest.TestCase):
             self.assertEqual(manifest["$schema"], "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json")
             self.assertNotIn("hooks", manifest)
             self.assertFalse((bundle / "hooks").exists())
-            self.assertFalse((bundle / "hooks.json").exists())
+            self.assertTrue((bundle / "hooks.json").exists())
+            hooks_doc = json.loads((bundle / "hooks.json").read_text())
+            self.assertIn("agent-rally-point", hooks_doc)
+            self.assertIn("PreToolUse", hooks_doc["agent-rally-point"])
             expected = snapshot(dest / GEN.MUSE_ARTIFACT)
             for path in (".claude-plugin/plugin.json", "hooks/hooks.json", "hooks/rally-coordination-hook.sh"):
                 expected.pop(path)
             expected["plugin.json"] = (bundle / "plugin.json").read_bytes()
+            expected["hooks.json"] = (bundle / "hooks.json").read_bytes()
             self.assertEqual(snapshot(bundle), expected)
 
     def test_check_cli_rejects_planted_bundle_edits(self) -> None:
@@ -427,7 +431,13 @@ class GenerateHostSurfacesTests(unittest.TestCase):
     def test_each_launcher_declares_the_same_budget_as_its_host_field(self) -> None:
         surfaces = GEN.render_hook_surfaces(GEN.load_config(ROOT))
         for path, contents in surfaces.items():
-            for event, groups in json.loads(contents)["hooks"].items():
+            parsed = json.loads(contents)
+            event_map = (
+                parsed["hooks"]
+                if "hooks" in parsed
+                else parsed["agent-rally-point"]
+            )
+            for event, groups in event_map.items():
                 for group in groups:
                     for hook in group.get("hooks", [group]):
                         declaration = re.search(

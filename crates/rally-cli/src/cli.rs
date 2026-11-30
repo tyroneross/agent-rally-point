@@ -662,9 +662,11 @@ pub(crate) struct StatusPostArgs {
 }
 
 /// Read the latest typed state per tool. `--tool` filters to one tool.
+/// `--active` omits stale entries (>15m old) to keep context compact.
 #[derive(Clone, Debug)]
 pub(crate) struct StatusReadArgs {
     pub(crate) tool: Option<String>,
+    pub(crate) active: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1510,14 +1512,19 @@ fn status_parser() -> impl Parser<StatusArgs> {
     .command("post")
     .map(StatusSubcommand::Post);
 
-    // `rally status read [--tool T]`
+    // `rally status read [--tool T] [--active]`
     let read_tool = optional_string_arg("tool", "TOOL");
-    let read_parser = read_tool
-        .map(|tool| StatusReadArgs { tool })
-        .to_options()
-        .descr("Read the latest typed agent-state, projected per tool.")
-        .command("read")
-        .map(StatusSubcommand::Read);
+    let read_active = long("active")
+        .help("Omit stale (>15m idle) entries and return stale_omitted count.")
+        .switch();
+    let read_parser = construct!(StatusReadArgs {
+        tool(read_tool),
+        active(read_active),
+    })
+    .to_options()
+    .descr("Read the latest typed agent-state, projected per tool.")
+    .command("read")
+    .map(StatusSubcommand::Read);
 
     // `rally status --global` — existing multi-repo discovery aggregation,
     // preserved as a flag for back-compat.

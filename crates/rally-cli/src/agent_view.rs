@@ -82,7 +82,28 @@ fn compose(
         .iter()
         .filter(|f| f.target.as_deref() == Some(tool))
         .collect();
-    let decisions: Vec<_> = snapshot.current_decisions.iter().filter(relevant).collect();
+    // Exclude superseded lead-seat history (`role:lead` / `role:lead:relinquished`
+    // older than `lead_epoch`): top-level `lead` and `lead_epoch` already carry
+    // current seat authority, and old reaper churn otherwise overflows the 6KB
+    // compact budget and evicts live `peers`.
+    let is_superseded_lead = |f: &&Fact| {
+        (f.subject == "role:lead" || f.subject == "role:lead:relinquished")
+            && snapshot.lead_epoch.is_some_and(|epoch| f.seq < epoch)
+    };
+    let mut superseded_lead_decisions_omitted: usize = 0;
+    let decisions: Vec<_> = snapshot
+        .current_decisions
+        .iter()
+        .filter(relevant)
+        .filter(|f| {
+            if is_superseded_lead(f) {
+                superseded_lead_decisions_omitted += 1;
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
     let mut peers: Vec<_> = snapshot
         .squads
         .iter()
@@ -113,7 +134,8 @@ fn compose(
                 "claims_total":snapshot.active_claims.len(),"blockers_total":snapshot.active_blockers.len(),
                 "artifacts_total":snapshot.unconsumed_artifacts.len(),"artifacts_included":false,
                 "risks_total":snapshot.current_risks.len(),"risks_included":false,
-                "system_health_total":snapshot.system_health.len(),"system_health_included":false
+                "system_health_total":snapshot.system_health.len(),"system_health_included":false,
+                "superseded_lead_decisions_omitted":superseded_lead_decisions_omitted
             },
             "expand":{"room":["rally","room","--json"],"inbox":["rally","inbox","--tool",tool,"--json"],"write_check":["rally","check","before-write","--tool",tool,"--path","<path>","--strict","--json"]},
             "budget":{"bytes":budget,"emitted_bytes":0,"over_budget":false,"severe":false,"reason":null}
@@ -327,5 +349,47 @@ mod tests {
         assert_eq!(b["severe"], false);
         assert!(b.get("breakdown").is_none());
         assert_eq!(b["emitted_bytes"], rendered(&v));
+    }
+
+    #[test]
+    fn superseded_lead_decisions_do_not_evict_fresh_peers() {
+        let mut snapshot = RoomSnapshot::default();
+        snapshot.lead = Some("antigravity:current".into());
+        snapshot.lead_epoch = Some(50);
+        for seq in 1..20 {
+            snapshot.current_decisions.push(crate::Fact {
+                kind: FactKind::Decision,
+                event_id: format!("lead-{seq}"),
+                seq,
+                subject: if seq % 2 == 0 {
+                    "role:lead:relinquished".into()
+                } else {
+                    "role:lead".into()
+                },
+                summary: Some("historical lead churn ".repeat(15)),
+                ..Default::default()
+            });
+        }
+        snapshot.current_decisions.push(crate::Fact {
+            kind: FactKind::Decision,
+            event_id: "lead-50".into(),
+            seq: 50,
+            subject: "role:lead".into(),
+            summary: Some("current lead".into()),
+            ..Default::default()
+        });
+        snapshot.squads.push(Squad {
+            tool: "claude_code:live".into(),
+            freshness: "fresh".into(),
+            last_seen_seq: 51,
+            ..Default::default()
+        });
+
+        let v = compose(&snapshot, "antigravity:current", &[], None, 6000);
+        assert_eq!(v["data"]["budget"]["over_budget"], false);
+        assert_eq!(v["data"]["inventory"]["superseded_lead_decisions_omitted"], 19);
+        assert_eq!(v["data"]["decisions"].as_array().unwrap().len(), 1);
+        assert_eq!(v["data"]["peers"].as_array().unwrap().len(), 1);
+        assert_eq!(v["data"]["peers"][0]["tool"], "claude_code:live");
     }
 }
