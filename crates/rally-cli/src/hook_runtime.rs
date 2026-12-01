@@ -1461,8 +1461,20 @@ pub(crate) fn prose(value: &str, max: usize) -> String {
 // Host envelopes (`hook.sh:2013-2147`)
 // ---------------------------------------------------------------------------
 
-/// `{}` when there is no visible signal — byte-identical to what the shell
-/// renderer emits for a clean check.
+/// Neutral pass envelope when there is no visible coordination signal.
+/// Antigravity's PreToolUse contract requires an explicit `"decision"` field
+/// (`"allow"|"deny"|"ask"|"force_ask"`); omitting it causes Antigravity to deny
+/// the tool call. All other hosts keep `{}` (byte-identical to the shell path).
+pub(crate) fn neutral_envelope(host: HostFamily) -> Value {
+    match host {
+        HostFamily::Antigravity => json!({"decision": "allow"}),
+        _ => json!({}),
+    }
+}
+
+/// Neutral envelope when there is no visible signal — `{}` for Claude/Codex/
+/// Gemini/Cursor (byte-identical to the shell renderer) and
+/// `{"decision":"allow"}` for Antigravity.
 pub(crate) fn render_before_write(
     host: HostFamily,
     tool: &str,
@@ -1470,10 +1482,10 @@ pub(crate) fn render_before_write(
     strict: bool,
 ) -> Value {
     let Some(check) = check else {
-        return json!({});
+        return neutral_envelope(host);
     };
     let Some(visible) = check.agent_visible.as_ref() else {
-        return json!({});
+        return neutral_envelope(host);
     };
 
     let next_tool = if tool.is_empty() { "<you>" } else { tool };
@@ -1857,11 +1869,15 @@ pub(crate) fn run_before_write(req: HookRequest) -> Value {
         classification.effect,
         Effect::PureRead | Effect::OpaqueShell
     ) {
-        return json!({});
+        return neutral_envelope(host);
     }
 
-    let Some(root) = resolve_root(req.repo_root.as_deref()) else {
-        return json!({});
+    let Some(root) = resolve_root_for(
+        req.repo_root.as_deref(),
+        classification.cwd.as_deref(),
+        &classification.raw_paths,
+    ) else {
+        return neutral_envelope(host);
     };
     trace.mark("root");
 
@@ -1869,7 +1885,7 @@ pub(crate) fn run_before_write(req: HookRequest) -> Value {
         .map(|hooks| hooks.enabled)
         .unwrap_or(true);
     if !hooks_enabled {
-        return json!({});
+        return neutral_envelope(host);
     }
 
     match &classification.effect {
@@ -1881,7 +1897,7 @@ pub(crate) fn run_before_write(req: HookRequest) -> Value {
                 "",
                 &classification.session,
             );
-            return json!({});
+            return neutral_envelope(host);
         }
         Effect::Malformed { diagnostic } => {
             advise_native_skip(
@@ -1891,7 +1907,7 @@ pub(crate) fn run_before_write(req: HookRequest) -> Value {
                 diagnostic,
                 &classification.session,
             );
-            return json!({});
+            return neutral_envelope(host);
         }
         _ => {}
     }
@@ -1965,7 +1981,7 @@ pub(crate) fn run_before_write(req: HookRequest) -> Value {
             unix_seconds(),
         ) == DedupeVerdict::Suppress
         {
-            return json!({});
+            return neutral_envelope(host);
         }
     }
 
@@ -2134,17 +2150,16 @@ fn parent_pid() -> u32 {
     }
 }
 
-/// `find_rally_root`: walk up for a `.rally` directory. The hook's own root,
-/// not `repo_root()`'s `.git` walk — a repo without a room must stay silent.
-fn resolve_root(arg: Option<&Path>) -> Option<PathBuf> {
-    if let Some(root) = arg {
-        let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        if root.join(".rally").is_dir() {
-            return Some(root);
+fn walk_up_rally_root(start: &Path) -> Option<PathBuf> {
+    let mut dir = if start.is_dir() {
+        fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf())
+    } else {
+        let mut cursor = start.parent()?;
+        while !cursor.exists() {
+            cursor = cursor.parent()?;
         }
-        return None;
-    }
-    let mut dir = fs::canonicalize(std::env::current_dir().ok()?).ok()?;
+        fs::canonicalize(cursor).unwrap_or_else(|_| cursor.to_path_buf())
+    };
     loop {
         if dir.join(".rally").is_dir() {
             return Some(dir);
@@ -2153,6 +2168,42 @@ fn resolve_root(arg: Option<&Path>) -> Option<PathBuf> {
             return None;
         }
     }
+}
+
+/// `find_rally_root`: walk up for a `.rally` directory. The hook's own root,
+/// not `repo_root()`'s `.git` walk — a repo without a room must stay silent.
+/// Plugin hosts such as Antigravity spawn hooks with cwd set to the plugin
+/// directory rather than the workspace, so when `--repo-root` is absent we check
+/// an absolute target path's ancestor first, then stdin's `cwd`/`workspacePaths`,
+/// and finally the hook process's `current_dir()`.
+fn resolve_root_for(
+    arg: Option<&Path>,
+    stdin_cwd: Option<&str>,
+    raw_paths: &[String],
+) -> Option<PathBuf> {
+    if let Some(root) = arg {
+        let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        if root.join(".rally").is_dir() {
+            return Some(root);
+        }
+        return None;
+    }
+    for raw in raw_paths {
+        let candidate = Path::new(raw);
+        if candidate.is_absolute()
+            && let Some(found) = walk_up_rally_root(candidate)
+        {
+            return Some(found);
+        }
+    }
+    if let Some(cwd) = stdin_cwd
+        && !cwd.trim().is_empty()
+        && let Some(found) = walk_up_rally_root(Path::new(cwd))
+    {
+        return Some(found);
+    }
+    let cwd = std::env::current_dir().ok()?;
+    walk_up_rally_root(&cwd)
 }
 
 fn judge_path(
@@ -3295,5 +3346,24 @@ mod tests {
         let aborted = abort_envelope(HostFamily::Antigravity, "antigravity:c1", "timeout");
         assert_eq!(aborted["decision"], "allow");
         assert!(aborted["reason"].as_str().unwrap().contains("UNCLAIMED"));
+
+        // Clean / neutral PreToolUse returns MUST carry `"decision": "allow"` for
+        // Antigravity (returning `{}` causes Antigravity to deny the tool call).
+        let clean = render_before_write(
+            HostFamily::Antigravity,
+            "antigravity:conv-neon-42",
+            None,
+            false,
+        );
+        assert_eq!(clean, json!({"decision": "allow"}));
+        assert_eq!(neutral_envelope(HostFamily::ClaudeCode), json!({}));
+        let read_out = run_before_write(HookRequest {
+            tool_arg: "antigravity".to_string(),
+            session_arg: None,
+            repo_root: None,
+            strict: false,
+            stdin: read_raw.to_string(),
+        });
+        assert_eq!(read_out, json!({"decision": "allow"}));
     }
 }
