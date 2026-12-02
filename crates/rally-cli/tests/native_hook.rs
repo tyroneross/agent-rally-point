@@ -1668,3 +1668,108 @@ fn claim_acquisition_failure_reaches_host_decision() {
         fx.cleanup();
     }
 }
+
+// ---------------------------------------------------------------------------
+// Behind-upstream: a peer on another machine pushed a change to the file.
+// ---------------------------------------------------------------------------
+
+fn git(dir: &Path, args: &[&str]) {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=Rally Fixture",
+            "-c",
+            "user.email=fixture@rally.invalid",
+        ])
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(Stdio::null());
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_CEILING_DIRECTORIES",
+    ] {
+        cmd.env_remove(var);
+    }
+    let out = cmd.output().expect("git runs");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn behind_upstream_warning_reaches_claude_through_the_hook_and_never_denies() {
+    warm_up();
+    for strict in [false, true] {
+        let fx = Fixture::bare(if strict {
+            "behind-strict"
+        } else {
+            "behind-advisory"
+        });
+        let side = TempRoot::new("native-hook-behind-side");
+        let remote = side.join("remote.git");
+        fs::create_dir_all(&remote).unwrap();
+        git(&remote, &["init", "-q", "--bare", "-b", "main"]);
+        git(&fx.repo, &["init", "-q", "-b", "main"]);
+        fs::write(fx.repo.join("a.txt"), "a1\n").unwrap();
+        git(&fx.repo, &["add", "a.txt"]);
+        git(&fx.repo, &["commit", "-q", "-m", "seed"]);
+        git(
+            &fx.repo,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git(&fx.repo, &["push", "-q", "-u", "origin", "main"]);
+        git(&side, &["clone", "-q", remote.to_str().unwrap(), "peer"]);
+        let peer = side.join("peer");
+        fs::write(peer.join("a.txt"), "a2\n").unwrap();
+        git(&peer, &["commit", "-q", "-am", "peer edit"]);
+        git(&peer, &["push", "-q", "origin", "main"]);
+        git(&fx.repo, &["fetch", "-q", "origin"]);
+        fs::create_dir_all(fx.repo.join(".rally")).unwrap();
+
+        let stdin = json!({"tool_name":"Edit","tool_input":{"file_path":"a.txt"}}).to_string();
+        let out = fx.run_shell(
+            "before-write",
+            "claude_code",
+            &stdin,
+            &[
+                ("RALLY_BIN", BIN),
+                ("RALLY_SESSION_ID", "sess-behind"),
+                ("RALLY_HOOK_STRICT", if strict { "1" } else { "0" }),
+                ("RALLY_HOOK_MS_BUDGET_SCALE", "4"),
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "exit {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let body: Value = serde_json::from_str(stdout.trim_end())
+            .unwrap_or_else(|e| panic!("not JSON: {e}: {stdout}"));
+        assert_eq!(
+            body["hookSpecificOutput"]["permissionDecision"], "allow",
+            "{body:#}"
+        );
+        let context = body["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no additionalContext: {body:#}"));
+        assert!(
+            context.contains("origin/main has 1 commit changing"),
+            "{context}"
+        );
+        assert!(
+            context.contains("Pull or rebase before editing"),
+            "{context}"
+        );
+        fx.cleanup();
+    }
+}

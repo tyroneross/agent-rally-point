@@ -218,6 +218,14 @@ response format. Strict checks are available through these controls:
 - `RALLY_BEFORE_WRITE_FAILCLOSED=1` (or `--fail-closed`) — makes `check before-write`
   exit 4 when its snapshot read exceeds the watchdog timeout instead of exiting 0.
 
+Rally claims cover agents on one machine. For peers on other machines,
+`check before-write` (and the hook) adds a `behind-upstream` warning when the
+branch's upstream, as of the last `git fetch`, has commits changing the file
+that your checkout lacks. The warning names the commit count and the fetch age,
+asks you to pull or rebase first, and never blocks, even in strict mode. It
+reads local refs only and never fetches, so it is silent when you have not
+fetched, when the branch has no upstream, and outside a git repository.
+
 What strict mode costs you is in
 [`docs/security/TRUST-MODEL.md`](docs/security/TRUST-MODEL.md): one unscoped blocker
 becomes a hard deny on every edit in the room.

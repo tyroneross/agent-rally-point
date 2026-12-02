@@ -85,6 +85,7 @@ pub(crate) fn build_check(
     snapshot: &RoomSnapshot,
     coord: &crate::hooks_config::CoordinationConfig,
     repo_root: Option<&std::path::Path>,
+    upstream: Option<crate::upstream_drift::Probe<'_>>,
 ) -> Result<CheckOutcome> {
     let mut findings = Vec::new();
     match phase.as_str() {
@@ -92,6 +93,9 @@ pub(crate) fn build_check(
             check_before_write_with_coord(snapshot, coord, &tool, path.as_deref(), &mut findings);
             if let (Some(path), Some(root)) = (path.as_deref(), repo_root) {
                 check_handoff_base(snapshot, &tool, path, root, &mut findings);
+            }
+            if let (Some(path), Some(probe)) = (path.as_deref(), upstream) {
+                check_behind_upstream(path, probe, &mut findings);
             }
         }
         "before-complete" => check_before_complete(snapshot, &tool, caller_session, &mut findings),
@@ -103,13 +107,33 @@ pub(crate) fn build_check(
     }
     let blocker = findings.iter().find(|finding| finding.severity == "stop");
     let stop = blocker.is_some();
-    let visible_message = match blocker {
+    // A stop outranks every warning. Without one, the behind-upstream warning is
+    // the one advisory raised to the agent: it names a concrete action (pull
+    // first) that only the agent can take, and the hook renders `agent_visible`
+    // and nothing else. Other warnings stay in `findings` as before.
+    let advisory = if stop {
+        None
+    } else {
+        findings
+            .iter()
+            .find(|finding| finding.code == BEHIND_UPSTREAM)
+    };
+    let shown = blocker.or(advisory);
+    let visible_message = match shown {
         Some(finding) => finding.message.clone(),
         None => "Rally check passed.".to_string(),
     };
-    let visible_owner = blocker.and_then(|finding| finding.owner.clone());
-    let visible_path = blocker.and_then(|finding| finding.path.clone());
-    let visible_idle = blocker.and_then(|finding| finding.owner_idle_secs);
+    let visible_owner = shown.and_then(|finding| finding.owner.clone());
+    let visible_path = shown.and_then(|finding| finding.path.clone());
+    let visible_idle = shown.and_then(|finding| finding.owner_idle_secs);
+    let visible_severity = if stop {
+        "stop"
+    } else if advisory.is_some() {
+        "warn"
+    } else {
+        "info"
+    };
+    let visible_present = shown.is_some();
     let allow = !stop;
     let exit_code = if strict && stop { 4 } else { 0 };
     let finding_count = findings.len();
@@ -123,8 +147,8 @@ pub(crate) fn build_check(
                 mode: if strict { "strict" } else { "warn" },
                 findings,
                 agent_visible: AgentVisible {
-                    present: stop,
-                    severity: if stop { "stop" } else { "info" },
+                    present: visible_present,
+                    severity: visible_severity,
                     message: visible_message,
                     owner: visible_owner,
                     path: visible_path,
@@ -262,6 +286,65 @@ fn check_handoff_base(
             scope: handoff.scope.clone(),
         });
     }
+}
+
+/// Finding code for "upstream has commits changing this path that HEAD lacks".
+pub(crate) const BEHIND_UPSTREAM: &str = "behind-upstream";
+
+/// Cross-machine overlap warning. Rally's claims only cover agents on this
+/// machine; a peer elsewhere is visible only through the commits it pushed. When
+/// the checkout's upstream (as last fetched) has commits touching `path` that
+/// HEAD lacks, editing now produces a merge conflict later. Severity is `warn`:
+/// the write is never blocked, and `--strict` does not change that.
+fn check_behind_upstream(
+    path: &str,
+    probe: crate::upstream_drift::Probe<'_>,
+    findings: &mut Vec<CheckFinding>,
+) {
+    let Some(drift) = crate::upstream_drift::behind_upstream(path, probe) else {
+        return;
+    };
+    // The message names commands, so the path is shell-quoted (SEC-002) and the
+    // upstream name is printed only when `upstream_drift` judged it inert.
+    // `:/` makes the pathspec root-relative, so the command works from any
+    // directory in the checkout.
+    let quoted = crate::shell_quote(&drift.repo_rel);
+    let pathspec = crate::shell_quote(&format!(":/{}", drift.repo_rel));
+    let (subject, range) = match drift.upstream.as_deref() {
+        Some(name) => (name.to_string(), format!("HEAD..{name}")),
+        None => (
+            "The upstream branch".to_string(),
+            "HEAD..@{upstream}".to_string(),
+        ),
+    };
+    let count = if drift.at_least {
+        format!("at least {}", drift.commits)
+    } else {
+        drift.commits.to_string()
+    };
+    let noun = if drift.commits == 1 && !drift.at_least {
+        "commit"
+    } else {
+        "commits"
+    };
+    let fetched = match drift.fetch_age_secs {
+        Some(secs) => format!("last fetched {} ago", humanize_age(secs)),
+        None => "no fetch recorded in this clone".to_string(),
+    };
+    findings.push(CheckFinding {
+        code: BEHIND_UPSTREAM,
+        severity: "warn",
+        message: format!(
+            "{subject} has {count} {noun} changing {quoted} that this checkout does not have \
+             (remote refs {fetched}; newer pushes may exist). Pull or rebase before editing \
+             to avoid a merge conflict. See them: `git log --oneline {range} -- {pathspec}`."
+        ),
+        fact_id: None,
+        owner: None,
+        path: Some(path.to_string()),
+        owner_idle_secs: None,
+        scope: Vec::new(),
+    });
 }
 
 #[cfg(test)]
@@ -1127,6 +1210,7 @@ mod tests {
             &snapshot,
             &Default::default(),
             None,
+            None,
         )
         .expect("check builds");
         let visible = &outcome.data.check.agent_visible;
@@ -1165,5 +1249,129 @@ mod tests {
         let message = &findings[0].message;
         assert!(!message.contains("curl"), "{message}");
         assert!(!message.contains("rally locate"), "{message}");
+    }
+
+    fn before_write_with_upstream(
+        snapshot: &RoomSnapshot,
+        base: &std::path::Path,
+        path: &str,
+        strict: bool,
+    ) -> CheckOutcome {
+        build_check(
+            "before-write".to_string(),
+            "beta".to_string(),
+            None,
+            Some(path.to_string()),
+            strict,
+            snapshot,
+            &Default::default(),
+            None,
+            Some(crate::upstream_drift::Probe {
+                base,
+                budget: std::time::Duration::from_secs(5),
+            }),
+        )
+        .expect("check builds")
+    }
+
+    /// The four cases the cross-machine warning must get right, through the
+    /// same `build_check` both the CLI and the native hook call.
+    #[test]
+    fn behind_upstream_warns_only_for_a_path_changed_upstream_and_never_blocks() {
+        let fx = crate::upstream_drift::tests::Remote::new("check-behind-upstream");
+        fx.peer_pushes_a_and_work_fetches();
+        let work = fx.work();
+        let snapshot = RoomSnapshot::default();
+
+        for strict in [false, true] {
+            let outcome = before_write_with_upstream(&snapshot, &work, "a.txt", strict);
+            let check = &outcome.data.check;
+            let finding = check
+                .findings
+                .iter()
+                .find(|f| f.code == BEHIND_UPSTREAM)
+                .expect("behind-upstream finding");
+            assert_eq!(finding.severity, "warn");
+            assert_eq!(finding.path.as_deref(), Some("a.txt"));
+            assert!(
+                finding
+                    .message
+                    .contains("origin/main has 2 commits changing a.txt"),
+                "{}",
+                finding.message
+            );
+            assert!(
+                finding.message.contains("last fetched"),
+                "{}",
+                finding.message
+            );
+            assert!(check.allow, "a warning must not deny the write");
+            assert_eq!(
+                outcome.exit_code, 0,
+                "strict={strict} must not exit 4 on a warning"
+            );
+            assert!(
+                check.agent_visible.present,
+                "the warning must reach the agent"
+            );
+            assert_eq!(check.agent_visible.severity, "warn");
+            assert_eq!(check.agent_visible.message, finding.message);
+        }
+
+        // Unchanged upstream: silent, and agent_visible stays the pass line.
+        let outcome = before_write_with_upstream(&snapshot, &work, "b.txt", false);
+        assert!(
+            outcome
+                .data
+                .check
+                .findings
+                .iter()
+                .all(|f| f.code != BEHIND_UPSTREAM)
+        );
+        assert!(!outcome.data.check.agent_visible.present);
+
+        // No upstream: silent.
+        crate::test_git_fixture::fixture_git(&work, &["switch", "-q", "-c", "local-only"]);
+        let outcome = before_write_with_upstream(&snapshot, &work, "a.txt", false);
+        assert!(
+            outcome
+                .data
+                .check
+                .findings
+                .iter()
+                .all(|f| f.code != BEHIND_UPSTREAM)
+        );
+
+        // Outside any git repo: silent.
+        let bare = crate::test_temp_root::TempRoot::new("check-behind-upstream-no-git");
+        let outcome = before_write_with_upstream(&snapshot, &bare, "a.txt", false);
+        assert!(
+            outcome
+                .data
+                .check
+                .findings
+                .iter()
+                .all(|f| f.code != BEHIND_UPSTREAM)
+        );
+    }
+
+    /// A live claim stop still wins the agent-visible channel; the warning stays
+    /// in `findings`.
+    #[test]
+    fn a_stop_outranks_the_behind_upstream_warning() {
+        let fx = crate::upstream_drift::tests::Remote::new("check-behind-upstream-stop");
+        fx.peer_pushes_a_and_work_fetches();
+        let snapshot = RoomSnapshot {
+            active_claims: vec![claim_by("alpha", "a.txt")],
+            squads: vec![squad("alpha", "active")],
+            ..Default::default()
+        };
+        let outcome = before_write_with_upstream(&snapshot, &fx.work(), "a.txt", true);
+        let check = &outcome.data.check;
+        assert!(!check.allow);
+        assert_eq!(outcome.exit_code, 4);
+        assert_eq!(check.agent_visible.severity, "stop");
+        assert_eq!(check.agent_visible.owner.as_deref(), Some("alpha"));
+        assert!(check.findings.iter().any(|f| f.code == BEHIND_UPSTREAM));
     }
 }

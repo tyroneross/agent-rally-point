@@ -55,6 +55,10 @@ pub(crate) const DEFAULT_TIMEOUT_MS: u64 = 3000;
 /// Slack the inner stage checks keep in front of the outer watchdog, so the
 /// transaction reports its own abort instead of being pre-empted mid-append.
 pub(crate) const STAGE_MARGIN_MS: u64 = 150;
+/// Ceiling on the one `git log` a behind-upstream cache miss may run inside the
+/// before-write hook. The result is cached per (HEAD, upstream) pair, so this is
+/// paid once per fetch or commit, not once per edit.
+const UPSTREAM_PROBE_MAX_MS: u64 = 250;
 /// Budget the lease renewal must still see remaining before it is attempted.
 ///
 /// F-1: renewal is the ONE unbounded stage left in the transaction -- it does
@@ -1541,6 +1545,10 @@ pub(crate) fn render_before_write(
                  {liveness}"
             )
         }
+        // An allowed write carrying only a warning (behind-upstream): the
+        // message already names the action (pull first), and "take your next
+        // task" would contradict it.
+        _ if check.allow && visible.severity == "warn" => visible.message.clone(),
         // No holder named (a non-claim blocker, or a claim with no tool id):
         // degrade to the fact plus the one command, rather than inventing an
         // owner to address.
@@ -2070,8 +2078,26 @@ pub(crate) fn run_before_write(req: HookRequest) -> Value {
         paths.iter().cloned().map(Some).collect()
     };
     let coord = crate::hooks_config::resolve_coordination(&root).unwrap_or_default();
+    // Behind-upstream costs nothing unless HEAD and its upstream differ and the
+    // per-ref-pair cache misses; then one `git log` may use what is left of the
+    // stage budget, capped so the claim stage keeps its margin.
+    let upstream_budget = deadline
+        .remaining()
+        .saturating_sub(Duration::from_millis(3 * STAGE_MARGIN_MS))
+        .min(Duration::from_millis(UPSTREAM_PROBE_MAX_MS));
+    let upstream = crate::upstream_drift::Probe {
+        base: &root,
+        budget: upstream_budget,
+    };
     for path in &judged_paths {
-        match judge_path(&tool, path.as_deref(), req.strict, &snapshot, &coord) {
+        match judge_path(
+            &tool,
+            path.as_deref(),
+            req.strict,
+            &snapshot,
+            &coord,
+            upstream,
+        ) {
             Ok(judgment) => judgments.push(judgment),
             Err(error) => {
                 // A later invalid response must not erase an earlier proven
@@ -2212,6 +2238,7 @@ fn judge_path(
     strict: bool,
     snapshot: &crate::store::RoomSnapshot,
     coord: &crate::hooks_config::CoordinationConfig,
+    upstream: crate::upstream_drift::Probe<'_>,
 ) -> RallyResult<PathJudgment> {
     let outcome = build_check(
         "before-write".to_string(),
@@ -2221,9 +2248,12 @@ fn judge_path(
         strict,
         snapshot,
         coord,
-        // The native host hook surfaces only `stop` findings, and the overwrite
-        // guard is `warn`-only, so it is not probed on this per-write hot path.
+        // The overwrite guard is `warn`-only and hashes file content, so it is
+        // not probed on this per-write hot path.
         None,
+        // Behind-upstream is the one warning the hook surfaces (as advisory
+        // context; it never denies). Its common case reads a few ref files.
+        Some(upstream),
     )?;
     let value = serde_json::to_value(&outcome.data).unwrap_or_else(|_| json!({}));
     let check = value.get("check").cloned().unwrap_or_else(|| json!({}));
@@ -3365,5 +3395,93 @@ mod tests {
             stdin: read_raw.to_string(),
         });
         assert_eq!(read_out, json!({"decision": "allow"}));
+    }
+
+    /// The behind-upstream warning reaches the model channel of every host and
+    /// never turns an allowed write into a denied one, strict or not.
+    #[test]
+    fn behind_upstream_warning_reaches_the_agent_without_denying_the_write() {
+        let fx = crate::upstream_drift::tests::Remote::new("hook-behind-upstream");
+        fx.peer_pushes_a_and_work_fetches();
+        let work = fx.work();
+        let snapshot = crate::store::RoomSnapshot::default();
+        let probe = crate::upstream_drift::Probe {
+            base: &work,
+            budget: Duration::from_secs(5),
+        };
+        for strict in [false, true] {
+            let judgment = judge_path(
+                "claude_code:c1",
+                Some("a.txt"),
+                strict,
+                &snapshot,
+                &Default::default(),
+                probe,
+            )
+            .expect("judged");
+            assert!(judgment.allow);
+            let check = aggregate_checks(vec![judgment]);
+            assert!(check.allow);
+            let claude = render_before_write(
+                HostFamily::ClaudeCode,
+                "claude_code:c1",
+                Some(&check),
+                strict,
+            );
+            assert_eq!(
+                claude["hookSpecificOutput"]["permissionDecision"], "allow",
+                "{claude:#}"
+            );
+            let context = claude["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no additionalContext: {claude:#}"));
+            assert!(
+                context.contains("origin/main has 2 commits changing a.txt"),
+                "{context}"
+            );
+            assert!(
+                context.contains("Pull or rebase before editing"),
+                "{context}"
+            );
+            assert!(
+                !context.contains("rally next"),
+                "a warning must not redirect the agent: {context}"
+            );
+            assert!(!context.contains("BLOCKING"), "{context}");
+
+            let codex = render_before_write(HostFamily::Codex, "codex", Some(&check), strict);
+            assert!(
+                codex["hookSpecificOutput"]["additionalContext"].is_string(),
+                "{codex:#}"
+            );
+            let gemini = render_before_write(HostFamily::Gemini, "gemini", Some(&check), strict);
+            assert!(gemini.get("decision").is_none(), "{gemini:#}");
+            let cursor = render_before_write(HostFamily::Cursor, "cursor", Some(&check), strict);
+            assert_eq!(cursor["permission"], "allow");
+            let antigravity =
+                render_before_write(HostFamily::Antigravity, "antigravity", Some(&check), strict);
+            assert_eq!(antigravity["decision"], "allow");
+        }
+
+        // A path upstream did not change stays the neutral envelope.
+        let quiet = judge_path(
+            "claude_code:c1",
+            Some("b.txt"),
+            false,
+            &snapshot,
+            &Default::default(),
+            probe,
+        )
+        .expect("judged");
+        let quiet = aggregate_checks(vec![quiet]);
+        assert_eq!(
+            render_before_write(
+                HostFamily::ClaudeCode,
+                "claude_code:c1",
+                Some(&quiet),
+                false
+            ),
+            json!({})
+        );
     }
 }

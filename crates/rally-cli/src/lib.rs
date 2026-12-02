@@ -173,6 +173,7 @@ mod test_git_fixture;
 pub(crate) mod test_temp_root;
 mod text_spacing;
 mod tier_fit;
+mod upstream_drift;
 pub mod worktree_gc;
 mod worktree_guard;
 mod worktree_plan;
@@ -8959,6 +8960,10 @@ fn command_check(args: CheckArgs) -> Result<Output> {
         None
     };
 
+    // Behind-upstream is judged in the caller's own checkout: inside a linked
+    // worktree that is the worktree, not the common repo root the room uses.
+    let upstream_probe = caller_checkout_root().ok();
+
     // B-perf fast path: when the snapshot cache is fresh AND already records
     // our tool's presence, project the check from the cached `RoomSnapshot`
     // without taking the room mutation lock or opening SQLite. This is the
@@ -8979,6 +8984,7 @@ fn command_check(args: CheckArgs) -> Result<Output> {
             &cached,
             &crate::hooks_config::resolve_coordination(&repo_root_path).unwrap_or_default(),
             Some(&repo_root_path),
+            upstream_probe.as_deref().map(cli_upstream_probe),
         )?;
         let body = envelope("check", SCHEMA_CHECK, check.data)?;
         let text = format!("check findings={} (cached)", check.finding_count);
@@ -9007,10 +9013,19 @@ fn command_check(args: CheckArgs) -> Result<Output> {
         &snapshot,
         &crate::hooks_config::resolve_coordination(room.repo_root()).unwrap_or_default(),
         Some(room.repo_root()),
+        upstream_probe.as_deref().map(cli_upstream_probe),
     )?;
     let body = envelope("check", SCHEMA_CHECK, check.data)?;
     let text = format!("check findings={}", check.finding_count);
     Ok(Output::new(args.json, text, body).with_exit_code(check.exit_code))
+}
+
+/// One bounded `git log` on a cache miss, well inside the CLI's 3 s watchdog.
+fn cli_upstream_probe(base: &Path) -> crate::upstream_drift::Probe<'_> {
+    crate::upstream_drift::Probe {
+        base,
+        budget: Duration::from_millis(1_000),
+    }
 }
 
 /// `rally hook <phase>` — the native host-hook entrypoint.
