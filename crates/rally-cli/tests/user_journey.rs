@@ -1842,6 +1842,30 @@ fn rally_runs_and_injects_managed_tmux_sessions() {
 }
 
 #[test]
+fn rally_run_agy_and_antigravity_aliases_clear_allowlist_in_dry_run() {
+    let _run_guard = serialize_rally_run();
+    let workspace = Workspace::new("rally-run-agy-aliases");
+
+    for alias in ["agy", "antigravity"] {
+        let dry_run = workspace.json(&[
+            "run",
+            alias,
+            "--json",
+            "--name",
+            "lane",
+            "--backend",
+            "tmux",
+            "--dry-run",
+        ]);
+        assert_eq!(dry_run["schema"], "agent-rally.command.run.v1");
+        assert_eq!(dry_run["data"]["run"]["mode"], "dry-run");
+        assert_eq!(dry_run["data"]["run"]["session"]["agent"], "agy");
+        assert_eq!(dry_run["data"]["run"]["session"]["session_id"], "agy-lane-01");
+        assert_eq!(dry_run["data"]["run"]["session"]["tool"], "agy:lane-01");
+    }
+}
+
+#[test]
 fn rally_stop_tombstones_session_when_backend_stop_fails() {
     let _run_guard = serialize_rally_run();
     let workspace = Workspace::new("rally-stop-stale-target");
