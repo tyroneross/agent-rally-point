@@ -7013,13 +7013,12 @@ fn command_check_ci(args: CheckCiArgs) -> Result<Output> {
 }
 
 fn detect_rally_distribution(executable_path: Option<&str>) -> String {
-    if let Some(path) = executable_path {
-        if path.contains("Easy Terminal.app")
+    if let Some(path) = executable_path
+        && (path.contains("Easy Terminal.app")
             || path.contains("/rally-core/")
-            || path.contains("/rally-bin/")
-        {
-            return "easy-terminal-bundled".to_string();
-        }
+            || path.contains("/rally-bin/"))
+    {
+        return "easy-terminal-bundled".to_string();
     }
     "local-standalone".to_string()
 }
@@ -7785,7 +7784,10 @@ fn command_status_post(json: bool, mut args: cli::StatusPostArgs) -> Result<Outp
     {
         let state = agent_state::project_presence_to_state(prev)
             .unwrap_or(agent_state::AgentState::Idle { wake_after: None });
-        let text = format!("status post tool={} seq={} coalesced=true", args.tool, prev.seq);
+        let text = format!(
+            "status post tool={} seq={} coalesced=true",
+            args.tool, prev.seq
+        );
         let body = envelope(
             "status_post",
             SCHEMA_STATUS_POST,

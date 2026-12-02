@@ -353,9 +353,11 @@ mod tests {
 
     #[test]
     fn superseded_lead_decisions_do_not_evict_fresh_peers() {
-        let mut snapshot = RoomSnapshot::default();
-        snapshot.lead = Some("antigravity:current".into());
-        snapshot.lead_epoch = Some(50);
+        let mut snapshot = RoomSnapshot {
+            lead: Some("antigravity:current".into()),
+            lead_epoch: Some(50),
+            ..Default::default()
+        };
         for seq in 1..20 {
             snapshot.current_decisions.push(crate::Fact {
                 kind: FactKind::Decision,
@@ -387,7 +389,10 @@ mod tests {
 
         let v = compose(&snapshot, "antigravity:current", &[], None, 6000);
         assert_eq!(v["data"]["budget"]["over_budget"], false);
-        assert_eq!(v["data"]["inventory"]["superseded_lead_decisions_omitted"], 19);
+        assert_eq!(
+            v["data"]["inventory"]["superseded_lead_decisions_omitted"],
+            19
+        );
         assert_eq!(v["data"]["decisions"].as_array().unwrap().len(), 1);
         assert_eq!(v["data"]["peers"].as_array().unwrap().len(), 1);
         assert_eq!(v["data"]["peers"][0]["tool"], "claude_code:live");

@@ -299,7 +299,12 @@ fn run_probe(args: &RoutesArgs, room: &RoomStore, views: &[SessionView]) -> Resu
     let snapshot = room.snapshot()?;
     let probe_facts = room.facts()?;
     let probe_withdrawn = crate::retraction::retracted_ids(&probe_facts);
-    let role = role_for(&probe_facts, &probe_withdrawn, target, snapshot.lead.as_deref());
+    let role = role_for(
+        &probe_facts,
+        &probe_withdrawn,
+        target,
+        snapshot.lead.as_deref(),
+    );
     let nonce = format!("RALLY_CONNECTION_{}", uuid::Uuid::new_v4().simple());
     let delivery_token = format!("RALLY_ROUTE_DELIVERY_{}", uuid::Uuid::new_v4().simple());
     let probe = Probe {
@@ -414,7 +419,12 @@ pub(crate) fn command(args: RoutesArgs) -> Result<Output> {
     // Put the explicitly tested target in the bounded projection.
     views.sort_by_key(|v| args.probe.as_deref() != Some(v.session.tool.as_str()));
     for view in views.iter().take(MAX_ROUTES) {
-        let role = role_for(&facts, &withdrawn, &view.session.tool, snapshot.lead.as_deref());
+        let role = role_for(
+            &facts,
+            &withdrawn,
+            &view.session.tool,
+            snapshot.lead.as_deref(),
+        );
         routes.push(route(
             view,
             &facts,
