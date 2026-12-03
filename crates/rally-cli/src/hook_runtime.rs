@@ -2041,6 +2041,19 @@ pub(crate) fn run_before_write(req: HookRequest) -> Value {
         return abort_transaction(&root, &session, &tool, host, "coordination budget exceeded");
     }
 
+    // Start the behind-upstream lookup now, on its own thread, so it overlaps
+    // the room open, snapshot and claim stages. The claim path never waits on
+    // it: its answer is collected after the append, or dropped.
+    let upstream_lookup = (!paths.is_empty()).then(|| {
+        spawn_upstream_lookup(
+            root.clone(),
+            paths.clone(),
+            deadline
+                .remaining()
+                .saturating_sub(Duration::from_millis(2 * STAGE_MARGIN_MS)),
+        )
+    });
+
     let room = match RoomStore::open_at(root.clone()) {
         Ok(room) => room,
         Err(error) => {
@@ -2177,19 +2190,15 @@ pub(crate) fn run_before_write(req: HookRequest) -> Value {
     }
     trace.mark("append");
 
-    // Behind-upstream runs only now, after the claim was judged and appended:
-    // it is advisory, so it gets the time the claim did not need and can never
-    // take time the claim needed. One prober serves every path (one `git log`
-    // per checkout), and it stops short of the deadline by the render margin.
-    if !paths.is_empty() {
-        let prober = crate::upstream_drift::Prober::new(
-            &root,
-            Duration::from_millis(UPSTREAM_PROBE_MAX_MS * budget_scale()),
-            deadline
-                .remaining()
-                .saturating_sub(Duration::from_millis(2 * STAGE_MARGIN_MS)),
-        );
-        aggregate.local_notes = upstream_notes(&paths, &prober);
+    // Collect the behind-upstream lookup only now, after the claim was judged
+    // and appended, and wait for it only until the render margin. It ran
+    // alongside the room work, so a slow `git log` overlaps that work instead
+    // of following it, and the claim never waits on it.
+    if let Some(pending) = upstream_lookup {
+        let wait = deadline
+            .remaining()
+            .saturating_sub(Duration::from_millis(2 * STAGE_MARGIN_MS));
+        aggregate.local_notes = pending.recv_timeout(wait).unwrap_or_default();
     }
     trace.mark("upstream");
 
@@ -2339,8 +2348,33 @@ fn judge_path(
     })
 }
 
+/// Run [`upstream_notes`] on a worker thread with its own allowance. The
+/// receiver yields the notes, or nothing if the caller stops waiting first.
+fn spawn_upstream_lookup(
+    root: PathBuf,
+    paths: Vec<String>,
+    allowance: Duration,
+) -> std::sync::mpsc::Receiver<Vec<String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cap = Duration::from_millis(UPSTREAM_PROBE_MAX_MS * budget_scale());
+    // Test seam, compiled out of release builds: a test that checks what the
+    // lookup reports (not how fast) lifts the cap so a loaded machine cannot
+    // turn its answer into a timeout.
+    #[cfg(debug_assertions)]
+    let cap = std::env::var("RALLY_TEST_UPSTREAM_CAP_MS")
+        .ok()
+        .and_then(|ms| ms.trim().parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(cap);
+    std::thread::spawn(move || {
+        let prober = crate::upstream_drift::Prober::new(&root, cap, allowance);
+        let _ = tx.send(upstream_notes(&paths, &prober));
+    });
+    rx
+}
+
 /// Behind-upstream warnings for an edit's paths, from one prober shared across
-/// them. Called after the claim stage with whatever time is left.
+/// them.
 fn upstream_notes(paths: &[String], prober: &crate::upstream_drift::Prober<'_>) -> Vec<String> {
     paths
         .iter()

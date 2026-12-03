@@ -1749,8 +1749,10 @@ fn codex_claim_scope(fx: &Fixture, body: &Value) -> Vec<Value> {
 }
 
 /// Eight paths in one edit and a git directory the cache cannot be written to:
-/// the edit runs ONE upstream lookup (counted, not timed), the warning still
-/// arrives once, and auto-claim covers every path.
+/// the edit runs ONE upstream lookup (counted, not timed), auto-claim covers
+/// every path, and the warning arrives once. The hook deadline and the lookup
+/// cap are lifted so machine load cannot turn the answer into a timeout; how
+/// the hook behaves when the lookup is slow is the next test's job.
 #[test]
 #[cfg(debug_assertions)]
 fn eight_path_edit_with_unwritable_cache_still_auto_claims() {
@@ -1761,11 +1763,18 @@ fn eight_path_edit_with_unwritable_cache_still_auto_claims() {
     let lookups = side.join("git-lookups.log");
     fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o555)).unwrap();
     let out = fx.run_bin_stdin(
-        &["hook", "before-write", "--tool", "codex:eight"],
+        &[
+            "hook",
+            "before-write",
+            "--tool",
+            "codex:eight",
+            "--timeout-ms",
+            "60000",
+        ],
         &eight_path_envelope(),
         &[
             ("RALLY_SESSION_ID", "sess-eight"),
-            ("RALLY_HOOK_MS_BUDGET_SCALE", "4"),
+            ("RALLY_TEST_UPSTREAM_CAP_MS", "50000"),
             ("RALLY_TEST_UPSTREAM_GIT_LOG", lookups.to_str().unwrap()),
         ],
     );
@@ -1777,6 +1786,10 @@ fn eight_path_edit_with_unwritable_cache_still_auto_claims() {
     );
     let body: Value = serde_json::from_slice(&out.stdout)
         .unwrap_or_else(|e| panic!("not JSON: {e}: {}", String::from_utf8_lossy(&out.stdout)));
+    assert_eq!(codex_claim_scope(&fx, &body).len(), 8, "every path claimed");
+    let runs = fs::read_to_string(&lookups).unwrap_or_default();
+    assert_eq!(runs.lines().count(), 1, "eight paths, one lookup: {runs}");
+    assert!(!git_dir.join("rally-upstream-changes").exists());
     let context = body["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .unwrap_or_else(|| panic!("no additionalContext: {body:#}"));
@@ -1785,15 +1798,12 @@ fn eight_path_edit_with_unwritable_cache_still_auto_claims() {
         "{context}"
     );
     assert_eq!(context.matches("commit changing").count(), 1, "{context}");
-    assert!(!git_dir.join("rally-upstream-changes").exists());
-    let runs = fs::read_to_string(&lookups).unwrap_or_default();
-    assert_eq!(runs.lines().count(), 1, "eight paths, one lookup: {runs}");
-    assert_eq!(codex_claim_scope(&fx, &body).len(), 8, "every path claimed");
 }
 
 /// The claim never waits on the drift lookup: with `git log` slowed past the
-/// whole lookup allowance, all eight paths are still claimed and the hook
-/// returns its normal envelope, only without the warning.
+/// lookup's whole cap, all eight paths are still claimed and the hook returns
+/// its normal envelope, only without the warning. The 10 s deadline is room
+/// for the claim stages on a loaded machine; the lookup stops at its own cap.
 #[test]
 #[cfg(debug_assertions)]
 fn a_drift_lookup_that_never_finishes_cannot_cost_the_auto_claim() {
@@ -1801,7 +1811,14 @@ fn a_drift_lookup_that_never_finishes_cannot_cost_the_auto_claim() {
     let (fx, side) = behind_fixture("behind-slow-git");
     let lookups = side.join("git-lookups.log");
     let out = fx.run_bin_stdin(
-        &["hook", "before-write", "--tool", "codex:slow"],
+        &[
+            "hook",
+            "before-write",
+            "--tool",
+            "codex:slow",
+            "--timeout-ms",
+            "10000",
+        ],
         &eight_path_envelope(),
         &[
             ("RALLY_SESSION_ID", "sess-slow"),
@@ -1816,9 +1833,9 @@ fn a_drift_lookup_that_never_finishes_cannot_cost_the_auto_claim() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(!stdout.contains("did not complete"), "{stdout}");
-    assert!(!stdout.contains("commit changing"), "{stdout}");
     let body: Value = serde_json::from_str(stdout.trim_end())
         .unwrap_or_else(|e| panic!("not JSON: {e}: {stdout}"));
+    assert_eq!(codex_claim_scope(&fx, &body).len(), 8, "every path claimed");
     assert_eq!(
         fs::read_to_string(&lookups)
             .unwrap_or_default()
@@ -1826,7 +1843,7 @@ fn a_drift_lookup_that_never_finishes_cannot_cost_the_auto_claim() {
             .count(),
         1
     );
-    assert_eq!(codex_claim_scope(&fx, &body).len(), 8, "every path claimed");
+    assert!(!stdout.contains("commit changing"), "{stdout}");
 }
 
 #[test]
@@ -1849,6 +1866,10 @@ fn behind_upstream_warning_reaches_claude_through_the_hook_and_never_denies() {
                 ("RALLY_SESSION_ID", "sess-behind"),
                 ("RALLY_HOOK_STRICT", if strict { "1" } else { "0" }),
                 ("RALLY_HOOK_MS_BUDGET_SCALE", "4"),
+                // What the warning says and where it lands is under test,
+                // not how fast: lift the hook deadline and the lookup cap.
+                ("RALLY_HOOK_TIMEOUT_MS", "60000"),
+                ("RALLY_TEST_UPSTREAM_CAP_MS", "50000"),
             ],
         );
         assert!(
