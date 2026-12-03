@@ -1704,35 +1704,95 @@ fn git(dir: &Path, args: &[&str]) {
     );
 }
 
+/// A fixture whose repo is a real clone one peer commit (changing `a.txt`)
+/// behind `origin/main`, with a `.rally` room directory.
+fn behind_fixture(name: &str) -> (Fixture, TempRoot) {
+    let fx = Fixture::bare(name);
+    let side = TempRoot::new("native-hook-behind-side");
+    let remote = side.join("remote.git");
+    fs::create_dir_all(&remote).unwrap();
+    git(&remote, &["init", "-q", "--bare", "-b", "main"]);
+    git(&fx.repo, &["init", "-q", "-b", "main"]);
+    fs::write(fx.repo.join("a.txt"), "a1\n").unwrap();
+    git(&fx.repo, &["add", "a.txt"]);
+    git(&fx.repo, &["commit", "-q", "-m", "seed"]);
+    git(
+        &fx.repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git(&fx.repo, &["push", "-q", "-u", "origin", "main"]);
+    git(&side, &["clone", "-q", remote.to_str().unwrap(), "peer"]);
+    let peer = side.join("peer");
+    fs::write(peer.join("a.txt"), "a2\n").unwrap();
+    git(&peer, &["commit", "-q", "-am", "peer edit"]);
+    git(&peer, &["push", "-q", "origin", "main"]);
+    git(&fx.repo, &["fetch", "-q", "origin"]);
+    fs::create_dir_all(fx.repo.join(".rally")).unwrap();
+    (fx, side)
+}
+
+/// Eight paths in one edit, a git directory the cache cannot be written to,
+/// and a `git log` slowed to 600 ms: the edit pays for one lookup, the warning
+/// still arrives, and auto-claim still covers every path.
+#[test]
+#[cfg(debug_assertions)]
+fn eight_path_edit_with_unwritable_cache_still_auto_claims() {
+    use std::os::unix::fs::PermissionsExt as _;
+    warm_up();
+    let (fx, _side) = behind_fixture("behind-eight");
+    let git_dir = fx.repo.join(".git");
+    fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let mut patch = vec!["*** Update File: a.txt".to_string()];
+    patch.extend((0..7).map(|i| format!("*** Add File: src/f{i}.rs")));
+    let envelope = json!({"tool_name":"apply_patch","tool_input":{"command": patch.join("\n")}});
+    let began = Instant::now();
+    let out = fx.run_bin_stdin(
+        &["hook", "before-write", "--tool", "codex:eight"],
+        &envelope.to_string(),
+        &[
+            ("RALLY_SESSION_ID", "sess-eight"),
+            ("RALLY_HOOK_MS_BUDGET_SCALE", "4"),
+            ("RALLY_TEST_UPSTREAM_GIT_DELAY_MS", "600"),
+        ],
+    );
+    let elapsed = began.elapsed();
+    fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("not JSON: {e}: {}", String::from_utf8_lossy(&out.stdout)));
+    let context = body["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no additionalContext: {body:#}"));
+    assert!(
+        context.contains("origin/main has 1 commit changing a.txt"),
+        "{context}"
+    );
+    assert_eq!(context.matches("commit changing").count(), 1, "{context}");
+    assert!(!git_dir.join("rally-upstream-changes").exists());
+    // Eight misses at 600 ms each would be 4.8 s; one is 0.6 s.
+    assert!(elapsed < Duration::from_millis(2_500), "took {elapsed:?}");
+    let claims = fx.active_claims();
+    let claim = claims
+        .iter()
+        .find(|c| c["tool"].as_str().is_some_and(|t| t.starts_with("codex:")))
+        .unwrap_or_else(|| panic!("auto-claim missing: {claims:#?}\n{body:#}"));
+    let scope = claim["scope"].as_array().unwrap();
+    assert_eq!(scope.len(), 8, "every path claimed: {scope:?}");
+}
+
 #[test]
 fn behind_upstream_warning_reaches_claude_through_the_hook_and_never_denies() {
     warm_up();
     for strict in [false, true] {
-        let fx = Fixture::bare(if strict {
+        let (fx, _side) = behind_fixture(if strict {
             "behind-strict"
         } else {
             "behind-advisory"
         });
-        let side = TempRoot::new("native-hook-behind-side");
-        let remote = side.join("remote.git");
-        fs::create_dir_all(&remote).unwrap();
-        git(&remote, &["init", "-q", "--bare", "-b", "main"]);
-        git(&fx.repo, &["init", "-q", "-b", "main"]);
-        fs::write(fx.repo.join("a.txt"), "a1\n").unwrap();
-        git(&fx.repo, &["add", "a.txt"]);
-        git(&fx.repo, &["commit", "-q", "-m", "seed"]);
-        git(
-            &fx.repo,
-            &["remote", "add", "origin", remote.to_str().unwrap()],
-        );
-        git(&fx.repo, &["push", "-q", "-u", "origin", "main"]);
-        git(&side, &["clone", "-q", remote.to_str().unwrap(), "peer"]);
-        let peer = side.join("peer");
-        fs::write(peer.join("a.txt"), "a2\n").unwrap();
-        git(&peer, &["commit", "-q", "-am", "peer edit"]);
-        git(&peer, &["push", "-q", "origin", "main"]);
-        git(&fx.repo, &["fetch", "-q", "origin"]);
-        fs::create_dir_all(fx.repo.join(".rally")).unwrap();
 
         let stdin = json!({"tool_name":"Edit","tool_input":{"file_path":"a.txt"}}).to_string();
         let out = fx.run_shell(

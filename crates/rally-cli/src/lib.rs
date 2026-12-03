@@ -8964,7 +8964,8 @@ fn command_check(args: CheckArgs) -> Result<Output> {
 
     // Behind-upstream is judged in the caller's own checkout: inside a linked
     // worktree that is the worktree, not the common repo root the room uses.
-    let upstream_probe = caller_checkout_root().ok();
+    let checkout_root = caller_checkout_root().ok();
+    let upstream_prober = checkout_root.as_deref().map(cli_upstream_prober);
 
     // B-perf fast path: when the snapshot cache is fresh AND already records
     // our tool's presence, project the check from the cached `RoomSnapshot`
@@ -8986,7 +8987,7 @@ fn command_check(args: CheckArgs) -> Result<Output> {
             &cached,
             &crate::hooks_config::resolve_coordination(&repo_root_path).unwrap_or_default(),
             Some(&repo_root_path),
-            upstream_probe.as_deref().map(cli_upstream_probe),
+            upstream_prober.as_ref(),
         )?;
         let body = envelope("check", SCHEMA_CHECK, check.data)?;
         let text = format!("check findings={} (cached)", check.finding_count);
@@ -9015,7 +9016,7 @@ fn command_check(args: CheckArgs) -> Result<Output> {
         &snapshot,
         &crate::hooks_config::resolve_coordination(room.repo_root()).unwrap_or_default(),
         Some(room.repo_root()),
-        upstream_probe.as_deref().map(cli_upstream_probe),
+        upstream_prober.as_ref(),
     )?;
     let body = envelope("check", SCHEMA_CHECK, check.data)?;
     let text = format!("check findings={}", check.finding_count);
@@ -9023,11 +9024,9 @@ fn command_check(args: CheckArgs) -> Result<Output> {
 }
 
 /// One bounded `git log` on a cache miss, well inside the CLI's 3 s watchdog.
-fn cli_upstream_probe(base: &Path) -> crate::upstream_drift::Probe<'_> {
-    crate::upstream_drift::Probe {
-        base,
-        budget: Duration::from_millis(1_000),
-    }
+fn cli_upstream_prober(base: &Path) -> crate::upstream_drift::Prober<'_> {
+    let limit = Duration::from_millis(1_000);
+    crate::upstream_drift::Prober::new(base, limit, limit)
 }
 
 /// `rally hook <phase>` — the native host-hook entrypoint.

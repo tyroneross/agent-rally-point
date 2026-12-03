@@ -8,28 +8,36 @@
 //! Hot-path budget. The before-write hook runs on every edit, so the common case
 //! must not start a process:
 //!
-//! 1. HEAD, the branch's upstream (from `.git/config`), and both commit ids are
-//!    read straight from the git directory: loose ref files, then `packed-refs`.
-//!    When HEAD and upstream name the same commit, the answer is "not behind"
-//!    with no subprocess. That is the usual state.
+//! 1. HEAD, the branch's upstream (from `.git/config`, mapped through the
+//!    remote's fetch refspecs), and both commit ids are read straight from the
+//!    git directory: loose ref files, then `packed-refs`. When HEAD and upstream
+//!    name the same commit, the answer is "not behind" with no subprocess. That
+//!    is the usual state.
 //! 2. When they differ, the set of paths changed by `HEAD..upstream` is read from
 //!    a cache file in the checkout's git directory, keyed by both commit ids.
-//! 3. Only on a cache miss does one bounded `git log` run, and its result (or the
-//!    fact that it ran out of time) is cached under the same key, so the next
-//!    edit pays nothing until a commit or fetch moves either ref.
+//! 3. Only on a cache miss does one bounded `git log` run, and its result is
+//!    cached under the same key, so the next edit pays nothing until a commit or
+//!    fetch moves either ref.
+//!
+//! One [`Prober`] serves one edit: every path in a multi-file edit shares the
+//! per-checkout answer in memory, so an edit pays at most one `git log` per
+//! checkout, and every miss is charged against the edit's remaining allowance.
 //!
 //! Local refs only: nothing here fetches. Stale remote-tracking refs make silence
 //! meaningless, so the age of the last fetch (`FETCH_HEAD` mtime) travels with a
 //! positive answer.
 //!
-//! Every unsupported shape (detached HEAD, no upstream, reftable storage, a
-//! symlinked or unreadable git directory, a git that fails) answers "nothing to
-//! say", never an error: this is an advisory on a path that must not fail.
+//! Every unsupported shape (detached HEAD, no upstream, no fetch refspec mapping
+//! the upstream, reftable storage, a symlinked or unreadable git directory, a
+//! git that fails) answers "nothing to say", never an error: this is an advisory
+//! on a path that must not fail.
 
+use std::cell::{Cell, RefCell};
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime};
+use std::rc::Rc;
+use std::time::{Duration, Instant, SystemTime};
 
 /// Cap on commits walked. A checkout this far behind will be told "at least".
 const MAX_COMMITS: usize = 2_000;
@@ -37,7 +45,8 @@ const MAX_COMMITS: usize = 2_000;
 const MAX_OUTPUT_BYTES: u64 = 8 << 20;
 /// Cache file name inside the checkout's own git directory (per worktree).
 const CACHE_FILE: &str = "rally-upstream-changes";
-const CACHE_MAGIC: &str = "rally-upstream-changes/v1";
+/// v2: records are `<count>\t<path>\0`, so any path git can hold round-trips.
+const CACHE_MAGIC: &str = "rally-upstream-changes/v2";
 /// A timeout is remembered only when git had at least this long: a call whose
 /// budget was squeezed by a slow hook start says nothing about git's speed.
 const MIN_BUDGET_TO_REMEMBER_TIMEOUT: Duration = Duration::from_millis(200);
@@ -60,16 +69,6 @@ const GIT_SCOPE_ENV: &[&str] = &[
     "GIT_NAMESPACE",
 ];
 
-/// Where to look and how long a cache miss may take.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Probe<'a> {
-    /// Directory a relative `--path` is resolved against.
-    pub(crate) base: &'a Path,
-    /// Wall-clock allowance for the one `git log` a cache miss runs. Zero means
-    /// "answer from refs and cache only".
-    pub(crate) budget: Duration,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Drift {
     /// Upstream commits, absent from HEAD, that change the file.
@@ -84,83 +83,148 @@ pub(crate) struct Drift {
     pub(crate) fetch_age_secs: Option<i64>,
 }
 
+/// One edit's view of upstream drift. Create one per before-write transaction
+/// and ask it about every path the edit touches.
+pub(crate) struct Prober<'a> {
+    /// Directory a relative path is resolved against.
+    base: &'a Path,
+    /// Longest any single `git log` may run.
+    cap: Duration,
+    /// Nothing is spent past this instant, however many checkouts the edit
+    /// spans. A miss gets `min(cap, until - now)`.
+    until: Instant,
+    /// Per git directory: the answer already computed for this edit (`None`
+    /// = nothing to say for any path in that checkout).
+    views: RefCell<Vec<(PathBuf, Option<Rc<View>>)>>,
+    git_runs: Cell<usize>,
+}
+
+struct View {
+    top: PathBuf,
+    display: Option<String>,
+    fetch_age_secs: Option<i64>,
+    truncated: bool,
+    counts: Vec<(String, usize)>,
+}
+
 struct Checkout {
     top: PathBuf,
     git_dir: PathBuf,
     common_dir: PathBuf,
 }
 
-/// The upstream commits this checkout lacks that change `path`, or `None` when
-/// there are none or the question cannot be answered cheaply and safely.
-pub(crate) fn behind_upstream(path: &str, probe: Probe<'_>) -> Option<Drift> {
-    let rel = path.strip_prefix("file:").unwrap_or(path);
-    if rel.is_empty() {
-        return None;
-    }
-    let file = if Path::new(rel).is_absolute() {
-        PathBuf::from(rel)
-    } else {
-        probe.base.join(rel)
-    };
-    let file = existing_prefix_canonical(&file)?;
-    let checkout = find_checkout(&file)?;
-    let repo_rel = relative_slash(&checkout.top, &file)?;
-
-    let head = std::fs::read_to_string(checkout.git_dir.join("HEAD")).ok()?;
-    let branch_ref = head.trim().strip_prefix("ref: ")?.trim();
-    let branch = branch_ref.strip_prefix("refs/heads/")?;
-    let config = std::fs::read_to_string(checkout.common_dir.join("config")).ok()?;
-    let (remote, merge) = branch_upstream(&config, branch)?;
-    let upstream_ref = if remote == "." {
-        merge.clone()
-    } else {
-        format!(
-            "refs/remotes/{remote}/{}",
-            merge.strip_prefix("refs/heads/")?
-        )
-    };
-    let head_oid = resolve_ref(&checkout, branch_ref)?;
-    let upstream_oid = resolve_ref(&checkout, &upstream_ref)?;
-    if head_oid == upstream_oid {
-        return None;
-    }
-
-    let changes = match read_cache(&checkout.git_dir, &head_oid, &upstream_oid) {
-        Some(cached) => cached,
-        None => {
-            let computed = changed_paths(&checkout.top, &head_oid, &upstream_oid, probe.budget)?;
-            write_cache(&checkout.git_dir, &head_oid, &upstream_oid, &computed);
-            computed
+impl<'a> Prober<'a> {
+    /// `cap` bounds one `git log`; `allowance` bounds the whole edit.
+    pub(crate) fn new(base: &'a Path, cap: Duration, allowance: Duration) -> Self {
+        Self {
+            base,
+            cap,
+            until: Instant::now() + allowance,
+            views: RefCell::new(Vec::new()),
+            git_runs: Cell::new(0),
         }
-    };
-    let Changes::Known { truncated, counts } = changes else {
-        return None;
-    };
-    let commits = counts
-        .iter()
-        .find(|(changed, _)| changed == &repo_rel)
-        .map(|(_, count)| *count)?;
-    if commits == 0 {
-        return None;
     }
-    let display = if remote == "." {
-        merge
-            .strip_prefix("refs/heads/")
-            .unwrap_or(&merge)
-            .to_string()
-    } else {
-        upstream_ref
-            .strip_prefix("refs/remotes/")
-            .unwrap_or(&upstream_ref)
-            .to_string()
-    };
-    Some(Drift {
-        commits,
-        at_least: truncated,
-        upstream: command_safe(&display).then_some(display),
-        repo_rel,
-        fetch_age_secs: fetch_age_secs(&checkout.common_dir),
-    })
+
+    /// How many `git log` processes this prober started.
+    #[cfg(test)]
+    pub(crate) fn git_runs(&self) -> usize {
+        self.git_runs.get()
+    }
+
+    /// The upstream commits this checkout lacks that change `path`, or `None`
+    /// when there are none or the question cannot be answered in budget.
+    pub(crate) fn behind(&self, path: &str) -> Option<Drift> {
+        let rel = path.strip_prefix("file:").unwrap_or(path);
+        if rel.is_empty() {
+            return None;
+        }
+        let file = if Path::new(rel).is_absolute() {
+            PathBuf::from(rel)
+        } else {
+            self.base.join(rel)
+        };
+        let file = existing_prefix_canonical(&file)?;
+        let checkout = find_checkout(&file)?;
+        let view = self.view_for(&checkout)?;
+        let repo_rel = relative_slash(&view.top, &file)?;
+        let commits = view
+            .counts
+            .iter()
+            .find(|(changed, _)| changed == &repo_rel)
+            .map(|(_, count)| *count)
+            .filter(|count| *count > 0)?;
+        Some(Drift {
+            commits,
+            at_least: view.truncated,
+            upstream: view.display.clone(),
+            repo_rel,
+            fetch_age_secs: view.fetch_age_secs,
+        })
+    }
+
+    fn view_for(&self, checkout: &Checkout) -> Option<Rc<View>> {
+        let key = checkout
+            .git_dir
+            .canonicalize()
+            .unwrap_or_else(|_| checkout.git_dir.clone());
+        if let Some((_, cached)) = self.views.borrow().iter().find(|(k, _)| *k == key) {
+            return cached.clone();
+        }
+        let view = self.compute(checkout).map(Rc::new);
+        self.views.borrow_mut().push((key, view.clone()));
+        view
+    }
+
+    fn compute(&self, checkout: &Checkout) -> Option<View> {
+        let head = std::fs::read_to_string(checkout.git_dir.join("HEAD")).ok()?;
+        let branch_ref = head.trim().strip_prefix("ref: ")?.trim();
+        let branch = branch_ref.strip_prefix("refs/heads/")?;
+        let config = std::fs::read_to_string(checkout.common_dir.join("config")).ok()?;
+        let (remote, merge) = branch_upstream(&config, branch)?;
+        let upstream_ref = if remote == "." {
+            merge.clone()
+        } else {
+            map_through_refspecs(&remote_fetch_refspecs(&config, &remote), &merge)?
+        };
+        let head_oid = resolve_ref(checkout, branch_ref)?;
+        let upstream_oid = resolve_ref(checkout, &upstream_ref)?;
+        if head_oid == upstream_oid {
+            return None;
+        }
+        let budget = self
+            .cap
+            .min(self.until.saturating_duration_since(Instant::now()));
+        let changes = match read_cache(&checkout.git_dir, &head_oid, &upstream_oid, budget) {
+            Some(cached) => cached,
+            None => {
+                self.git_runs.set(self.git_runs.get() + 1);
+                let computed = changed_paths(&checkout.top, &head_oid, &upstream_oid, budget)?;
+                write_cache(&checkout.git_dir, &head_oid, &upstream_oid, &computed);
+                computed
+            }
+        };
+        let Changes::Known { truncated, counts } = changes else {
+            return None;
+        };
+        let display = if remote == "." {
+            merge
+                .strip_prefix("refs/heads/")
+                .unwrap_or(&merge)
+                .to_string()
+        } else {
+            upstream_ref
+                .strip_prefix("refs/remotes/")
+                .unwrap_or(&upstream_ref)
+                .to_string()
+        };
+        Some(View {
+            top: checkout.top.clone(),
+            display: command_safe(&display).then_some(display),
+            fetch_age_secs: fetch_age_secs(&checkout.common_dir),
+            truncated,
+            counts,
+        })
+    }
 }
 
 /// Canonical form of the longest existing prefix of `path`, with the missing
@@ -240,46 +304,95 @@ fn relative_slash(top: &Path, file: &Path) -> Option<String> {
 /// the plain file is read: `include` directives are not followed, so an
 /// upstream configured only through an include reads as "no upstream" (silence).
 fn branch_upstream(config: &str, branch: &str) -> Option<(String, String)> {
-    let mut in_section = false;
-    let mut remote = None;
-    let mut merge = None;
-    for raw in config.lines() {
-        let line = raw.trim();
-        if line.starts_with('[') {
-            in_section = section_is_branch(line, branch);
-            continue;
-        }
-        if !in_section || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let value = config_value(value);
-        match key.trim().to_ascii_lowercase().as_str() {
-            "remote" => remote = Some(value),
-            "merge" => merge = Some(value),
-            _ => {}
-        }
-    }
-    let remote = remote.filter(|value| ref_component_safe(value))?;
-    let merge = merge.filter(|value| value.starts_with("refs/") && ref_path_safe(value))?;
+    let values = section_values(config, "branch", branch);
+    let remote = last_value(&values, "remote").filter(|value| remote_name_safe(value))?;
+    let merge = last_value(&values, "merge")
+        .filter(|value| value.starts_with("refs/") && ref_path_safe(value))?;
     Some((remote, merge))
 }
 
-fn section_is_branch(header: &str, branch: &str) -> bool {
-    let Some(inner) = header.strip_prefix('[').and_then(|s| s.split(']').next()) else {
+/// Every `fetch` refspec of `[remote "<name>"]`, in file order.
+fn remote_fetch_refspecs(config: &str, remote: &str) -> Vec<String> {
+    section_values(config, "remote", remote)
+        .into_iter()
+        .filter(|(key, _)| key == "fetch")
+        .map(|(_, value)| value)
+        .collect()
+}
+
+/// The remote-tracking ref `merge` (a ref on the remote) lands in, per the
+/// remote's fetch refspecs, as git's own upstream lookup does. Negative
+/// refspecs (`^…`) are skipped rather than evaluated; a merge ref no refspec
+/// maps gets `None` (silence).
+fn map_through_refspecs(refspecs: &[String], merge: &str) -> Option<String> {
+    for spec in refspecs {
+        let spec = spec.strip_prefix('+').unwrap_or(spec);
+        if spec.starts_with('^') {
+            continue;
+        }
+        let Some((src, dst)) = spec.split_once(':') else {
+            continue;
+        };
+        let mapped = match (src.split_once('*'), dst.split_once('*')) {
+            (Some((src_pre, src_suf)), Some((dst_pre, dst_suf))) => merge
+                .strip_prefix(src_pre)
+                .and_then(|rest| rest.strip_suffix(src_suf))
+                .map(|matched| format!("{dst_pre}{matched}{dst_suf}")),
+            (None, None) if src == merge => Some(dst.to_string()),
+            _ => None,
+        };
+        if let Some(mapped) = mapped {
+            return (mapped.starts_with("refs/") && ref_path_safe(&mapped)).then_some(mapped);
+        }
+    }
+    None
+}
+
+/// (lower-cased key, value) pairs of `[<section> "<sub>"]`, in file order.
+fn section_values(config: &str, section: &str, sub: &str) -> Vec<(String, String)> {
+    let mut inside = false;
+    let mut out = Vec::new();
+    for raw in config.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            inside = section_matches(line, section, sub);
+            continue;
+        }
+        if !inside || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            out.push((key.trim().to_ascii_lowercase(), config_value(value)));
+        }
+    }
+    out
+}
+
+fn last_value(values: &[(String, String)], key: &str) -> Option<String> {
+    values
+        .iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.clone())
+}
+
+fn section_matches(header: &str, section: &str, sub: &str) -> bool {
+    let Some(inner) = header
+        .strip_prefix('[')
+        .and_then(|s| s.rsplit_once(']'))
+        .map(|(inner, _)| inner)
+    else {
         return false;
     };
-    let Some((name, sub)) = inner.split_once(char::is_whitespace) else {
+    let Some((name, quoted)) = inner.split_once(char::is_whitespace) else {
         return false;
     };
-    name.eq_ignore_ascii_case("branch")
-        && sub
+    name.eq_ignore_ascii_case(section)
+        && quoted
             .trim()
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
-            == Some(branch)
+            == Some(sub)
 }
 
 fn config_value(raw: &str) -> String {
@@ -295,11 +408,13 @@ fn config_value(raw: &str) -> String {
     out.trim().to_string()
 }
 
-fn ref_component_safe(value: &str) -> bool {
+/// A remote name is only ever used to find its own config section, so `/` is
+/// fine (git allows `team/origin`). The value it maps to is checked separately.
+fn remote_name_safe(value: &str) -> bool {
     !value.is_empty()
-        && value != ".."
-        && !value.contains('/')
-        && !value.chars().any(|c| c.is_control() || c == '\\')
+        && !value
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\\' | '"' | ']'))
 }
 
 fn ref_path_safe(value: &str) -> bool {
@@ -355,10 +470,10 @@ fn packed_ref(common_dir: &Path, name: &str) -> Option<String> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Changes {
-    /// `git log` could not finish in a full budget, or failed; stay silent for
-    /// this ref pair for `UNKNOWN_RETRY_SECS` rather than paying the miss on
-    /// every edit.
-    Unknown,
+    /// `git log` could not finish in `budget`, or failed; stay silent for this
+    /// ref pair for `UNKNOWN_RETRY_SECS`, unless a caller with a larger budget
+    /// asks.
+    Unknown { budget_ms: u64 },
     Known {
         truncated: bool,
         /// (path relative to top, upstream commits changing it).
@@ -366,7 +481,25 @@ enum Changes {
     },
 }
 
+/// `None` means "no answer and nothing worth remembering" (budget too small to
+/// say anything about git's speed, or git could not start).
 fn changed_paths(top: &Path, head: &str, upstream: &str, budget: Duration) -> Option<Changes> {
+    #[cfg(debug_assertions)]
+    let budget = {
+        // Test seam: simulate a slow `git log` by spending part of the budget
+        // before it starts. Compiled out of release builds.
+        let delay = std::env::var("RALLY_TEST_UPSTREAM_GIT_DELAY_MS")
+            .ok()
+            .and_then(|ms| ms.trim().parse::<u64>().ok())
+            .map(Duration::from_millis)
+            .unwrap_or_default();
+        let spent = delay.min(budget);
+        std::thread::sleep(spent);
+        if delay >= budget {
+            return timed_out(budget);
+        }
+        budget - spent
+    };
     if budget.is_zero() {
         return None;
     }
@@ -377,10 +510,9 @@ fn changed_paths(top: &Path, head: &str, upstream: &str, budget: Duration) -> Op
         .args([
             "--no-optional-locks",
             "-c",
-            "core.quotepath=off",
-            "-c",
             "diff.relative=false",
             "log",
+            "-z",
             "--no-renames",
             "--no-show-signature",
             "--format=%x01",
@@ -408,24 +540,48 @@ fn changed_paths(top: &Path, head: &str, upstream: &str, budget: Duration) -> Op
         _ => {
             let _ = child.kill();
             let _ = child.wait();
-            return (budget >= MIN_BUDGET_TO_REMEMBER_TIMEOUT).then_some(Changes::Unknown);
+            return timed_out(budget);
         }
     };
     let status = child.wait().ok()?;
     if !status.success() || output.len() as u64 > MAX_OUTPUT_BYTES {
-        return Some(Changes::Unknown);
+        return Some(Changes::Unknown {
+            budget_ms: budget.as_millis() as u64,
+        });
     }
-    Some(parse_log(&String::from_utf8_lossy(&output)))
+    Some(parse_log(&output))
 }
 
-fn parse_log(text: &str) -> Changes {
+fn timed_out(budget: Duration) -> Option<Changes> {
+    (budget >= MIN_BUDGET_TO_REMEMBER_TIMEOUT).then_some(Changes::Unknown {
+        budget_ms: budget.as_millis() as u64,
+    })
+}
+
+/// `git log -z --format=%x01 --name-only` writes, per commit, `\x01\0` then
+/// `\n` followed by each changed path terminated by `\0`. Paths are raw bytes,
+/// never C-quoted, so names with quotes, backslashes or tabs round-trip.
+fn parse_log(raw: &[u8]) -> Changes {
     let mut commits = 0usize;
     let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
-    for line in text.lines() {
-        if line == "\u{1}" {
+    let mut after_marker = false;
+    for token in raw.split(|byte| *byte == 0) {
+        if token == b"\x01" {
             commits += 1;
-        } else if !line.is_empty() {
-            *counts.entry(line.to_string()).or_default() += 1;
+            after_marker = true;
+            continue;
+        }
+        let token = if after_marker {
+            token.strip_prefix(b"\n").unwrap_or(token)
+        } else {
+            token
+        };
+        after_marker = false;
+        if token.is_empty() {
+            continue;
+        }
+        if let Ok(path) = std::str::from_utf8(token) {
+            *counts.entry(path.to_string()).or_default() += 1;
         }
     }
     Changes::Known {
@@ -434,11 +590,15 @@ fn parse_log(text: &str) -> Changes {
     }
 }
 
-fn read_cache(git_dir: &Path, head: &str, upstream: &str) -> Option<Changes> {
-    let text = std::fs::read_to_string(git_dir.join(CACHE_FILE)).ok()?;
-    let mut lines = text.lines();
-    let header: Vec<&str> = lines.next()?.split(' ').collect();
-    let [magic, cached_head, cached_up, state] = header.as_slice() else {
+/// `budget` is what the caller could spend on a miss now. A remembered
+/// "unknown" holds only for callers that could not have done better: one with
+/// a larger budget than the attempt that timed out retries.
+fn read_cache(git_dir: &Path, head: &str, upstream: &str, budget: Duration) -> Option<Changes> {
+    let bytes = std::fs::read(git_dir.join(CACHE_FILE)).ok()?;
+    let newline = bytes.iter().position(|byte| *byte == b'\n')?;
+    let header = std::str::from_utf8(&bytes[..newline]).ok()?;
+    let fields: Vec<&str> = header.split(' ').collect();
+    let [magic, cached_head, cached_up, state] = fields.as_slice() else {
         return None;
     };
     if *magic != CACHE_MAGIC || *cached_head != head || *cached_up != upstream {
@@ -448,24 +608,31 @@ fn read_cache(git_dir: &Path, head: &str, upstream: &str) -> Option<Changes> {
         "complete" => false,
         "truncated" => true,
         other => {
-            let since: u64 = other.strip_prefix("unknown@")?.parse().ok()?;
-            let fresh = unix_now().saturating_sub(since) < UNKNOWN_RETRY_SECS;
-            return fresh.then_some(Changes::Unknown);
+            let (since, budget_ms) = other.strip_prefix("unknown@")?.split_once('@')?;
+            let since: u64 = since.parse().ok()?;
+            let budget_ms: u64 = budget_ms.parse().ok()?;
+            let now = unix_now();
+            // A timestamp from the future (clock moved, hand-edited file) is
+            // not evidence of a recent attempt.
+            let fresh = since <= now && now - since < UNKNOWN_RETRY_SECS;
+            let no_better = budget.as_millis() as u64 <= budget_ms;
+            return (fresh && no_better).then_some(Changes::Unknown { budget_ms });
         }
     };
-    let counts = lines
-        .filter_map(|line| line.split_once('\t'))
+    let counts = bytes[newline + 1..]
+        .split(|byte| *byte == 0)
+        .filter_map(|record| std::str::from_utf8(record).ok())
+        .filter_map(|record| record.split_once('\t'))
         .filter_map(|(count, path)| Some((path.to_string(), count.parse().ok()?)))
         .collect();
     Some(Changes::Known { truncated, counts })
 }
 
-/// Best effort: a read-only git directory (some sandboxes) just means every
-/// edit on a diverged checkout pays the bounded miss.
+/// Best effort: a read-only git directory (some sandboxes) just means each edit
+/// on a diverged checkout pays one bounded miss.
 fn write_cache(git_dir: &Path, head: &str, upstream: &str, changes: &Changes) {
-    let mut body = String::new();
     let state = match changes {
-        Changes::Unknown => format!("unknown@{}", unix_now()),
+        Changes::Unknown { budget_ms } => format!("unknown@{}@{budget_ms}", unix_now()),
         Changes::Known {
             truncated: false, ..
         } => "complete".to_string(),
@@ -473,12 +640,11 @@ fn write_cache(git_dir: &Path, head: &str, upstream: &str, changes: &Changes) {
             truncated: true, ..
         } => "truncated".to_string(),
     };
-    body.push_str(&format!("{CACHE_MAGIC} {head} {upstream} {state}\n"));
+    let mut body = format!("{CACHE_MAGIC} {head} {upstream} {state}\n").into_bytes();
     if let Changes::Known { counts, .. } = changes {
         for (path, count) in counts {
-            if !path.contains('\n') {
-                body.push_str(&format!("{count}\t{path}\n"));
-            }
+            body.extend_from_slice(format!("{count}\t{path}").as_bytes());
+            body.push(0);
         }
     }
     let target = git_dir.join(CACHE_FILE);
@@ -555,29 +721,34 @@ pub(crate) mod tests {
                 &["remote", "add", "origin", remote.to_str().unwrap()],
             );
             fixture_git(&work, &["push", "-q", "-u", "origin", "main"]);
-            let peer = root.join("peer");
             fixture_git(&root, &["clone", "-q", remote.to_str().unwrap(), "peer"]);
-            let _ = peer;
             Self { root }
         }
 
         /// The peer changes `a.txt` twice and pushes; `work` fetches.
         pub(crate) fn peer_pushes_a_and_work_fetches(&self) {
+            self.peer_commits(&[("a.txt", "a2\n"), ("a.txt", "a3\n")]);
+        }
+
+        /// One peer commit per (file, content), then push; `work` fetches.
+        pub(crate) fn peer_commits(&self, edits: &[(&str, &str)]) {
             let peer = self.peer();
-            for round in ["a2\n", "a3\n"] {
-                std::fs::write(peer.join("a.txt"), round).unwrap();
-                fixture_git(&peer, &["commit", "-q", "-am", "peer edit"]);
+            for (file, content) in edits {
+                std::fs::write(peer.join(file), content).unwrap();
+                fixture_git(&peer, &["add", "--", file]);
+                fixture_git(&peer, &["commit", "-q", "-m", "peer edit"]);
             }
             fixture_git(&peer, &["push", "-q", "origin", "main"]);
             fixture_git(&self.work(), &["fetch", "-q", "origin"]);
         }
     }
 
-    fn probe(base: &Path) -> Probe<'_> {
-        Probe {
-            base,
-            budget: Duration::from_secs(5),
-        }
+    fn prober(base: &Path) -> Prober<'_> {
+        Prober::new(base, Duration::from_secs(5), Duration::from_secs(5))
+    }
+
+    fn behind(path: &str, base: &Path) -> Option<Drift> {
+        prober(base).behind(path)
     }
 
     #[test]
@@ -585,7 +756,7 @@ pub(crate) mod tests {
         let fx = Remote::new("upstream-drift-behind");
         fx.peer_pushes_a_and_work_fetches();
         let work = fx.work();
-        let drift = behind_upstream("a.txt", probe(&work)).expect("a.txt is behind");
+        let drift = behind("a.txt", &work).expect("a.txt is behind");
         assert_eq!(drift.commits, 2);
         assert!(!drift.at_least);
         assert_eq!(drift.upstream.as_deref(), Some("origin/main"));
@@ -595,34 +766,26 @@ pub(crate) mod tests {
             "a fetch ran, so FETCH_HEAD exists"
         );
         // The `file:` scope form and an absolute path resolve the same file.
-        assert_eq!(
-            behind_upstream("file:a.txt", probe(&work)),
-            Some(drift.clone())
-        );
+        assert_eq!(behind("file:a.txt", &work), Some(drift.clone()));
         let absolute = work.join("a.txt");
         assert_eq!(
-            behind_upstream(absolute.to_str().unwrap(), probe(Path::new("/"))),
+            behind(absolute.to_str().unwrap(), Path::new("/")),
             Some(drift)
         );
-        // The second call is answered from the cache, without git.
-        let cache = std::fs::read_to_string(work.join(".git").join(CACHE_FILE)).unwrap();
-        assert!(cache.starts_with(CACHE_MAGIC), "{cache}");
-        let cached_only = Probe {
-            base: &work,
-            budget: Duration::ZERO,
-        };
-        assert_eq!(
-            behind_upstream("a.txt", cached_only).map(|d| d.commits),
-            Some(2)
-        );
+        // A later edit is answered from the cache, without git.
+        let cache = std::fs::read(work.join(".git").join(CACHE_FILE)).unwrap();
+        assert!(cache.starts_with(CACHE_MAGIC.as_bytes()));
+        let cached_only = Prober::new(&work, Duration::ZERO, Duration::ZERO);
+        assert_eq!(cached_only.behind("a.txt").map(|d| d.commits), Some(2));
+        assert_eq!(cached_only.git_runs(), 0);
     }
 
     #[test]
     fn a_path_unchanged_upstream_is_silent() {
         let fx = Remote::new("upstream-drift-unchanged");
         fx.peer_pushes_a_and_work_fetches();
-        assert_eq!(behind_upstream("b.txt", probe(&fx.work())), None);
-        assert_eq!(behind_upstream("new/file.txt", probe(&fx.work())), None);
+        assert_eq!(behind("b.txt", &fx.work()), None);
+        assert_eq!(behind("new/file.txt", &fx.work()), None);
     }
 
     #[test]
@@ -630,14 +793,14 @@ pub(crate) mod tests {
         let fx = Remote::new("upstream-drift-no-upstream");
         fx.peer_pushes_a_and_work_fetches();
         fixture_git(&fx.work(), &["switch", "-q", "-c", "local-only"]);
-        assert_eq!(behind_upstream("a.txt", probe(&fx.work())), None);
+        assert_eq!(behind("a.txt", &fx.work()), None);
     }
 
     #[test]
     fn a_path_outside_any_git_repo_is_silent() {
         let root = TempRoot::new("upstream-drift-no-git");
         std::fs::write(root.join("a.txt"), "x").unwrap();
-        assert_eq!(behind_upstream("a.txt", probe(&root)), None);
+        assert_eq!(behind("a.txt", &root), None);
     }
 
     #[test]
@@ -659,12 +822,12 @@ pub(crate) mod tests {
             ],
         );
         // `feat` tracks local `main` (remote "."), which is level with feat.
-        assert_eq!(behind_upstream("a.txt", probe(&linked)), None);
+        assert_eq!(behind("a.txt", &linked), None);
         fixture_git(
             &linked,
             &["branch", "-q", "--set-upstream-to", "origin/main"],
         );
-        let drift = behind_upstream("a.txt", probe(&linked)).expect("feat lacks origin/main");
+        let drift = behind("a.txt", &linked).expect("feat lacks origin/main");
         assert_eq!(drift.commits, 2);
     }
 
@@ -675,35 +838,106 @@ pub(crate) mod tests {
         let work = fx.work();
         fixture_git(&work, &["pack-refs", "--all"]);
         assert!(!work.join(".git/refs/remotes/origin/main").exists());
-        assert_eq!(
-            behind_upstream("a.txt", probe(&work)).map(|d| d.commits),
-            Some(2)
-        );
+        assert_eq!(behind("a.txt", &work).map(|d| d.commits), Some(2));
         assert!(command_safe("origin/main"));
         assert!(!command_safe("origin/`rm -rf ~`"));
         assert!(!command_safe("-x"));
     }
 
+    /// Item: one probe per edit. Every path of an edit shares one `git log`,
+    /// even when the cache cannot be written.
     #[test]
-    fn a_remembered_unknown_expires_after_the_retry_window() {
+    fn one_edit_runs_git_once_for_many_paths_even_without_a_cache() {
+        let fx = Remote::new("upstream-drift-one-probe");
+        fx.peer_pushes_a_and_work_fetches();
+        let work = fx.work();
+        let git_dir = work.join(".git");
+        set_readonly(&git_dir, true);
+        let edit = prober(&work);
+        assert!(edit.behind("a.txt").is_some());
+        for i in 0..7 {
+            assert_eq!(edit.behind(&format!("f{i}.txt")), None);
+        }
+        assert!(edit.behind("a.txt").is_some());
+        assert_eq!(edit.git_runs(), 1, "eight paths, one git log");
+        assert!(
+            !git_dir.join(CACHE_FILE).exists(),
+            "cache really unwritable"
+        );
+        set_readonly(&git_dir, false);
+    }
+
+    pub(crate) fn set_readonly(dir: &Path, readonly: bool) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = if readonly { 0o555 } else { 0o755 };
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn a_path_git_would_quote_still_matches() {
+        let fx = Remote::new("upstream-drift-quoted-name");
+        let odd = "we\"ird\\name\twith tab.txt";
+        std::fs::write(fx.work().join(odd), "1").unwrap();
+        fixture_git(&fx.work(), &["add", "--", odd]);
+        fixture_git(&fx.work(), &["commit", "-q", "-m", "odd"]);
+        fixture_git(&fx.work(), &["push", "-q", "origin", "main"]);
+        fixture_git(&fx.root.join("peer"), &["pull", "-q", "origin", "main"]);
+        fx.peer_commits(&[(odd, "2")]);
+        let drift = behind(odd, &fx.work()).expect("odd name is behind");
+        assert_eq!(drift.commits, 1);
+        assert_eq!(drift.repo_rel, odd);
+        // And it survives the cache round trip.
+        let work = fx.work();
+        let cached_only = Prober::new(&work, Duration::ZERO, Duration::ZERO);
+        assert_eq!(cached_only.behind(odd).map(|d| d.commits), Some(1));
+    }
+
+    #[test]
+    fn a_remembered_unknown_expires_and_never_binds_a_larger_budget() {
         let root = TempRoot::new("upstream-drift-unknown");
         let (head, up) = ("a".repeat(40), "b".repeat(40));
-        write_cache(&root, &head, &up, &Changes::Unknown);
-        assert_eq!(read_cache(&root, &head, &up), Some(Changes::Unknown));
-        let stale = format!(
-            "{CACHE_MAGIC} {head} {up} unknown@{}\n",
-            unix_now() - UNKNOWN_RETRY_SECS - 1
-        );
-        std::fs::write(root.join(CACHE_FILE), stale).unwrap();
+        let ms = Duration::from_millis;
+        write_cache(&root, &head, &up, &Changes::Unknown { budget_ms: 250 });
         assert_eq!(
-            read_cache(&root, &head, &up),
+            read_cache(&root, &head, &up, ms(250)),
+            Some(Changes::Unknown { budget_ms: 250 })
+        );
+        assert_eq!(
+            read_cache(&root, &head, &up, ms(1_000)),
             None,
-            "an old unknown is retried"
+            "a caller with more time retries past a cached timeout"
+        );
+        let write_state = |state: String| {
+            std::fs::write(
+                root.join(CACHE_FILE),
+                format!("{CACHE_MAGIC} {head} {up} {state}\n"),
+            )
+            .unwrap();
+        };
+        write_state(format!(
+            "unknown@{}@250",
+            unix_now() - UNKNOWN_RETRY_SECS - 1
+        ));
+        assert_eq!(read_cache(&root, &head, &up, ms(100)), None, "old unknown");
+        write_state(format!("unknown@{}@250", unix_now() + 3_600));
+        assert_eq!(
+            read_cache(&root, &head, &up, ms(100)),
+            None,
+            "a future timestamp is stale, not fresh"
         );
         assert_eq!(
-            read_cache(&root, &head, &"c".repeat(40)),
+            read_cache(&root, &head, &"c".repeat(40), ms(100)),
             None,
             "keyed by both refs"
+        );
+    }
+
+    #[test]
+    fn a_squeezed_timeout_is_not_remembered() {
+        assert_eq!(timed_out(Duration::from_millis(50)), None);
+        assert_eq!(
+            timed_out(Duration::from_millis(300)),
+            Some(Changes::Unknown { budget_ms: 300 })
         );
     }
 
@@ -716,8 +950,77 @@ pub(crate) mod tests {
         );
         assert_eq!(branch_upstream(config, "other"), None);
         assert_eq!(
-            branch_upstream("[branch \"x\"]\nremote=..\nmerge=refs/heads/x", "x"),
-            None
+            branch_upstream("[branch \"x\"]\nremote=\nmerge=refs/heads/x", "x"),
+            None,
+            "an empty remote is no upstream"
         );
+        assert_eq!(
+            branch_upstream("[branch \"x\"]\nremote=o\nmerge=refs/heads/../x", "x"),
+            None,
+            "a merge ref with `..` is refused"
+        );
+    }
+
+    #[test]
+    fn upstream_maps_through_the_remote_fetch_refspec() {
+        let specs = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            map_through_refspecs(
+                &specs(&["+refs/heads/*:refs/remotes/origin/*"]),
+                "refs/heads/main"
+            ),
+            Some("refs/remotes/origin/main".into())
+        );
+        assert_eq!(
+            map_through_refspecs(
+                &specs(&["^refs/heads/main", "+refs/heads/*:refs/remotes/team/up/*"]),
+                "refs/heads/main"
+            ),
+            Some("refs/remotes/team/up/main".into())
+        );
+        assert_eq!(
+            map_through_refspecs(
+                &specs(&["refs/heads/main:refs/mirror/main"]),
+                "refs/heads/main"
+            ),
+            Some("refs/mirror/main".into())
+        );
+        assert_eq!(
+            map_through_refspecs(
+                &specs(&["+refs/heads/dev:refs/remotes/o/dev"]),
+                "refs/heads/main"
+            ),
+            None,
+            "no refspec maps the branch: silence"
+        );
+        assert_eq!(map_through_refspecs(&[], "refs/heads/main"), None);
+    }
+
+    #[test]
+    fn a_remote_with_a_slash_and_a_custom_refspec_is_followed() {
+        let fx = Remote::new("upstream-drift-refspec");
+        let work = fx.work();
+        let remote = fx.root.join("remote.git");
+        fixture_git(
+            &work,
+            &["remote", "add", "team/up", remote.to_str().unwrap()],
+        );
+        let set = |key: &str, value: &str| {
+            crate::test_git_fixture::fixture_git_command(&work)
+                .args(["config", key, value])
+                .output()
+                .unwrap();
+        };
+        set(
+            "remote.team/up.fetch",
+            "+refs/heads/*:refs/remotes/mirror/*",
+        );
+        set("branch.main.remote", "team/up");
+        set("branch.main.merge", "refs/heads/main");
+        fx.peer_pushes_a_and_work_fetches();
+        fixture_git(&work, &["fetch", "-q", "team/up"]);
+        let drift = behind("a.txt", &work).expect("followed the refspec");
+        assert_eq!(drift.commits, 2);
+        assert_eq!(drift.upstream.as_deref(), Some("mirror/main"));
     }
 }

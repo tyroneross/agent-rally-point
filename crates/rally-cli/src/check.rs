@@ -85,7 +85,7 @@ pub(crate) fn build_check(
     snapshot: &RoomSnapshot,
     coord: &crate::hooks_config::CoordinationConfig,
     repo_root: Option<&std::path::Path>,
-    upstream: Option<crate::upstream_drift::Probe<'_>>,
+    upstream: Option<&crate::upstream_drift::Prober<'_>>,
 ) -> Result<CheckOutcome> {
     let mut findings = Vec::new();
     match phase.as_str() {
@@ -298,10 +298,10 @@ pub(crate) const BEHIND_UPSTREAM: &str = "behind-upstream";
 /// the write is never blocked, and `--strict` does not change that.
 fn check_behind_upstream(
     path: &str,
-    probe: crate::upstream_drift::Probe<'_>,
+    prober: &crate::upstream_drift::Prober<'_>,
     findings: &mut Vec<CheckFinding>,
 ) {
-    let Some(drift) = crate::upstream_drift::behind_upstream(path, probe) else {
+    let Some(drift) = prober.behind(path) else {
         return;
     };
     // The message names commands, so the path is shell-quoted (SEC-002) and the
@@ -1266,10 +1266,11 @@ mod tests {
             snapshot,
             &Default::default(),
             None,
-            Some(crate::upstream_drift::Probe {
+            Some(&crate::upstream_drift::Prober::new(
                 base,
-                budget: std::time::Duration::from_secs(5),
-            }),
+                std::time::Duration::from_secs(5),
+                std::time::Duration::from_secs(5),
+            )),
         )
         .expect("check builds")
     }
