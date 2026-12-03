@@ -676,31 +676,21 @@ fn derive_owner_prefix(branch: &str) -> String {
 /// exist for the owner at all (neither live nor stale), the reaper has no
 /// room data for this agent — falls back to TTL-only (treats as stale, i.e.
 /// reapable).
-fn canonical_owner_aliases(norm_prefix: &str) -> &'static [&'static str] {
-    match norm_prefix {
-        "agy" | "antigravity" => &["agy", "antigravity"],
-        _ => &[],
-    }
-}
-
-fn alias_matches_tool(alias: &str, normalized_tool: &str) -> bool {
-    normalized_tool == alias
-        || normalized_tool
-            .strip_prefix(alias)
-            .is_some_and(|rest| rest.starts_with(':') || rest.starts_with('_'))
-}
-
 fn is_owner_live(owner_prefix: &str, idx: &LivenessIndex) -> bool {
     // Normalize the owner prefix once; the index is already normalized.
     let norm_prefix = normalize_name(owner_prefix);
-    let aliases = canonical_owner_aliases(&norm_prefix);
+    // The branch records only the host prefix. A stale lane cannot rule out
+    // another live lane using either spelling of this host.
+    if matches!(norm_prefix.as_str(), "agy" | "antigravity") {
+        return idx.live_tools.iter().any(|tool| {
+            let host = tool.split([':', '_']).next().unwrap_or_default();
+            matches!(host, "agy" | "antigravity")
+        });
+    }
     // Explicitly stale → not live (short-circuit before checking live set).
     let name_match = |set: &BTreeSet<String>| {
         set.iter().any(|t| {
-            t == &norm_prefix
-                || t.starts_with(&norm_prefix)
-                || norm_prefix.starts_with(t.as_str())
-                || aliases.iter().any(|alias| alias_matches_tool(alias, t))
+            t == &norm_prefix || t.starts_with(&norm_prefix) || norm_prefix.starts_with(t.as_str())
         })
     };
     if name_match(&idx.stale_tools) {
@@ -832,18 +822,17 @@ branch refs/heads/rally/codex-bar-01
         assert!(is_owner_live("antigravity", &live_agy));
         assert!(is_owner_live("agy", &live_agy));
 
-        // Stale antigravity lane vetoes liveness on an agy-* branch.
-        live_antigravity
-            .stale_tools
-            .insert("antigravity:r".to_string());
-        assert!(!is_owner_live("agy", &live_antigravity));
+        // An expired lane must not make another live lane reapable.
+        live_antigravity.stale_tools.insert("agy:old".to_string());
+        assert!(is_owner_live("agy", &live_antigravity));
+        assert!(is_owner_live("antigravity", &live_antigravity));
 
-        // Unrelated prefix starting with "agy" does not cross-match antigravity via alias.
-        let unrelated = LivenessIndex {
-            live_tools: BTreeSet::from(["agyx:01".to_string()]),
-            stale_tools: BTreeSet::new(),
+        let stale_only = LivenessIndex {
+            live_tools: BTreeSet::from(["agyx:01".to_string(), "antigravityx:01".to_string()]),
+            stale_tools: BTreeSet::from(["agy:old".to_string()]),
         };
-        assert!(!is_owner_live("antigravity", &unrelated));
+        assert!(!is_owner_live("antigravity", &stale_only));
+        assert!(!is_owner_live("agy", &stale_only));
     }
 
     #[test]
