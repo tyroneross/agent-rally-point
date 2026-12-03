@@ -9585,7 +9585,7 @@ fn command_run(args: RunArgs) -> Result<Output> {
     let agent_spec = AgentSpec::from_name(&agent)?.with_command_json(command_json.as_deref())?;
     if !matches!(
         agent_spec.agent.as_str(),
-        "codex" | "claude" | "gemini" | "opencode"
+        "codex" | "claude" | "gemini" | "opencode" | "antigravity"
     ) && command_json.is_none()
     {
         return Err(RallyError::Usage(
@@ -18349,6 +18349,8 @@ mod tests {
             "codex",
             "opencode",
             "gemini",
+            "agy",
+            "antigravity",
             "no-digits-here",
             // f4: substrings starting with `user` but NOT `user:` are
             // workers, not humans. Pre-f4 the `starts_with("user")` check
@@ -24283,7 +24285,7 @@ fn help_text() -> String {
         "  rally daemon serve|start|stop|status [--json]  # per-repo rallyd store daemon",
         "  rally claims-refresh --tool <tool> --lane <lane> --manifest <path> [--json]",
         "  rally self-exit-check --tool <tool> [--persistent] [--required-streak <n>] [--json]",
-        "  rally run <claude|codex|opencode|gemini> [--task <prompt>] [--name <name>] [--backend <auto|tmux|cmux|ptyd|ptyd-strict>] [--dry-run] [--json]",
+        "  rally run <claude|codex|opencode|gemini|agy|antigravity> [--task <codex-prompt>] [--name <name>] [--backend <auto|tmux|cmux|ptyd|ptyd-strict>] [--dry-run] [--json]",
         "    managed run ids auto-number active agents, e.g. claude-01 / claude_code:01",
         "  rally task-worker --session-id <id>  # internal lifecycle wrapper started by run --task",
         "  rally setup [--component tmux|coordinator|ptyd] [--apply] [--json]\n  rally routes [--probe <tool> --tool <sender>] [--json]\n  rally sessions [--reap] [--json] [--tmux-bin <path>] [--cmux-bin <path>]",
@@ -24298,7 +24300,7 @@ fn help_text() -> String {
         "  rally attach <session|name|tool> [--dry-run] [--json]",
         "  rally capture <session|name|tool> [--lines <n>] [--dry-run] [--json]",
         "  rally stop <session|name|tool> [--dry-run] [--json]",
-        "  rally adopt <name> (--tmux <target>|--cmux <target>) [--tool <tool>] [--agent <claude|codex|opencode|gemini>] [--backend <tmux|cmux>] [--json]",
+        "  rally adopt <name> (--tmux <target>|--cmux <target>) [--tool <tool>] [--agent <claude|codex|opencode|gemini|agy|antigravity>] [--backend <tmux|cmux>] [--json]",
         "    register an already-running agent (tmux or cmux target) without relaunching it; flips strays into injectable managed sessions",
         "",
         "  rally status --global [--json]",
