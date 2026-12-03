@@ -1731,31 +1731,44 @@ fn behind_fixture(name: &str) -> (Fixture, TempRoot) {
     (fx, side)
 }
 
-/// Eight paths in one edit, a git directory the cache cannot be written to,
-/// and a `git log` slowed to 600 ms: the edit pays for one lookup, the warning
-/// still arrives, and auto-claim still covers every path.
+/// The eight-path edit both tests below make: `a.txt` (behind upstream) plus
+/// seven new files.
+fn eight_path_envelope() -> String {
+    let mut patch = vec!["*** Update File: a.txt".to_string()];
+    patch.extend((0..7).map(|i| format!("*** Add File: src/f{i}.rs")));
+    json!({"tool_name":"apply_patch","tool_input":{"command": patch.join("\n")}}).to_string()
+}
+
+fn codex_claim_scope(fx: &Fixture, body: &Value) -> Vec<Value> {
+    let claims = fx.active_claims();
+    let claim = claims
+        .iter()
+        .find(|c| c["tool"].as_str().is_some_and(|t| t.starts_with("codex:")))
+        .unwrap_or_else(|| panic!("auto-claim missing: {claims:#?}\n{body:#}"));
+    claim["scope"].as_array().unwrap().clone()
+}
+
+/// Eight paths in one edit and a git directory the cache cannot be written to:
+/// the edit runs ONE upstream lookup (counted, not timed), the warning still
+/// arrives once, and auto-claim covers every path.
 #[test]
 #[cfg(debug_assertions)]
 fn eight_path_edit_with_unwritable_cache_still_auto_claims() {
     use std::os::unix::fs::PermissionsExt as _;
     warm_up();
-    let (fx, _side) = behind_fixture("behind-eight");
+    let (fx, side) = behind_fixture("behind-eight");
     let git_dir = fx.repo.join(".git");
+    let lookups = side.join("git-lookups.log");
     fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o555)).unwrap();
-    let mut patch = vec!["*** Update File: a.txt".to_string()];
-    patch.extend((0..7).map(|i| format!("*** Add File: src/f{i}.rs")));
-    let envelope = json!({"tool_name":"apply_patch","tool_input":{"command": patch.join("\n")}});
-    let began = Instant::now();
     let out = fx.run_bin_stdin(
         &["hook", "before-write", "--tool", "codex:eight"],
-        &envelope.to_string(),
+        &eight_path_envelope(),
         &[
             ("RALLY_SESSION_ID", "sess-eight"),
             ("RALLY_HOOK_MS_BUDGET_SCALE", "4"),
-            ("RALLY_TEST_UPSTREAM_GIT_DELAY_MS", "600"),
+            ("RALLY_TEST_UPSTREAM_GIT_LOG", lookups.to_str().unwrap()),
         ],
     );
-    let elapsed = began.elapsed();
     fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(
         out.status.success(),
@@ -1773,15 +1786,47 @@ fn eight_path_edit_with_unwritable_cache_still_auto_claims() {
     );
     assert_eq!(context.matches("commit changing").count(), 1, "{context}");
     assert!(!git_dir.join("rally-upstream-changes").exists());
-    // Eight misses at 600 ms each would be 4.8 s; one is 0.6 s.
-    assert!(elapsed < Duration::from_millis(2_500), "took {elapsed:?}");
-    let claims = fx.active_claims();
-    let claim = claims
-        .iter()
-        .find(|c| c["tool"].as_str().is_some_and(|t| t.starts_with("codex:")))
-        .unwrap_or_else(|| panic!("auto-claim missing: {claims:#?}\n{body:#}"));
-    let scope = claim["scope"].as_array().unwrap();
-    assert_eq!(scope.len(), 8, "every path claimed: {scope:?}");
+    let runs = fs::read_to_string(&lookups).unwrap_or_default();
+    assert_eq!(runs.lines().count(), 1, "eight paths, one lookup: {runs}");
+    assert_eq!(codex_claim_scope(&fx, &body).len(), 8, "every path claimed");
+}
+
+/// The claim never waits on the drift lookup: with `git log` slowed past the
+/// whole lookup allowance, all eight paths are still claimed and the hook
+/// returns its normal envelope, only without the warning.
+#[test]
+#[cfg(debug_assertions)]
+fn a_drift_lookup_that_never_finishes_cannot_cost_the_auto_claim() {
+    warm_up();
+    let (fx, side) = behind_fixture("behind-slow-git");
+    let lookups = side.join("git-lookups.log");
+    let out = fx.run_bin_stdin(
+        &["hook", "before-write", "--tool", "codex:slow"],
+        &eight_path_envelope(),
+        &[
+            ("RALLY_SESSION_ID", "sess-slow"),
+            ("RALLY_TEST_UPSTREAM_GIT_DELAY_MS", "600000"),
+            ("RALLY_TEST_UPSTREAM_GIT_LOG", lookups.to_str().unwrap()),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("did not complete"), "{stdout}");
+    assert!(!stdout.contains("commit changing"), "{stdout}");
+    let body: Value = serde_json::from_str(stdout.trim_end())
+        .unwrap_or_else(|e| panic!("not JSON: {e}: {stdout}"));
+    assert_eq!(
+        fs::read_to_string(&lookups)
+            .unwrap_or_default()
+            .lines()
+            .count(),
+        1
+    );
+    assert_eq!(codex_claim_scope(&fx, &body).len(), 8, "every path claimed");
 }
 
 #[test]

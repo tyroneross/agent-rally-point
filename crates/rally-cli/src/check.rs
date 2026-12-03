@@ -301,9 +301,28 @@ fn check_behind_upstream(
     prober: &crate::upstream_drift::Prober<'_>,
     findings: &mut Vec<CheckFinding>,
 ) {
-    let Some(drift) = prober.behind(path) else {
+    let Some(message) = behind_upstream_message(path, prober) else {
         return;
     };
+    findings.push(CheckFinding {
+        code: BEHIND_UPSTREAM,
+        severity: "warn",
+        message,
+        fact_id: None,
+        owner: None,
+        path: Some(path.to_string()),
+        owner_idle_secs: None,
+        scope: Vec::new(),
+    });
+}
+
+/// The behind-upstream sentence for `path`, or `None`. Shared by the CLI
+/// finding and the native hook, which asks only after its claim stage.
+pub(crate) fn behind_upstream_message(
+    path: &str,
+    prober: &crate::upstream_drift::Prober<'_>,
+) -> Option<String> {
+    let drift = prober.behind(path)?;
     // The message names commands, so the path is shell-quoted (SEC-002) and the
     // upstream name is printed only when `upstream_drift` judged it inert.
     // `:/` makes the pathspec root-relative, so the command works from any
@@ -331,20 +350,11 @@ fn check_behind_upstream(
         Some(secs) => format!("last fetched {} ago", humanize_age(secs)),
         None => "no fetch recorded in this clone".to_string(),
     };
-    findings.push(CheckFinding {
-        code: BEHIND_UPSTREAM,
-        severity: "warn",
-        message: format!(
-            "{subject} has {count} {noun} changing {quoted} that this checkout does not have \
-             (remote refs {fetched}; newer pushes may exist). Pull or rebase before editing \
-             to avoid a merge conflict. See them: `git log --oneline {range} -- {pathspec}`."
-        ),
-        fact_id: None,
-        owner: None,
-        path: Some(path.to_string()),
-        owner_idle_secs: None,
-        scope: Vec::new(),
-    });
+    Some(format!(
+        "{subject} has {count} {noun} changing {quoted} that this checkout does not have \
+         (remote refs {fetched}; newer pushes may exist). Pull or rebase before editing \
+         to avoid a merge conflict. See them: `git log --oneline {range} -- {pathspec}`."
+    ))
 }
 
 #[cfg(test)]

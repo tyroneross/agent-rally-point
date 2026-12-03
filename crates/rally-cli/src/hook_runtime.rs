@@ -2122,33 +2122,9 @@ pub(crate) fn run_before_write(req: HookRequest) -> Value {
         paths.iter().cloned().map(Some).collect()
     };
     let coord = crate::hooks_config::resolve_coordination(&root).unwrap_or_default();
-    // Behind-upstream costs nothing unless HEAD and its upstream differ and the
-    // per-ref-pair cache misses; then one `git log` may use what is left of the
-    // stage budget, capped so the claim stage keeps its margin.
-    // One prober for the whole edit: every path shares its per-checkout answer,
-    // so a multi-file edit pays at most one `git log`, charged against what is
-    // left of the deadline after the claim stage's margin.
-    let upstream = crate::upstream_drift::Prober::new(
-        &root,
-        Duration::from_millis(UPSTREAM_PROBE_MAX_MS * budget_scale()),
-        deadline
-            .remaining()
-            .saturating_sub(Duration::from_millis(3 * STAGE_MARGIN_MS)),
-    );
-    let mut local_notes: Vec<String> = Vec::new();
     for path in &judged_paths {
-        match judge_path(
-            &tool,
-            path.as_deref(),
-            req.strict,
-            &snapshot,
-            &coord,
-            &upstream,
-        ) {
-            Ok((judgment, notes)) => {
-                judgments.push(judgment);
-                local_notes.extend(notes);
-            }
+        match judge_path(&tool, path.as_deref(), req.strict, &snapshot, &coord) {
+            Ok(judgment) => judgments.push(judgment),
             Err(error) => {
                 // A later invalid response must not erase an earlier proven
                 // denial: keep what was judged, attempt no claim.
@@ -2162,7 +2138,6 @@ pub(crate) fn run_before_write(req: HookRequest) -> Value {
         }
     }
     let mut aggregate = aggregate_checks(judgments);
-    aggregate.local_notes = local_notes;
     trace.mark("check");
 
     if aggregate.allow && !paths.is_empty() {
@@ -2201,6 +2176,22 @@ pub(crate) fn run_before_write(req: HookRequest) -> Value {
         }
     }
     trace.mark("append");
+
+    // Behind-upstream runs only now, after the claim was judged and appended:
+    // it is advisory, so it gets the time the claim did not need and can never
+    // take time the claim needed. One prober serves every path (one `git log`
+    // per checkout), and it stops short of the deadline by the render margin.
+    if !paths.is_empty() {
+        let prober = crate::upstream_drift::Prober::new(
+            &root,
+            Duration::from_millis(UPSTREAM_PROBE_MAX_MS * budget_scale()),
+            deadline
+                .remaining()
+                .saturating_sub(Duration::from_millis(2 * STAGE_MARGIN_MS)),
+        );
+        aggregate.local_notes = upstream_notes(&paths, &prober);
+    }
+    trace.mark("upstream");
 
     // The RESOLVED routed id, not argv's bare host id: the shell renderer is
     // handed `$tool` AFTER the `<host>:<agent-id>` expansion at
@@ -2289,8 +2280,7 @@ fn judge_path(
     strict: bool,
     snapshot: &crate::store::RoomSnapshot,
     coord: &crate::hooks_config::CoordinationConfig,
-    upstream: &crate::upstream_drift::Prober<'_>,
-) -> RallyResult<(PathJudgment, Vec<String>)> {
+) -> RallyResult<PathJudgment> {
     let outcome = build_check(
         "before-write".to_string(),
         tool.to_string(),
@@ -2302,28 +2292,15 @@ fn judge_path(
         // The overwrite guard is `warn`-only and hashes file content, so it is
         // not probed on this per-write hot path.
         None,
-        // Behind-upstream is the one warning the hook surfaces (as advisory
-        // context; it never denies). Its common case reads a few ref files.
-        Some(upstream),
+        // Behind-upstream is probed by `run_before_write` AFTER the claim
+        // stage (`upstream_notes`), so it can never spend the claim's time.
+        None,
     )?;
     let value = serde_json::to_value(&outcome.data).unwrap_or_else(|_| json!({}));
     let check = value.get("check").cloned().unwrap_or_else(|| json!({}));
     let allow = check.get("allow").and_then(Value::as_bool).unwrap_or(true);
     let visible = check.get("agent_visible");
-    // The behind-upstream warning travels in `local_notes` with its own label;
-    // a warn-only `agent_visible` is that same warning, so it is not repeated
-    // as a ledger finding.
-    let notes: Vec<String> = check
-        .get("findings")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|finding| {
-            finding.get("code").and_then(Value::as_str) == Some(crate::check::BEHIND_UPSTREAM)
-        })
-        .filter_map(|finding| finding.get("message").and_then(Value::as_str))
-        .map(str::to_string)
-        .collect();
+    // A warn-only `agent_visible` is not a ledger finding for the hook.
     let present = visible
         .and_then(|value| value.get("present"))
         .and_then(Value::as_bool)
@@ -2355,14 +2332,20 @@ fn judge_path(
             .and_then(|value| value.get("owner_idle_secs"))
             .and_then(Value::as_i64),
     });
-    Ok((
-        PathJudgment {
-            path: path.unwrap_or_default().to_string(),
-            allow,
-            agent_visible,
-        },
-        notes,
-    ))
+    Ok(PathJudgment {
+        path: path.unwrap_or_default().to_string(),
+        allow,
+        agent_visible,
+    })
+}
+
+/// Behind-upstream warnings for an edit's paths, from one prober shared across
+/// them. Called after the claim stage with whatever time is left.
+fn upstream_notes(paths: &[String], prober: &crate::upstream_drift::Prober<'_>) -> Vec<String> {
+    paths
+        .iter()
+        .filter_map(|path| crate::check::behind_upstream_message(path, prober))
+        .collect()
 }
 
 /// The same fact shape `command_status_post` writes, built with the same
@@ -3484,17 +3467,16 @@ mod tests {
         snapshot: &crate::store::RoomSnapshot,
         prober: &crate::upstream_drift::Prober<'_>,
     ) -> AggregateCheck {
-        let (judgment, notes) = judge_path(
+        let judgment = judge_path(
             "claude_code:c1",
             Some(path),
             strict,
             snapshot,
             &Default::default(),
-            prober,
         )
         .expect("judged");
         let mut check = aggregate_checks(vec![judgment]);
-        check.local_notes = notes;
+        check.local_notes = upstream_notes(&[path.to_string()], prober);
         check
     }
 

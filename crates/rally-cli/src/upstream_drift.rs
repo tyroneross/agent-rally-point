@@ -486,8 +486,20 @@ enum Changes {
 fn changed_paths(top: &Path, head: &str, upstream: &str, budget: Duration) -> Option<Changes> {
     #[cfg(debug_assertions)]
     let budget = {
-        // Test seam: simulate a slow `git log` by spending part of the budget
-        // before it starts. Compiled out of release builds.
+        // Test seams, compiled out of release builds. `..._GIT_LOG` appends one
+        // line per lookup so a test can count them without timing anything;
+        // `..._GIT_DELAY_MS` simulates a slow `git log` by spending part of the
+        // budget before it starts.
+        if let Ok(log) = std::env::var("RALLY_TEST_UPSTREAM_GIT_LOG") {
+            use std::io::Write as _;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+            {
+                let _ = writeln!(file, "git log {head}..{upstream}");
+            }
+        }
         let delay = std::env::var("RALLY_TEST_UPSTREAM_GIT_DELAY_MS")
             .ok()
             .and_then(|ms| ms.trim().parse::<u64>().ok())
