@@ -1800,16 +1800,23 @@ fn eight_path_edit_with_unwritable_cache_still_auto_claims() {
     assert_eq!(context.matches("commit changing").count(), 1, "{context}");
 }
 
-/// The claim never waits on the drift lookup: with `git log` slowed past the
-/// lookup's whole cap, all eight paths are still claimed and the hook returns
-/// its normal envelope, only without the warning. The 10 s deadline is room
-/// for the claim stages on a loaded machine; the lookup stops at its own cap.
+/// The hook deadline the shell wrapper passes to the native hook by default
+/// (`--timeout-ms "${RALLY_HOOK_TIMEOUT_MS:-3000}"` in rally-coordination-hook.sh).
+const WRAPPER_DEFAULT_DEADLINE_MS: u64 = 3000;
+
+/// The claim never waits on the drift lookup: with a `git log` that ignores
+/// every budget and never returns, the hook still claims all eight paths and
+/// answers well before its own deadline, only without the warning. A lookup
+/// placed in front of the claim would block until the watchdog fires at the
+/// deadline, so both the claim and the elapsed-time assertion catch it.
 #[test]
 #[cfg(debug_assertions)]
 fn a_drift_lookup_that_never_finishes_cannot_cost_the_auto_claim() {
     warm_up();
     let (fx, side) = behind_fixture("behind-slow-git");
     let lookups = side.join("git-lookups.log");
+    let deadline = WRAPPER_DEFAULT_DEADLINE_MS.to_string();
+    let began = Instant::now();
     let out = fx.run_bin_stdin(
         &[
             "hook",
@@ -1817,7 +1824,7 @@ fn a_drift_lookup_that_never_finishes_cannot_cost_the_auto_claim() {
             "--tool",
             "codex:slow",
             "--timeout-ms",
-            "10000",
+            &deadline,
         ],
         &eight_path_envelope(),
         &[
@@ -1826,6 +1833,7 @@ fn a_drift_lookup_that_never_finishes_cannot_cost_the_auto_claim() {
             ("RALLY_TEST_UPSTREAM_GIT_LOG", lookups.to_str().unwrap()),
         ],
     );
+    let elapsed = began.elapsed();
     assert!(
         out.status.success(),
         "{}",
@@ -1833,6 +1841,10 @@ fn a_drift_lookup_that_never_finishes_cannot_cost_the_auto_claim() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(!stdout.contains("did not complete"), "{stdout}");
+    assert!(
+        elapsed < Duration::from_millis(WRAPPER_DEFAULT_DEADLINE_MS),
+        "the hook waited on the lookup until its deadline: {elapsed:?}"
+    );
     let body: Value = serde_json::from_str(stdout.trim_end())
         .unwrap_or_else(|e| panic!("not JSON: {e}: {stdout}"));
     assert_eq!(codex_claim_scope(&fx, &body).len(), 8, "every path claimed");

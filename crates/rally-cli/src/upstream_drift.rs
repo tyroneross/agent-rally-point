@@ -542,8 +542,8 @@ fn changed_paths(
     let budget = {
         // Test seams, compiled out of release builds. `..._GIT_LOG` appends one
         // line per lookup so a test can count them without timing anything;
-        // `..._GIT_DELAY_MS` simulates a slow `git log` by spending part of the
-        // budget before it starts.
+        // `..._GIT_DELAY_MS` simulates a slow `git log` by sleeping before it
+        // starts.
         if let Ok(log) = std::env::var("RALLY_TEST_UPSTREAM_GIT_LOG") {
             use std::io::Write as _;
             if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -554,17 +554,19 @@ fn changed_paths(
                 let _ = writeln!(file, "git log {head}..{upstream}");
             }
         }
+        // The delay deliberately ignores the budget: it stands for a git that
+        // does not return when asked, so only the caller's own bounds (the
+        // collection cutoff, the cancel guard, process exit) can end the wait.
         let delay = std::env::var("RALLY_TEST_UPSTREAM_GIT_DELAY_MS")
             .ok()
             .and_then(|ms| ms.trim().parse::<u64>().ok())
             .map(Duration::from_millis)
             .unwrap_or_default();
-        let spent = delay.min(budget);
-        std::thread::sleep(spent);
+        std::thread::sleep(delay);
         if delay >= budget {
             return timed_out(budget);
         }
-        budget - spent
+        budget - delay
     };
     if budget.is_zero() {
         return None;
