@@ -35,8 +35,10 @@
 use std::cell::{Cell, RefCell};
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Cap on commits walked. A checkout this far behind will be told "at least".
@@ -97,6 +99,36 @@ pub(crate) struct Prober<'a> {
     /// = nothing to say for any path in that checkout).
     views: RefCell<Vec<(PathBuf, Option<Rc<View>>)>>,
     git_runs: Cell<usize>,
+    /// Shared with whoever must be able to stop the lookup from outside: a
+    /// `git log` child registered here is killed by [`LookupCancel::cancel`].
+    cancel: Arc<LookupCancel>,
+}
+
+/// Lets the thread that owns the hook kill a lookup's `git log` child from
+/// any exit path, so the child never outlives the process that started it.
+#[derive(Debug, Default)]
+pub(crate) struct LookupCancel {
+    cancelled: AtomicBool,
+    child: Mutex<Option<Child>>,
+}
+
+impl LookupCancel {
+    /// Stop the lookup: no child starts after this, and a running one is
+    /// killed and reaped before this returns. A cancelled lookup caches
+    /// nothing, so the next edit asks again.
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Some(mut child) = self.slot().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<Child>> {
+        self.child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 struct View {
@@ -114,15 +146,25 @@ struct Checkout {
 }
 
 impl<'a> Prober<'a> {
-    /// `cap` bounds one `git log`; `allowance` bounds the whole edit.
-    pub(crate) fn new(base: &'a Path, cap: Duration, allowance: Duration) -> Self {
+    /// `cap` bounds one `git log`; `until` is the instant after which nothing
+    /// more is spent, however many checkouts the edit spans. Callers compute
+    /// `until` before handing the prober to another thread, so it can never
+    /// end later than they planned to wait.
+    pub(crate) fn new(base: &'a Path, cap: Duration, until: Instant) -> Self {
         Self {
             base,
             cap,
-            until: Instant::now() + allowance,
+            until,
             views: RefCell::new(Vec::new()),
             git_runs: Cell::new(0),
+            cancel: Arc::default(),
         }
+    }
+
+    /// Use `cancel` to stop this prober's `git log` from another thread.
+    pub(crate) fn with_cancel(mut self, cancel: Arc<LookupCancel>) -> Self {
+        self.cancel = cancel;
+        self
     }
 
     /// How many `git log` processes this prober started.
@@ -198,7 +240,13 @@ impl<'a> Prober<'a> {
             Some(cached) => cached,
             None => {
                 self.git_runs.set(self.git_runs.get() + 1);
-                let computed = changed_paths(&checkout.top, &head_oid, &upstream_oid, budget)?;
+                let computed = changed_paths(
+                    &checkout.top,
+                    &head_oid,
+                    &upstream_oid,
+                    budget,
+                    &self.cancel,
+                )?;
                 write_cache(&checkout.git_dir, &head_oid, &upstream_oid, &computed);
                 computed
             }
@@ -483,7 +531,13 @@ enum Changes {
 
 /// `None` means "no answer and nothing worth remembering" (budget too small to
 /// say anything about git's speed, or git could not start).
-fn changed_paths(top: &Path, head: &str, upstream: &str, budget: Duration) -> Option<Changes> {
+fn changed_paths(
+    top: &Path,
+    head: &str,
+    upstream: &str,
+    budget: Duration,
+    cancel: &LookupCancel,
+) -> Option<Changes> {
     #[cfg(debug_assertions)]
     let budget = {
         // Test seams, compiled out of release builds. `..._GIT_LOG` appends one
@@ -515,7 +569,13 @@ fn changed_paths(top: &Path, head: &str, upstream: &str, budget: Duration) -> Op
     if budget.is_zero() {
         return None;
     }
-    let mut command = Command::new("git");
+    let program = "git";
+    // Test seam, compiled out of release builds: run a stand-in for git so a
+    // test can observe the child process the lookup starts.
+    #[cfg(debug_assertions)]
+    let program =
+        std::env::var("RALLY_TEST_UPSTREAM_GIT_BIN").unwrap_or_else(|_| program.to_string());
+    let mut command = Command::new(program);
     command
         .arg("-C")
         .arg(top)
@@ -539,15 +599,29 @@ fn changed_paths(top: &Path, head: &str, upstream: &str, budget: Duration) -> Op
     for var in GIT_SCOPE_ENV {
         command.env_remove(var);
     }
-    let mut child = command.spawn().ok()?;
-    let stdout = child.stdout.take()?;
+    let stdout = {
+        // Spawn under the slot lock so a concurrent `cancel` either sees the
+        // child (and kills it) or has already stopped any spawn.
+        let mut slot = cancel.slot();
+        if cancel.cancelled.load(Ordering::SeqCst) {
+            return None;
+        }
+        let mut child = command.spawn().ok()?;
+        let stdout = child.stdout.take();
+        *slot = Some(child);
+        stdout?
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
         let result = stdout.take(MAX_OUTPUT_BYTES + 1).read_to_end(&mut buf);
         let _ = tx.send(result.map(|_| buf));
     });
-    let output = match rx.recv_timeout(budget) {
+    let received = rx.recv_timeout(budget);
+    // An empty slot means `cancel` already killed and reaped the child: the
+    // answer is not trustworthy and nothing is cached.
+    let mut child = cancel.slot().take()?;
+    let output = match received {
         Ok(Ok(buf)) => buf,
         _ => {
             let _ = child.kill();
@@ -756,7 +830,11 @@ pub(crate) mod tests {
     }
 
     fn prober(base: &Path) -> Prober<'_> {
-        Prober::new(base, Duration::from_secs(5), Duration::from_secs(5))
+        Prober::new(
+            base,
+            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
+        )
     }
 
     fn behind(path: &str, base: &Path) -> Option<Drift> {
@@ -787,7 +865,7 @@ pub(crate) mod tests {
         // A later edit is answered from the cache, without git.
         let cache = std::fs::read(work.join(".git").join(CACHE_FILE)).unwrap();
         assert!(cache.starts_with(CACHE_MAGIC.as_bytes()));
-        let cached_only = Prober::new(&work, Duration::ZERO, Duration::ZERO);
+        let cached_only = Prober::new(&work, Duration::ZERO, Instant::now());
         assert_eq!(cached_only.behind("a.txt").map(|d| d.commits), Some(2));
         assert_eq!(cached_only.git_runs(), 0);
     }
@@ -900,7 +978,7 @@ pub(crate) mod tests {
         assert_eq!(drift.repo_rel, odd);
         // And it survives the cache round trip.
         let work = fx.work();
-        let cached_only = Prober::new(&work, Duration::ZERO, Duration::ZERO);
+        let cached_only = Prober::new(&work, Duration::ZERO, Instant::now());
         assert_eq!(cached_only.behind(odd).map(|d| d.commits), Some(1));
     }
 

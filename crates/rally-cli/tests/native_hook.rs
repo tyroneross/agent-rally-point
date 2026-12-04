@@ -1846,6 +1846,65 @@ fn a_drift_lookup_that_never_finishes_cannot_cost_the_auto_claim() {
     assert!(!stdout.contains("commit changing"), "{stdout}");
 }
 
+/// The lookup's child process never outlives the hook: when the hook aborts
+/// early while a slow `git log` stand-in is still running, the child is killed
+/// before the hook exits instead of being orphaned.
+#[test]
+#[cfg(debug_assertions)]
+fn an_early_abort_leaves_no_lookup_child_running() {
+    warm_up();
+    let (fx, side) = behind_fixture("behind-abort-child");
+    let pids = side.join("child-pids.log");
+    let stand_in = side.join("slow-git");
+    write_executable(
+        &stand_in,
+        &format!(
+            "#!/bin/sh\necho $$ >> '{}'\nexec sleep 30\n",
+            pids.display()
+        ),
+    );
+    let out = fx.run_bin_stdin(
+        &["hook", "before-write", "--tool", "codex:abort"],
+        &eight_path_envelope(),
+        &[
+            ("RALLY_SESSION_ID", "sess-abort"),
+            ("RALLY_TEST_UPSTREAM_GIT_BIN", stand_in.to_str().unwrap()),
+            ("RALLY_TEST_UPSTREAM_CAP_MS", "60000"),
+            // Give the lookup time to start its child, then force the claim
+            // stage's budget check to abort the transaction.
+            ("RALLY_TEST_HOOK_STAGE_BLOCK_MS", "1500"),
+            ("RALLY_TEST_HOOK_FORCE_DEADLINE", "1"),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("UNCLAIMED"),
+        "the forced abort must fire: {stdout}"
+    );
+    let recorded = fs::read_to_string(&pids).unwrap_or_default();
+    let pid = recorded
+        .lines()
+        .next()
+        .unwrap_or_else(|| panic!("the stand-in never started; the test proved nothing"))
+        .trim()
+        .to_string();
+    let alive = Command::new("kill")
+        .args(["-0", &pid])
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    if alive {
+        let _ = Command::new("kill").arg(&pid).status();
+    }
+    assert!(!alive, "lookup child {pid} outlived the hook");
+}
+
 #[test]
 fn behind_upstream_warning_reaches_claude_through_the_hook_and_never_denies() {
     warm_up();

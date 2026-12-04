@@ -1279,7 +1279,7 @@ mod tests {
             Some(&crate::upstream_drift::Prober::new(
                 base,
                 std::time::Duration::from_secs(5),
-                std::time::Duration::from_secs(5),
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
             )),
         )
         .expect("check builds")

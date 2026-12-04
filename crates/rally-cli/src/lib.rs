@@ -9026,7 +9026,7 @@ fn command_check(args: CheckArgs) -> Result<Output> {
 /// One bounded `git log` on a cache miss, well inside the CLI's 3 s watchdog.
 fn cli_upstream_prober(base: &Path) -> crate::upstream_drift::Prober<'_> {
     let limit = Duration::from_millis(1_000);
-    crate::upstream_drift::Prober::new(base, limit, limit)
+    crate::upstream_drift::Prober::new(base, limit, Instant::now() + limit)
 }
 
 /// `rally hook <phase>` — the native host-hook entrypoint.

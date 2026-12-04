@@ -2055,15 +2055,8 @@ pub(crate) fn run_before_write(req: HookRequest) -> Value {
     // Start the behind-upstream lookup now, on its own thread, so it overlaps
     // the room open, snapshot and claim stages. The claim path never waits on
     // it: its answer is collected after the append, or dropped.
-    let upstream_lookup = (!paths.is_empty()).then(|| {
-        spawn_upstream_lookup(
-            root.clone(),
-            paths.clone(),
-            deadline
-                .remaining()
-                .saturating_sub(Duration::from_millis(2 * STAGE_MARGIN_MS)),
-        )
-    });
+    let upstream_lookup =
+        (!paths.is_empty()).then(|| spawn_upstream_lookup(root.clone(), paths.clone(), &deadline));
 
     let room = match RoomStore::open_at(root.clone()) {
         Ok(room) => room,
@@ -2205,11 +2198,8 @@ pub(crate) fn run_before_write(req: HookRequest) -> Value {
     // and appended, and wait for it only until the render margin. It ran
     // alongside the room work, so a slow `git log` overlaps that work instead
     // of following it, and the claim never waits on it.
-    if let Some(pending) = upstream_lookup {
-        let wait = deadline
-            .remaining()
-            .saturating_sub(Duration::from_millis(2 * STAGE_MARGIN_MS));
-        aggregate.local_notes = pending.recv_timeout(wait).unwrap_or_default();
+    if let Some(pending) = &upstream_lookup {
+        aggregate.local_notes = pending.collect();
     }
     trace.mark("upstream");
 
@@ -2359,13 +2349,35 @@ fn judge_path(
     })
 }
 
-/// Run [`upstream_notes`] on a worker thread with its own allowance. The
-/// receiver yields the notes, or nothing if the caller stops waiting first.
-fn spawn_upstream_lookup(
-    root: PathBuf,
-    paths: Vec<String>,
-    allowance: Duration,
-) -> std::sync::mpsc::Receiver<Vec<String>> {
+/// A behind-upstream lookup running on its own thread. Dropping it kills the
+/// lookup's `git log` child, so every exit path of `run_before_write`, early
+/// aborts included, reaps it instead of leaving it orphaned.
+struct UpstreamLookup {
+    notes: std::sync::mpsc::Receiver<Vec<String>>,
+    /// The instant the caller stops waiting. Later than the thread's own
+    /// cutoff by one stage margin, so a lookup that ends on time is collected.
+    collect_by: Instant,
+    cancel: std::sync::Arc<crate::upstream_drift::LookupCancel>,
+}
+
+impl UpstreamLookup {
+    fn collect(&self) -> Vec<String> {
+        let wait = self.collect_by.saturating_duration_since(Instant::now());
+        self.notes.recv_timeout(wait).unwrap_or_default()
+    }
+}
+
+impl Drop for UpstreamLookup {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+/// Start [`upstream_notes`] on a worker thread. Both ends of its time are
+/// fixed here, before the thread exists: the thread stops by `cutoff` (the
+/// scaled cap from now, and never later than three stage margins before the
+/// hook deadline), and the caller collects by one margin after that.
+fn spawn_upstream_lookup(root: PathBuf, paths: Vec<String>, deadline: &Deadline) -> UpstreamLookup {
     let (tx, rx) = std::sync::mpsc::channel();
     let cap = Duration::from_millis(UPSTREAM_PROBE_MAX_MS * budget_scale());
     // Test seam, compiled out of release builds: a test that checks what the
@@ -2377,11 +2389,22 @@ fn spawn_upstream_lookup(
         .and_then(|ms| ms.trim().parse::<u64>().ok())
         .map(Duration::from_millis)
         .unwrap_or(cap);
+    let margin = Duration::from_millis(STAGE_MARGIN_MS);
+    let now = Instant::now();
+    let latest = now + deadline.remaining().saturating_sub(3 * margin);
+    let cutoff = (now + cap).min(latest);
+    let cancel = std::sync::Arc::new(crate::upstream_drift::LookupCancel::default());
+    let thread_cancel = std::sync::Arc::clone(&cancel);
     std::thread::spawn(move || {
-        let prober = crate::upstream_drift::Prober::new(&root, cap, allowance);
+        let prober =
+            crate::upstream_drift::Prober::new(&root, cap, cutoff).with_cancel(thread_cancel);
         let _ = tx.send(upstream_notes(&paths, &prober));
     });
-    rx
+    UpstreamLookup {
+        notes: rx,
+        collect_by: cutoff + margin,
+        cancel,
+    }
 }
 
 /// Behind-upstream warnings for an edit's paths, from one prober shared across
@@ -3537,7 +3560,7 @@ mod tests {
         let prober = crate::upstream_drift::Prober::new(
             &work,
             Duration::from_secs(5),
-            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
         );
         for strict in [false, true] {
             let check = judged("a.txt", strict, &snapshot, &prober);
@@ -3610,7 +3633,7 @@ mod tests {
         let prober = crate::upstream_drift::Prober::new(
             &work,
             Duration::from_secs(5),
-            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
         );
         let behind = judged("a.txt", true, &snapshot, &prober);
         let mut check = conflict_aggregate();
