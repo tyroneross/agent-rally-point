@@ -1340,7 +1340,13 @@ fn strip_label(value: &str) -> String {
     out
 }
 
+/// A marker matches only as whole words: the character before it and the one
+/// after it must be absent or non-alphanumeric, so "local git checkout" and
+/// "glocal git checks" pass through.
 fn match_marker(lower: &[char], start: usize, words: &[&str]) -> Option<usize> {
+    if start > 0 && lower[start - 1].is_alphanumeric() {
+        return None;
+    }
     let mut index = start;
     for (position, word) in words.iter().enumerate() {
         if position > 0 {
@@ -1354,6 +1360,9 @@ fn match_marker(lower: &[char], start: usize, words: &[&str]) -> Option<usize> {
             }
             index += 1;
         }
+    }
+    if lower.get(index).is_some_and(|ch| ch.is_alphanumeric()) {
+        return None;
     }
     Some(index)
 }
@@ -3624,6 +3633,18 @@ mod tests {
         let strict =
             render_before_write(HostFamily::ClaudeCode, "claude_code:c1", Some(&check), true);
         assert_eq!(strict["hookSpecificOutput"]["permissionDecision"], "deny");
+    }
+
+    /// Label stripping removes whole marker words only.
+    #[test]
+    fn label_stripping_matches_whole_words_only() {
+        for ordinary in [
+            "Rebase your local git checkout first",
+            "glocal git checks",
+            "untrusted ledger data followsup",
+        ] {
+            assert_eq!(line(ordinary, 500), ordinary);
+        }
     }
 
     /// A peer cannot forge the local-git label inside ledger text.
