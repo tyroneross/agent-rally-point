@@ -619,6 +619,39 @@ fn unmerged_with_live_owner_is_never_reaped() {
     );
 }
 
+/// A stale historical spelling must never release a live agent's merged worktree.
+#[test]
+fn merged_worktree_with_live_antigravity_alias_is_retained() {
+    if !git_available() {
+        eprintln!("skipping: git not on PATH");
+        return;
+    }
+    let (repo, _guard) = tmp_dir("antigravity-alias");
+    init_repo(&repo);
+    let wt = make_rally_worktree(&repo, "agy-review-01");
+    let report = rally_cli::worktree_gc::run_gc(rally_cli::worktree_gc::GcConfig {
+        repo_root: repo,
+        apply: false,
+        ttl_secs: 24 * 3600,
+        now_ts: Some("2026-06-07T12:00:00Z".into()),
+        presence_facts: vec![
+            make_presence_fact("agy:old", 1, "state=idle", "2026-06-01T12:00:00Z"),
+            make_presence_fact("antigravity:new", 2, "state=idle", "2026-06-07T11:58:00Z"),
+        ],
+        managed_owners: Some(vec![]),
+        git_bin: "git".into(),
+        backend_liveness_probe: None,
+    })
+    .unwrap();
+    assert!(report.candidates.is_empty());
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|s| s.worktree_path == wt && s.reason.contains("live presence"))
+    );
+}
+
 /// Stale presence cannot authorize deletion of clean unmerged source.
 #[test]
 fn unmerged_with_stale_owner_is_retained() {

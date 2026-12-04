@@ -69,6 +69,7 @@ is no longer needed.
 | Pi            | `pi`          |
 | Cursor        | `cursor`      |
 | Gemini CLI    | `gemini`      |
+| Antigravity   | `antigravity` |
 | OpenCode      | `opencode`    |
 | Qwen CLI      | `qwen`        |
 | Gemma CLI     | `gemma`       |

@@ -2873,6 +2873,14 @@ mod tests {
 
         let claude = super::AgentSpec::from_name("claude").unwrap();
         assert!(claude.task_command_line(result).is_err());
+
+        for alias in ["agy", "antigravity"] {
+            let agy = super::AgentSpec::from_name(alias).unwrap();
+            assert_eq!(agy.agent, "antigravity");
+            assert_eq!(agy.tool, "antigravity");
+            assert_eq!(agy.command_line("worker"), vec!["agy"]);
+            assert!(agy.task_command_line(result).is_err());
+        }
     }
 
     #[test]

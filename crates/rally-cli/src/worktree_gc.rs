@@ -826,6 +826,14 @@ fn derive_owner_prefix(branch: &str) -> String {
 fn is_owner_live(owner_prefix: &str, idx: &LivenessIndex) -> bool {
     // Normalize the owner prefix once; the index is already normalized.
     let norm_prefix = normalize_name(owner_prefix);
+    // The branch records only the host prefix. A stale lane cannot rule out
+    // another live lane using either spelling of this host.
+    if matches!(norm_prefix.as_str(), "agy" | "antigravity") {
+        return idx.live_tools.iter().any(|tool| {
+            let host = tool.split([':', '_']).next().unwrap_or_default();
+            matches!(host, "agy" | "antigravity")
+        });
+    }
     // Explicitly stale → not live (short-circuit before checking live set).
     let name_match = |set: &BTreeSet<String>| {
         set.iter().any(|t| {
@@ -892,6 +900,7 @@ branch refs/heads/rally/codex-bar-01
             "codex"
         );
         assert_eq!(derive_owner_prefix("rally/gemini-foo-01"), "gemini");
+        assert_eq!(derive_owner_prefix("rally/agy-foo-01"), "agy");
     }
 
     #[test]
@@ -942,6 +951,35 @@ branch refs/heads/rally/codex-bar-01
         };
         // No data → treat as stale.
         assert!(!is_owner_live("unknown-agent", &idx));
+    }
+
+    #[test]
+    fn is_owner_live_matches_agy_and_antigravity_aliases() {
+        let mut live_antigravity = LivenessIndex {
+            live_tools: BTreeSet::from(["antigravity:r".to_string()]),
+            stale_tools: BTreeSet::new(),
+        };
+        assert!(is_owner_live("agy", &live_antigravity));
+        assert!(is_owner_live("antigravity", &live_antigravity));
+
+        let live_agy = LivenessIndex {
+            live_tools: BTreeSet::from(["agy:01".to_string()]),
+            stale_tools: BTreeSet::new(),
+        };
+        assert!(is_owner_live("antigravity", &live_agy));
+        assert!(is_owner_live("agy", &live_agy));
+
+        // An expired lane must not make another live lane reapable.
+        live_antigravity.stale_tools.insert("agy:old".to_string());
+        assert!(is_owner_live("agy", &live_antigravity));
+        assert!(is_owner_live("antigravity", &live_antigravity));
+
+        let stale_only = LivenessIndex {
+            live_tools: BTreeSet::from(["agyx:01".to_string(), "antigravityx:01".to_string()]),
+            stale_tools: BTreeSet::from(["agy:old".to_string()]),
+        };
+        assert!(!is_owner_live("antigravity", &stale_only));
+        assert!(!is_owner_live("agy", &stale_only));
     }
 
     #[test]
