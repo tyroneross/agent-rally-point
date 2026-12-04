@@ -63,9 +63,13 @@ const UPSTREAM_PROBE_MAX_MS: u64 = 250;
 /// `RALLY_HOOK_MS_BUDGET_SCALE`, parsed exactly as the shell wrapper parses it:
 /// a bare 1..16, anything else 1. The wrapper scales every other budget by it.
 fn budget_scale() -> u64 {
-    std::env::var("RALLY_HOOK_MS_BUDGET_SCALE")
-        .ok()
-        .filter(|raw| !raw.starts_with('0'))
+    parse_budget_scale(std::env::var("RALLY_HOOK_MS_BUDGET_SCALE").ok().as_deref())
+}
+
+/// The shell's `case` accepts only `[1-9]|1[0-6]`, so a sign, spaces or a
+/// leading zero all mean 1 here too (`"+4".parse()` alone would give 4).
+fn parse_budget_scale(raw: Option<&str>) -> u64 {
+    raw.filter(|raw| !raw.starts_with('0') && raw.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|raw| raw.parse::<u64>().ok())
         .filter(|scale| (1..=16).contains(scale))
         .unwrap_or(1)
@@ -3693,5 +3697,21 @@ mod tests {
             "{forged}"
         );
         assert!(!line(LOCAL_GIT_PREAMBLE, 500).starts_with("LOCAL GIT CHECK"));
+    }
+
+    #[test]
+    fn budget_scale_parses_exactly_like_the_shell_wrapper() {
+        for (raw, want) in [
+            (Some("4"), 4),
+            (Some("16"), 16),
+            (Some("+4"), 1),
+            (Some(" 4"), 1),
+            (Some("04"), 1),
+            (Some("17"), 1),
+            (Some("0"), 1),
+            (None, 1),
+        ] {
+            assert_eq!(parse_budget_scale(raw), want, "{raw:?}");
+        }
     }
 }
