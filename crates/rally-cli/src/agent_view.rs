@@ -387,7 +387,10 @@ mod tests {
 
         let v = compose(&snapshot, "antigravity:current", &[], None, 6000);
         assert_eq!(v["data"]["budget"]["over_budget"], false);
-        assert_eq!(v["data"]["inventory"]["superseded_lead_decisions_omitted"], 19);
+        assert_eq!(
+            v["data"]["inventory"]["superseded_lead_decisions_omitted"],
+            19
+        );
         assert_eq!(v["data"]["decisions"].as_array().unwrap().len(), 1);
         assert_eq!(v["data"]["peers"].as_array().unwrap().len(), 1);
         assert_eq!(v["data"]["peers"][0]["tool"], "claude_code:live");

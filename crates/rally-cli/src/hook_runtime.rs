@@ -3297,7 +3297,10 @@ mod tests {
             HostFamily::from_tool_and_stdin("claude_code", raw),
             HostFamily::Antigravity
         );
-        assert_eq!(HostFamily::from_tool("antigravity:neon"), HostFamily::Antigravity);
+        assert_eq!(
+            HostFamily::from_tool("antigravity:neon"),
+            HostFamily::Antigravity
+        );
         assert_eq!(HostFamily::from_tool("agy:neon"), HostFamily::Antigravity);
 
         let parsed = parse_input(raw).expect("antigravity envelope parses");
@@ -3318,7 +3321,8 @@ mod tests {
             Effect::OpaqueShell
         );
 
-        let read_raw = r#"{"conversationId":"c1","toolCall":{"name":"view_file","args":{"Path":"a.rs"}}}"#;
+        let read_raw =
+            r#"{"conversationId":"c1","toolCall":{"name":"view_file","args":{"Path":"a.rs"}}}"#;
         assert_eq!(
             classify(&parse_input(read_raw).unwrap()).effect,
             Effect::PureRead
@@ -3341,7 +3345,12 @@ mod tests {
             false,
         );
         assert_eq!(advisory["decision"], "allow");
-        assert!(advisory["reason"].as_str().unwrap().contains("src/shared.rs"));
+        assert!(
+            advisory["reason"]
+                .as_str()
+                .unwrap()
+                .contains("src/shared.rs")
+        );
 
         let aborted = abort_envelope(HostFamily::Antigravity, "antigravity:c1", "timeout");
         assert_eq!(aborted["decision"], "allow");

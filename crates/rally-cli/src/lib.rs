@@ -7785,7 +7785,10 @@ fn command_status_post(json: bool, mut args: cli::StatusPostArgs) -> Result<Outp
     {
         let state = agent_state::project_presence_to_state(prev)
             .unwrap_or(agent_state::AgentState::Idle { wake_after: None });
-        let text = format!("status post tool={} seq={} coalesced=true", args.tool, prev.seq);
+        let text = format!(
+            "status post tool={} seq={} coalesced=true",
+            args.tool, prev.seq
+        );
         let body = envelope(
             "status_post",
             SCHEMA_STATUS_POST,

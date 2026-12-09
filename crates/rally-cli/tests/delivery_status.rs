@@ -404,21 +404,35 @@ fn a_ledger_only_wake_names_the_directive_it_queued() {
 
     let facts = wake_facts(&sandbox.rally_dir());
     assert_eq!(facts.len(), 1, "one wake fact: {facts:?}");
-    assert_eq!(recorded_reason(&facts[0]).as_deref(), Some("queued_no_managed_session"));
+    assert_eq!(
+        recorded_reason(&facts[0]).as_deref(),
+        Some("queued_no_managed_session")
+    );
     let named: Vec<&str> = facts[0]["evidence"]
         .as_array()
         .expect("evidence array")
         .iter()
         .filter_map(|e| e.as_str()?.strip_prefix("directive_seq:"))
         .collect();
-    assert_eq!(named, vec![seq.to_string().as_str()], "exactly one exact attempt reference: {}", facts[0]);
+    assert_eq!(
+        named,
+        vec![seq.to_string().as_str()],
+        "exactly one exact attempt reference: {}",
+        facts[0]
+    );
 
     let inbox = fs::read_dir(sandbox.rally_dir().join("inbox"))
         .expect("inbox dir")
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
-        .flat_map(|p| fs::read_to_string(p).unwrap_or_default().lines().map(str::to_string).collect::<Vec<_>>())
+        .flat_map(|p| {
+            fs::read_to_string(p)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
         .filter_map(|l| serde_json::from_str::<Value>(&l).ok())
         .find(|d| d["seq"].as_u64() == Some(seq))
         .unwrap_or_else(|| panic!("directive seq {seq} must exist in the inbox"));
@@ -431,9 +445,19 @@ fn a_ledger_only_wake_names_the_directive_it_queued() {
 fn a_dry_run_wake_names_no_directive() {
     let sandbox = ChannelSandbox::spawn();
     let envelope = sandbox.rally_json(&[
-        "inject", "claude_code", "--json", "--dry-run", "--text", "plan only", "--tool", "sender:01",
+        "inject",
+        "claude_code",
+        "--json",
+        "--dry-run",
+        "--text",
+        "plan only",
+        "--tool",
+        "sender:01",
     ]);
     let wake = &envelope["data"]["inject"]["wake_intent"];
     let text = wake.to_string();
-    assert!(!text.contains("directive_seq:"), "dry run must not name an attempt: {wake}");
+    assert!(
+        !text.contains("directive_seq:"),
+        "dry run must not name an attempt: {wake}"
+    );
 }
