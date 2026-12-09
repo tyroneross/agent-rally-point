@@ -12188,6 +12188,16 @@ fn command_inject_ledger(
     } else {
         DeliveryDisposition::QueuedNoManagedSession
     };
+    // Name the exact queued attempt. A terminal router that finds this
+    // Directive in the inbox can then tell "only queued, nobody wrote to a
+    // pane" from a live inject, instead of treating every Deliver directive
+    // as already delivered.
+    let wake_evidence: Vec<Vec<String>> = match (disposition, directive_seq) {
+        (DeliveryDisposition::QueuedNoManagedSession, Some(seq)) => {
+            vec![vec![format!("{WAKE_DIRECTIVE_SEQ_EVIDENCE_PREFIX}{seq}")]]
+        }
+        _ => Vec::new(),
+    };
     let wake_intent = if already_received {
         None
     } else {
@@ -12197,7 +12207,7 @@ fn command_inject_ledger(
             None,
             &agent_id,
             handoff.as_deref(),
-            &commands,
+            &wake_evidence,
             dry_run,
             disposition,
         )?
@@ -24573,6 +24583,11 @@ fn deliver_handoff(
 /// Evidence marker on every wake fact written for an Easy Terminal pane-inbox
 /// wake; the coalescing guard keys on it.
 const PANE_WAKE_TRANSPORT_EVIDENCE: &str = "transport:et_pane_inbox";
+
+/// Evidence on a ledger-only inject's wake fact (`queued_no_managed_session`)
+/// naming the seq of the Deliver directive it queued. Easy Terminal's router
+/// matches it to that exact directive to know nothing was written to a pane.
+pub(crate) const WAKE_DIRECTIVE_SEQ_EVIDENCE_PREFIX: &str = "directive_seq:";
 
 /// Wake an unmanaged target's bound pane, or say why not (`Err` = record-only
 /// reason). Gates, in order:
