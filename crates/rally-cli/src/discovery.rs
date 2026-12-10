@@ -12,7 +12,7 @@ use crate::{now_string, repo_root};
 
 const ROOM_INDEX_SCHEMA: &str = "agent-rally.room-index.v1";
 
-#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, JsonSchema, Serialize)]
 pub(crate) struct KnownRoom {
     #[serde(default = "room_index_schema")]
     pub(crate) schema: String,
@@ -95,11 +95,11 @@ pub(crate) fn replies(event_ids: &[String]) -> Result<BatchRepliesData> {
 fn project_batch_replies(event_ids: &[String], facts: &[Fact]) -> Vec<BatchReplyRow> {
     let retracted = crate::retraction::retracted_ids(facts);
     let mut by_id: BTreeMap<&str, &Fact> = BTreeMap::new();
-    let mut by_ref: BTreeMap<&str, Vec<Fact>> = BTreeMap::new();
+    let mut by_ref: BTreeMap<&str, Vec<&Fact>> = BTreeMap::new();
     for fact in facts {
         by_id.entry(fact.event_id.as_str()).or_insert(fact);
         if let Some(reference) = fact.ref_id.as_deref() {
-            by_ref.entry(reference).or_default().push(fact.clone());
+            by_ref.entry(reference).or_default().push(fact);
         }
     }
     let mut seen = std::collections::BTreeSet::new();
@@ -112,8 +112,9 @@ fn project_batch_replies(event_ids: &[String], facts: &[Fact]) -> Vec<BatchReply
                 .get(event_id.as_str())
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let reply =
-                fact.and_then(|fact| crate::store::project_reply_state(fact, related, &retracted));
+            let reply = fact.and_then(|fact| {
+                crate::store::project_reply_state(fact, related.iter().copied(), &retracted)
+            });
             let reply_fact = reply
                 .as_ref()
                 .and_then(|reply| reply.reply_event_id.as_deref())
@@ -257,7 +258,15 @@ pub(crate) fn refresh_room_index(
     let Some(path) = room_index_path() else {
         return Ok(());
     };
-    let mut index = read_room_index_at(&path)?;
+    refresh_room_index_at(&path, repo_root, facts_db, last_seen_seq)
+}
+
+fn refresh_room_index_at(
+    path: &Path,
+    repo_root: &Path,
+    facts_db: &Path,
+    last_seen_seq: i64,
+) -> Result<()> {
     let repo_root = absolute_path(repo_root);
     let facts_db = absolute_path(facts_db);
     let workspace = workspace_context_for_repo(&repo_root);
@@ -266,7 +275,9 @@ pub(crate) fn refresh_room_index(
         .map(|name| name.to_string_lossy().into_owned())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| repo_root.display().to_string());
-    let now = now_string();
+    let _lock = lock_room_index_at(path)?;
+    let mut index = read_room_index_at(path)?;
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
     let mut updated = false;
     for room in &mut index.rooms {
         if room.repo_root == repo_root {
@@ -295,7 +306,7 @@ pub(crate) fn refresh_room_index(
     index
         .rooms
         .sort_by(|left, right| left.repo_root.cmp(&right.repo_root));
-    write_room_index_at(&path, &index)
+    write_room_index_at(path, &index)
 }
 
 pub(crate) fn locate(event_id: &str) -> Result<LocateData> {
@@ -677,27 +688,19 @@ fn open_indexed_room(
 }
 
 pub(crate) fn read_room_index_at(path: &Path) -> Result<RoomIndex> {
-    if !path.exists() {
-        return Ok(RoomIndex::default());
-    }
-    let text =
-        fs::read_to_string(path).map_err(RallyError::io(format!("read {}", path.display())))?;
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(RoomIndex::default()),
+        Err(err) => return Err(RallyError::io(format!("read {}", path.display()))(err)),
+    };
     if text.trim().is_empty() {
         return Ok(RoomIndex::default());
     }
-    // Fast path: clean, single-document file.
-    if let Ok(index) = serde_json::from_str::<RoomIndex>(&text) {
-        return Ok(index);
-    }
-    // Resilient path: file may be torn (valid JSON followed by trailing garbage).
-    // A streaming deserializer reads only the first well-formed value and stops,
-    // so it succeeds even when trailing bytes would break a strict parse.
-    if let Some(Ok(index)) = serde_json::Deserializer::from_str(&text)
-        .into_iter::<RoomIndex>()
-        .next()
-    {
-        return Ok(index);
-    }
+    // Read the first document so a valid prefix survives trailing debris.
+    let index_error = match RoomIndex::deserialize(&mut serde_json::Deserializer::from_str(&text)) {
+        Ok(index) => return Ok(index),
+        Err(err) => err,
+    };
     // Legacy fallback: bare Vec<KnownRoom> (streaming, tolerates trailing data too).
     if let Some(Ok(rooms)) = serde_json::Deserializer::from_str(&text)
         .into_iter::<Vec<KnownRoom>>()
@@ -708,17 +711,31 @@ pub(crate) fn read_room_index_at(path: &Path) -> Result<RoomIndex> {
             rooms,
         });
     }
-    // Return the original strict-parse error (we already know it fails).
     Err(RallyError::json(format!("parse {}", path.display()))(
-        serde_json::from_str::<serde_json::Value>(&text).unwrap_err(),
+        index_error,
     ))
 }
 
-pub(crate) fn write_room_index_at(path: &Path, index: &RoomIndex) -> Result<()> {
+// Lock a stable sibling because each successful write replaces the index inode.
+pub(crate) fn lock_room_index_at(path: &Path) -> Result<fs::File> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(RallyError::io(format!("create {}", parent.display())))?;
     }
+    let lock_path = path.with_extension("lock");
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(RallyError::io(format!("open {}", lock_path.display())))?;
+    lock.lock()
+        .map_err(RallyError::io(format!("lock {}", lock_path.display())))?;
+    Ok(lock)
+}
+
+pub(crate) fn write_room_index_at(path: &Path, index: &RoomIndex) -> Result<()> {
     let content =
         serde_json::to_string_pretty(index).map_err(RallyError::json("render room index"))?;
     let temp_path = path.with_extension("json.tmp");
@@ -1292,6 +1309,35 @@ mod tests {
             last_seen_seq: 1,
             last_seen_at: "2026-05-29T00:00:00Z".to_string(),
         }
+    }
+
+    #[test]
+    fn simultaneous_refreshes_keep_every_room_and_highest_sequence() {
+        let (_root, path) = tmp_path("concurrent-refresh");
+        let start = std::sync::Barrier::new(12);
+        std::thread::scope(|scope| {
+            for seq in 0..12 {
+                let path = &path;
+                let start = &start;
+                scope.spawn(move || {
+                    let repo = path.parent().unwrap().join(format!("repo-{}", seq % 4));
+                    start.wait();
+                    refresh_room_index_at(path, &repo, &repo.join(".rally/facts.db"), seq).unwrap();
+                });
+            }
+        });
+        let rooms = read_room_index_at(&path).unwrap().rooms;
+        assert_eq!(
+            rooms.iter().map(|r| r.last_seen_seq).collect::<Vec<_>>(),
+            [8, 9, 10, 11]
+        );
+    }
+
+    #[test]
+    fn wrong_shape_index_returns_error() {
+        let (_root, path) = tmp_path("wrong-shape");
+        fs::write(&path, r#"{"rooms":false}"#).unwrap();
+        assert!(read_room_index_at(&path).is_err());
     }
 
     /// A clean (non-torn) index still parses correctly.

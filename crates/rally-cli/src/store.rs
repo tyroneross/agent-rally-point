@@ -11244,9 +11244,9 @@ pub(crate) struct ReplyEvent {
 /// receipt or resolve that does not close the handoff counts as `acked`.
 /// Typed responses count only from the addressee (the obligation rule), so a
 /// third party cannot accept on the receiver's behalf.
-pub(crate) fn project_reply_state(
+pub(crate) fn project_reply_state<'a>(
     item: &Fact,
-    replies: &[Fact],
+    replies: impl IntoIterator<Item = &'a Fact>,
     retracted: &BTreeSet<String>,
 ) -> Option<ReplyState> {
     let kind = match item.kind {
@@ -11256,7 +11256,7 @@ pub(crate) fn project_reply_state(
         _ => return None,
     };
     let mut ordered = replies
-        .iter()
+        .into_iter()
         .filter(|r| r.ref_id.as_deref() == Some(item.event_id.as_str()))
         .filter(|r| r.event_id != item.event_id)
         .filter(|r| !retracted.contains(&r.event_id))

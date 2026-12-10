@@ -53,7 +53,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::discovery::{
-    DiscoveryWarning, KnownRoom, RoomIndex, read_room_index_at, room_index_path,
+    DiscoveryWarning, KnownRoom, lock_room_index_at, read_room_index_at, room_index_path,
     write_room_index_at,
 };
 use crate::error::{RallyError, Result};
@@ -3197,9 +3197,9 @@ pub(crate) fn run_compact_log(log_file: Option<String>) -> Result<CompactLogRepo
 /// Classify a `KnownRoom` as live or stale.
 ///
 /// Conservative definition of stale: the `repo_root` directory does not exist.
-/// A room that is merely unreadable (permissions, temporarily unmounted) is kept.
+/// Keep entries when metadata fails for reasons other than a missing path.
 fn is_stale(room: &KnownRoom) -> bool {
-    !room.repo_root.exists()
+    matches!(fs::metadata(&room.repo_root), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
 }
 
 pub(crate) fn run_prune_rooms(apply: bool) -> Result<PruneRoomsReport> {
@@ -3220,31 +3220,37 @@ pub(crate) fn run_prune_rooms(apply: bool) -> Result<PruneRoomsReport> {
         }
     };
 
-    let index = read_room_index_at(&index_path)?;
-
-    let mut live_rooms: Vec<KnownRoom> = Vec::new();
-    let mut stale_rooms: Vec<StaleRoom> = Vec::new();
-
-    for room in index.rooms {
-        if is_stale(&room) {
+    let snapshot = read_room_index_at(&index_path)?;
+    // Repo roots can be on network mounts. Probe them outside the writer lock.
+    let candidates: BTreeMap<_, _> = snapshot
+        .rooms
+        .iter()
+        .filter(|room| is_stale(room))
+        .map(|room| (&room.repo_root, room))
+        .collect();
+    let mut stale_rooms = Vec::new();
+    let mut keep = |room: &KnownRoom| {
+        if candidates.get(&room.repo_root).copied() == Some(room) {
             stale_rooms.push(StaleRoom {
-                repo_root: room.repo_root,
-                display_name: room.display_name,
+                repo_root: room.repo_root.clone(),
+                display_name: room.display_name.clone(),
             });
+            false
         } else {
-            live_rooms.push(room);
+            true
         }
-    }
-
-    let live_count = live_rooms.len();
-
-    if apply && !stale_rooms.is_empty() {
-        let updated = RoomIndex {
-            schema: index.schema,
-            rooms: live_rooms,
-        };
-        write_room_index_at(&index_path, &updated)?;
-    }
+    };
+    let live_count = if apply && !candidates.is_empty() {
+        let _lock = lock_room_index_at(&index_path)?;
+        let mut latest = read_room_index_at(&index_path)?;
+        latest.rooms.retain(&mut keep);
+        if !stale_rooms.is_empty() {
+            write_room_index_at(&index_path, &latest)?;
+        }
+        latest.rooms.len()
+    } else {
+        snapshot.rooms.iter().filter(|room| keep(room)).count()
+    };
 
     Ok(PruneRoomsReport {
         live: live_count,
