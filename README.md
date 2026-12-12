@@ -57,6 +57,29 @@ rally doctor --json
 
 `rally init` creates repo-local Rally files and adds a fenced onboarding pointer to `AGENTS.md` and `CLAUDE.md`. Review the resulting diff. Hook activation is a separate host setup step.
 
+### Try the source build without changing your project
+
+From this checkout, run the following with Git and Python 3.9 or later. The exercise uses an isolated home and a temporary repository. It needs no API key, cloud service, host plugin or private engine.
+
+```bash
+cargo build --locked -p rally-cli
+python3 scripts/rally-first-run.py --bin target/debug/rally
+```
+
+Look for ten PASS lines. A blocked conflicting write is a pass only when the same check succeeds after release. The reviewer then reads and acknowledges a handoff and posts evidence. The exercise removes its temporary room. See [public workflow checks](docs/PUBLIC-WORKFLOWS.md).
+
+### Preview and undo setup
+
+With this source build on PATH, run these commands inside your project. Check `rally --help` for flag support on earlier releases.
+
+```bash
+rally init --dry-run
+backup_dir=$(mktemp -d)
+rally init --save-undo "$backup_dir/setup.json"
+```
+
+Keep the undo file private. It contains the previous and generated file contents. Use a new absolute path outside the checkout and main repository. To undo, preview with `rally init --dry-run --undo "$backup_dir/setup.json"`, then run `rally init --undo "$backup_dir/setup.json"`. Only use your own trusted record. Rally refuses a different checkout or conflicting edits. Writes are atomic per file. A retry skips restored files. Undo preserves later work, ledger history and unrelated settings. A room with remaining data can still activate installed hooks.
+
 ### Verify a first result
 
 Run this in a fresh disposable Git repo with the CLI on your PATH. The two pilot identities simulate a writer and a reviewer. No model or terminal backend is needed.

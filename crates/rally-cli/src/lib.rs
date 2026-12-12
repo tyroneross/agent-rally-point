@@ -1103,7 +1103,7 @@ fn run_with_watchdog(args: Vec<String>) -> ExitCode {
         .spawn(move || {
             let _commit_signal_guard = install_watchdog_commit_signal(worker_commit_signal);
             let _deadline_guard = install_watchdog_deadline(deadline);
-            let (result, _hooks_enabled) = watched_command_result(&args, wants_json);
+            let (result, _hooks_enabled) = watched_command_result(&args, wants_json, false);
             // Send may fail if the main thread already timed out and moved on;
             // that's fine — we're abandoning this worker.
             let _ = tx.send(result);
@@ -1207,7 +1207,11 @@ fn run_with_watchdog(args: Vec<String>) -> ExitCode {
 /// `hook batch` so a batched op's bytes cannot drift from a separate process.
 /// The second value is `data.hooks.enabled` when the command reports it
 /// (`hooks status`), read before rendering so the batch can gate on it.
-fn watched_command_result(args: &[String], wants_json: bool) -> (WatchdogResult, Option<bool>) {
+fn watched_command_result(
+    args: &[String],
+    wants_json: bool,
+    compact: bool,
+) -> (WatchdogResult, Option<bool>) {
     match run_inner_with(args) {
         Ok(mut output) => {
             attach_pending_append_outcomes(&mut output);
@@ -1216,6 +1220,26 @@ fn watched_command_result(args: &[String], wants_json: bool) -> (WatchdogResult,
                 .pointer("/data/hooks/enabled")
                 .and_then(Value::as_bool);
             let exit_code = output.exit_code;
+            // The lifecycle wrapper consumes only the return codes for these
+            // writes. Keep all failure and partial-commit diagnostics intact.
+            if compact && output.json && exit_code == 0 && output.body["ok"] == true {
+                let write = args.first().is_some_and(|arg| arg == "enter")
+                    || matches!(args, [a,b,..] if a == "status" && b == "post");
+                let data = &output.body["data"];
+                output.text = if write
+                    && data["projection_complete"] != false
+                    && data["append_issues"].is_null()
+                    && data["warnings"].is_null()
+                    && !data["append_outcomes"].as_array().is_some_and(|rows| {
+                        rows.iter()
+                            .any(|row| row["warnings"].as_array().is_some_and(|w| !w.is_empty()))
+                    }) {
+                    String::new()
+                } else {
+                    output.body.to_string()
+                };
+                output.json = false;
+            }
             let rendered = output.render();
             (
                 WatchdogResult {
@@ -1439,7 +1463,11 @@ fn run_hook_batch_op(op: &[String], timeout: Duration) -> Option<(WatchdogResult
         .spawn(move || {
             let _commit_signal_guard = install_watchdog_commit_signal(commit_signal);
             let _deadline_guard = install_watchdog_deadline(deadline);
-            let _ = tx.send(watched_command_result(&args, wants_json));
+            let _ = tx.send(watched_command_result(
+                &args,
+                wants_json,
+                env::var("RALLY_HOOK_COMPACT").as_deref() == Ok("1"),
+            ));
         });
     let worker = worker.ok()?;
     match receive_with_watchdog(&rx, timeout, started) {
@@ -1623,8 +1651,11 @@ fn is_fail_closed_mutation_invocation(args: &[String]) -> bool {
         Some("inject" | "run") => !has_arg(args, "--dry-run"),
         Some("stop") => !has_arg(args, "--dry-run"),
         Some("rotate") => !has_arg(args, "--dry-run"),
-        Some("hooks") => matches!(second, Some("on" | "off" | "prompt")),
-        Some("init") => true,
+        Some("hooks") => matches!(
+            second,
+            Some("on" | "off" | "prompt" | "room-detail" | "reset")
+        ),
+        Some("init") => !has_arg(args, "--dry-run"),
         Some("status") => second == Some("post"),
         Some("backlog") => matches!(second, Some("add" | "update" | "done")),
         Some("lead") => matches!(second, Some("handoff" | "assign" | "relinquish")),
@@ -3093,7 +3124,35 @@ fn command_init(args: InitArgs) -> Result<Output> {
     // manifest lives under the shared `.rally/`. See `init::run_init`.
     let repo = repo_root()?;
     let worktree = worktree_root()?;
-    let outcome = init::run_init(repo, worktree)?;
+    if args.undo.is_some() && args.save_undo.is_some() || args.dry_run && args.save_undo.is_some() {
+        return Err(RallyError::Message(
+            "Use --save-undo alone when applying initialization".into(),
+        ));
+    }
+    if let Some(path) = args.undo {
+        let count = init::restore(&repo, &worktree, Path::new(&path), args.dry_run)?;
+        let action = if args.dry_run {
+            "Would restore"
+        } else {
+            "Restored"
+        };
+        let body = envelope_value(
+            "init",
+            "agent-rally.init-undo.v1",
+            json!({"init":{"undo":true,"dry_run":args.dry_run,"files":count}}),
+        )?;
+        return Ok(Output::new(
+            args.json,
+            format!("{action} {count} setup files"),
+            body,
+        ));
+    }
+    let outcome = init::initialize(
+        repo,
+        worktree,
+        args.dry_run,
+        args.save_undo.as_deref().map(Path::new),
+    )?;
     let manifest_action = outcome.manifest.action;
     let pointers_summary: Vec<String> = outcome
         .pointers
@@ -3107,7 +3166,22 @@ fn command_init(args: InitArgs) -> Result<Output> {
         room = outcome.room_cmd,
     );
     // Wrap under `data.init` to satisfy the envelope contract.
-    let inner = serde_json::to_value(&outcome).map_err(RallyError::json("init outcome"))?;
+    let mut inner = serde_json::to_value(&outcome).map_err(RallyError::json("init outcome"))?;
+    let text = if args.dry_run {
+        inner["dry_run"] = json!(true);
+        format!(
+            "Preview only. No files written.\nShared room {}\n  {}  {}\n  {}  {}\nCheckout {}\n  {}",
+            outcome.repo_root,
+            outcome.manifest.action,
+            outcome.manifest.path,
+            outcome.ignore.action,
+            outcome.ignore.path,
+            outcome.worktree_root,
+            pointers_summary.join("\n  ")
+        )
+    } else {
+        text
+    };
     let body = envelope_value("init", SCHEMA_INIT, json!({ "init": inner }))?;
     Ok(Output::new(args.json, text, body))
 }
@@ -3118,12 +3192,28 @@ fn command_hooks(args: HooksArgs) -> Result<Output> {
         HooksSubcommand::Status => {
             let status = hooks_config::resolve(&repo)?;
             let text = format!(
-                "hooks: enabled={} prompt={} (enabled_source={} prompt_source={})",
-                status.enabled, status.prompt, status.enabled_source, status.prompt_source
+                "hooks: enabled={} prompt={} room_detail={} (enabled_source={} prompt_source={} room_detail_source={})",
+                status.enabled,
+                status.prompt,
+                status.room_detail,
+                status.enabled_source,
+                status.prompt_source,
+                status.room_detail_source
             );
             let payload =
                 serde_json::to_value(&status).map_err(RallyError::json("render hooks status"))?;
             (text, payload)
+        }
+        HooksSubcommand::Reset(set) => {
+            let scope = hooks_scope(set.scope);
+            hooks_config::reset(&repo, scope)?;
+            (
+                format!(
+                    "Cleared {} hook preferences. Run rally hooks status to see effective settings.",
+                    scope.as_str()
+                ),
+                json!({"action":"reset","scope":scope.as_str()}),
+            )
         }
         HooksSubcommand::On(set) => {
             let outcome = hooks_config::set_enabled(&repo, hooks_scope(set.scope), true)?;
@@ -3563,7 +3653,17 @@ fn append_presence_tiered(
             uri: None,
             session: None,
         };
-        room.append_fact_verified(&lead_fact)?.into_fact_reporting();
+        // Another first entrant can win between the seat check and the
+        // serialized append. Presence already committed. Never retry or force.
+        match room.append_fact_verified(&lead_fact) {
+            Ok(outcome) => {
+                outcome.into_fact_reporting();
+            }
+            Err(RallyError::Usage(reason))
+                if reason.starts_with("lead transfer refused:")
+                    && room.projected_lead()?.is_some() => {}
+            Err(err) => return Err(err),
+        }
     }
     Ok(())
 }
@@ -7755,13 +7855,20 @@ fn command_status_post(json: bool, mut args: cli::StatusPostArgs) -> Result<Outp
     validate_status_post_args(&args.state, &args)?;
 
     let room = RoomStore::open()?;
-    // Auto-register the calling tool (matches `rally say` ergonomics).
-    ensure_presence(&room, &args.tool)?;
-
     let subject = build_status_subject(&args.state, &args);
     let session_id = current_protocol_session(Some(&args.tool))
         .from_session_id()
         .to_string();
+
+    // Reuse the narrow presence lookup for both registration and dedup.
+    // Keep the normal tool-family registration policy on a cache miss.
+    let existing_facts = room.session_presence_facts(&session_id)?;
+    if !existing_facts
+        .iter()
+        .any(|fact| fact.tool.as_deref() == Some(args.tool.as_str()))
+    {
+        ensure_presence(&room, &args.tool)?;
+    }
 
     // Coalesce identical non-terminal status heartbeats from the same tool and
     // session within 60s (far inside IDLE_THRESHOLD_SECS = 900s) to prevent
@@ -7770,7 +7877,6 @@ fn command_status_post(json: bool, mut args: cli::StatusPostArgs) -> Result<Outp
     const STATUS_COALESCE_WINDOW_SECS: i64 = 60;
     if args.state != "done"
         && env::var("RALLY_COALESCE_PRESENCE").as_deref() != Ok("0")
-        && let Ok(existing_facts) = room.facts()
         && let Some(prev) = existing_facts.iter().rev().find(|f| {
             f.kind == store::FactKind::Presence
                 && f.tool.as_deref() == Some(args.tool.as_str())
@@ -24259,9 +24365,9 @@ fn help_text() -> String {
         "",
         "Usage:",
         "  rally help frame  # store-free decoder for sender, intent, control, responsibility, and authority fields",
-        "  rally init [--json]",
+        "  rally init [--dry-run] [--save-undo FILE | --undo FILE] [--json]",
         "  rally hooks status [--json]",
-        "  rally hooks on|off [--scope <repo|user>] [--json]",
+        "  rally hooks on|off|reset [--scope <repo|user>] [--json]",
         "  rally hooks prompt (--once|--always|--off) [--scope <repo|user>] [--json]",
         "  rally retrospective [--engagement <label>] [--out <path>] [--json]",
         "  rally rotate [--days <n>] [--dry-run] [--json]",

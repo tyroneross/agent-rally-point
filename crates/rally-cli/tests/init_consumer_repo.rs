@@ -756,3 +756,149 @@ fn init_records_all_six_docs_when_all_six_are_present() {
         );
     }
 }
+
+#[test]
+fn preview_and_guarded_undo_preserve_user_changes_and_room_state() {
+    let (root, _root) = tmp_dir("preview");
+    let (outside, _outside) = tmp_dir("backup");
+    init_repo(&root);
+    let backup = outside.join("init.json");
+    let record = backup.to_str().unwrap();
+    let doc = root.join("AGENTS.md");
+    fs::write(&doc, b"hello\r\n").unwrap();
+    let preview = run_rally(&root, &["init", "--dry-run", "--json"]);
+    assert!(preview.status.success());
+    assert!(!root.join(".rally").exists());
+    let planned: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(planned["data"]["init"]["dry_run"], true);
+    let apply = run_rally(&root, &["init", "--save-undo", record, "--json"]);
+    assert!(apply.status.success());
+    let applied: Value = serde_json::from_slice(&apply.stdout).unwrap();
+    for key in ["manifest", "ignore", "pointers"] {
+        assert_eq!(planned["data"]["init"][key], applied["data"]["init"][key]);
+    }
+    assert!(
+        !run_rally(&root, &["init", "--save-undo", record])
+            .status
+            .success()
+    );
+    let after = fs::read(&doc).unwrap();
+    let room = root.join(".rally/untouched");
+    fs::write(&room, "mine").unwrap();
+    fs::write(&doc, "new edits").unwrap();
+    let undo = ["init", "--undo", record];
+    assert!(!run_rally(&root, &undo).status.success());
+    assert!(root.join(".rally/manifest.json").exists());
+    assert_eq!(fs::read_to_string(&doc).unwrap(), "new edits");
+    fs::write(&doc, &after).unwrap();
+    assert!(
+        run_rally(&root, &["init", "--dry-run", "--undo", record])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&doc).unwrap(), after);
+    for _ in 0..2 {
+        assert!(run_rally(&root, &undo).status.success());
+    }
+    assert_eq!(fs::read(&doc).unwrap(), b"hello\r\n");
+    assert!(!root.join("CLAUDE.md").exists());
+    assert_eq!(fs::read_to_string(room).unwrap(), "mine");
+}
+
+#[test]
+fn linked_checkout_cannot_replay_another_trees_undo() {
+    let (root, _root) = tmp_dir("shared");
+    let (outside, _outside) = tmp_dir("linked");
+    init_repo(&root);
+    let linked = outside.join("linked");
+    fixture_git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            linked.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let file = outside.join("record");
+    let record = file.to_str().unwrap();
+    assert!(
+        run_rally(&linked, &["init", "--save-undo", record])
+            .status
+            .success()
+    );
+    assert!(linked.join("AGENTS.md").exists());
+    assert!(root.join(".rally/manifest.json").exists());
+    assert!(
+        !run_rally(&root, &["init", "--undo", record])
+            .status
+            .success()
+    );
+    assert!(
+        run_rally(&linked, &["init", "--undo", record])
+            .status
+            .success()
+    );
+    assert!(!linked.join("AGENTS.md").exists());
+    assert!(!root.join(".rally").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_symlink_and_backup_in_repo_before_any_write() {
+    let (root, _root) = tmp_dir("links");
+    init_repo(&root);
+    let bad = root.join("local");
+    assert!(
+        !run_rally(&root, &["init", "--save-undo", bad.to_str().unwrap()])
+            .status
+            .success()
+    );
+    std::os::unix::fs::symlink(&bad, root.join("AGENTS.md")).unwrap();
+    assert!(!run_rally(&root, &["init"]).status.success());
+    assert!(!bad.exists() && !root.join(".rally").exists());
+}
+
+#[test]
+fn explicit_user_opt_out_survives_repo_and_session_requests() {
+    let (root, _root) = tmp_dir("preferences");
+    let (home, _home) = tmp_dir("preferences-home");
+    init_repo(&root);
+    fs::create_dir_all(root.join(".rally")).unwrap();
+    let config = root.join(".rally/config.json");
+    fs::write(
+        &config,
+        r#"{"hooks":{"enabled":true,"room_detail":"verbose","other":17},"keep":1}"#,
+    )
+    .unwrap();
+    let call = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_rally"))
+            .current_dir(&root)
+            .env("HOME", &home)
+            .env("RALLY_HOOKS", "on")
+            .env("RALLY_HOOK_PROMPT", "secret-invalid-value")
+            .env_remove("RALLY_HOOK_ROOM_DETAIL")
+            .args(["hooks"])
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out);
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("secret-invalid-value"));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["data"]["hooks"].clone()
+    };
+    call(&["off", "--scope", "user"]);
+    let status = call(&["status"]);
+    assert_eq!(status["enabled"], false);
+    assert_eq!(status["enabled_source"], "user");
+    assert_eq!(status["room_detail_source"], "repo");
+    call(&["reset", "--scope", "repo"]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(config).unwrap()).unwrap(),
+        serde_json::json!({"hooks":{"other":17},"keep":1})
+    );
+    assert_eq!(call(&["status"])["enabled"], false);
+    call(&["reset", "--scope", "user"]);
+    assert_eq!(call(&["status"])["enabled"], true);
+}

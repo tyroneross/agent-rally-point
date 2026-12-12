@@ -174,6 +174,7 @@ pub(crate) struct ManifestOutcome {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct InitOutcome {
+    pub(crate) worktree_root: String,
     pub(crate) repo_root: String,
     pub(crate) manifest: ManifestOutcome,
     /// `.rally/.gitignore` (RC-072) — same `created/updated/unchanged` shape
@@ -284,7 +285,7 @@ fn fresh_doc_body(filename: &str, docs: &ManifestDocs) -> String {
 /// Atomic write: write to a sibling temp file in the same directory, then
 /// `rename` over the target. Mirrors the cursor-write pattern in `store.rs`
 /// (rename is atomic on local filesystems).
-fn atomic_write(target: &Path, content: &str) -> Result<()> {
+pub(crate) fn atomic_write(target: &Path, content: &str) -> Result<()> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)
             .map_err(RallyError::io(format!("create {}", parent.display())))?;
@@ -297,15 +298,30 @@ fn atomic_write(target: &Path, content: &str) -> Result<()> {
             .unwrap_or("rally"),
         short_id()
     ));
-    fs::write(&temp_path, content)
-        .map_err(RallyError::io(format!("write {}", temp_path.display())))?;
-    fs::rename(&temp_path, target).map_err(|err| {
-        let _ = fs::remove_file(&temp_path);
-        RallyError::Io {
-            context: format!("replace {} with {}", target.display(), temp_path.display()),
-            source: err,
+    use std::io::Write;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if let Ok(meta) = fs::metadata(target) {
+            options.mode(meta.permissions().mode() & 0o777);
+        } else if target.file_name().is_some_and(|n| n == "config.json") {
+            options.mode(0o600);
         }
-    })
+    }
+    let mut file = options
+        .open(&temp_path)
+        .map_err(RallyError::io(format!("create {}", temp_path.display())))?;
+    file.write_all(content.as_bytes())
+        .and_then(|()| fs::rename(&temp_path, target))
+        .map_err(|source| {
+            let _ = fs::remove_file(&temp_path);
+            RallyError::Io {
+                context: format!("write {}", target.display()),
+                source,
+            }
+        })
 }
 
 /// Idempotently place one marker-fenced block in `target`.
@@ -327,6 +343,7 @@ fn atomic_write(target: &Path, content: &str) -> Result<()> {
 /// (RC-072). One splice implementation, so the "does a re-run duplicate the
 /// block" question has one answer for every file `rally init` writes.
 fn upsert_fenced_block(
+    edits: &mut Edits,
     target: &Path,
     start_marker: &str,
     end_marker: &str,
@@ -334,7 +351,7 @@ fn upsert_fenced_block(
     fresh_body: &str,
 ) -> Result<&'static str> {
     if !target.exists() {
-        atomic_write(target, fresh_body)?;
+        edits.add(target, None, fresh_body);
         return Ok("created");
     }
 
@@ -367,7 +384,7 @@ fn upsert_fenced_block(
         if new_doc == existing {
             return Ok("unchanged");
         }
-        atomic_write(target, &new_doc)?;
+        edits.add(target, Some(existing), &new_doc);
         return Ok("updated");
     }
 
@@ -378,12 +395,13 @@ fn upsert_fenced_block(
     }
     new_doc.push('\n');
     new_doc.push_str(block);
-    atomic_write(target, &new_doc)?;
+    edits.add(target, Some(existing), &new_doc);
     Ok("updated")
 }
 
 /// Inject (or refresh) the rally pointer block in the given doc.
 fn upsert_pointer_in_doc(
+    edits: &mut Edits,
     repo_root: &Path,
     filename: &str,
     docs: &ManifestDocs,
@@ -391,7 +409,7 @@ fn upsert_pointer_in_doc(
     let target = repo_root.join(filename);
     let block = pointer_block(docs);
     let fresh = fresh_doc_body(filename, docs);
-    let action = upsert_fenced_block(&target, POINTER_START, POINTER_END, &block, &fresh)?;
+    let action = upsert_fenced_block(edits, &target, POINTER_START, POINTER_END, &block, &fresh)?;
     Ok(PointerOutcome {
         path: filename.to_string(),
         action,
@@ -445,11 +463,11 @@ fn fresh_ignore_body() -> String {
 /// and a tool that edits it is a tool that eventually clobbers a rule it did
 /// not write. A nested `.gitignore` needs no cooperation from the repo owner
 /// and takes effect the moment it lands.
-pub(crate) fn upsert_ignore(rally_dir: &Path) -> Result<ManifestOutcome> {
+fn upsert_ignore(edits: &mut Edits, rally_dir: &Path) -> Result<ManifestOutcome> {
     let target = rally_dir.join(IGNORE_FILENAME);
     let block = ignore_block();
     let fresh = fresh_ignore_body();
-    let action = upsert_fenced_block(&target, IGNORE_START, IGNORE_END, &block, &fresh)?;
+    let action = upsert_fenced_block(edits, &target, IGNORE_START, IGNORE_END, &block, &fresh)?;
     Ok(ManifestOutcome {
         path: format!(".rally/{IGNORE_FILENAME}"),
         action,
@@ -532,7 +550,8 @@ fn build_manifest(repo_root: &Path, worktree_root: &Path) -> Result<(Value, Mani
     Ok((manifest, ManifestDocs { resolved, omitted }))
 }
 
-fn write_manifest(
+fn plan_manifest(
+    edits: &mut Edits,
     repo_root: &Path,
     worktree_root: &Path,
 ) -> Result<(ManifestOutcome, ManifestDocs)> {
@@ -543,20 +562,14 @@ fn write_manifest(
     // Trailing newline so editors and `cat` behave.
     let rendered = format!("{rendered}\n");
 
-    let action = if target.exists() {
-        let existing = fs::read_to_string(&target)
-            .map_err(RallyError::io(format!("read {}", target.display())))?;
-        if existing == rendered {
-            "unchanged"
-        } else {
-            "updated"
-        }
-    } else {
-        "created"
+    let existing = read_optional(&target)?;
+    let action = match existing.as_deref() {
+        None => "created",
+        Some(old) if old == rendered => "unchanged",
+        Some(_) => "updated",
     };
-
     if action != "unchanged" {
-        atomic_write(&target, &rendered)?;
+        edits.add(&target, existing, &rendered);
     }
 
     Ok((
@@ -583,56 +596,48 @@ fn write_manifest(
 /// Idempotent: re-running this function leaves all three artifacts
 /// byte-for-byte identical when nothing has changed.
 ///
-/// No partial state on failure: pointer docs are optional (see
-/// `build_manifest`), so the only remaining failure modes here are I/O
-/// errors on write (permissions, a doc path collision, a full disk). We
-/// still create `.rally/` eagerly — before the manifest write — so the
-/// manifest write can't race the first `rally room` open creating it
-/// independently. To reconcile that with "no partial `.rally/` on failure",
-/// the whole body runs behind a closure and, if it errors AND `.rally/`
-/// did not already exist before this call, we remove what we just created.
-/// (We do not attempt a more surgical "only created before every
-/// precondition passes" ordering because the manifest write intentionally
-/// happens *inside* `.rally/`; splitting that would mean writing the
-/// manifest to a staging location and moving it in, which is more moving
-/// parts for the same guarantee.)
-pub(crate) fn run_init(repo_root: PathBuf, worktree_root: PathBuf) -> Result<InitOutcome> {
+#[cfg(test)]
+fn run_init(repo: PathBuf, tree: PathBuf) -> Result<InitOutcome> {
+    initialize(repo, tree, false, None)
+}
+
+mod changes;
+pub(crate) use changes::restore;
+use changes::{Edits, read_optional};
+
+pub(crate) fn initialize(
+    repo_root: PathBuf,
+    worktree_root: PathBuf,
+    dry_run: bool,
+    backup: Option<&Path>,
+) -> Result<InitOutcome> {
     let rally_dir = repo_root.join(".rally");
-    let rally_dir_existed_before = rally_dir.exists();
-
-    let result = (|| -> Result<InitOutcome> {
-        // Ensure `.rally/` exists so manifest write doesn't race with first room open.
-        fs::create_dir_all(&rally_dir)
-            .map_err(RallyError::io(format!("create {}", rally_dir.display())))?;
-
-        let (manifest, docs) = write_manifest(&repo_root, &worktree_root)?;
-        // RC-072: written next to the manifest, in the same `.rally/` the
-        // rollback below removes on failure. Ordered after the manifest so a
-        // repo that cannot be written at all fails on the artifact that
-        // matters, not on the ignore file.
-        let ignore = upsert_ignore(&rally_dir)?;
-
-        let mut pointers = Vec::with_capacity(POINTER_DOC_TARGETS.len());
-        for filename in POINTER_DOC_TARGETS {
-            pointers.push(upsert_pointer_in_doc(&worktree_root, filename, &docs)?);
-        }
-
-        Ok(InitOutcome {
-            repo_root: repo_root.display().to_string(),
-            manifest,
-            ignore,
-            pointers,
-            docs,
-            ledger_dir: format!(".rally/{LOG_DIRNAME}/"),
-            room_cmd: "rally room".to_string(),
-        })
-    })();
-
-    if result.is_err() && !rally_dir_existed_before {
-        let _ = fs::remove_dir_all(&rally_dir);
+    changes::validate_targets(&repo_root, &worktree_root)?;
+    let mut edits = Edits::default();
+    let (manifest, docs) = plan_manifest(&mut edits, &repo_root, &worktree_root)?;
+    let ignore = upsert_ignore(&mut edits, &rally_dir)?;
+    let mut pointers = Vec::new();
+    for filename in POINTER_DOC_TARGETS {
+        pointers.push(upsert_pointer_in_doc(
+            &mut edits,
+            &worktree_root,
+            filename,
+            &docs,
+        )?);
     }
-
-    result
+    if !dry_run {
+        edits.apply(&repo_root, &worktree_root, backup)?;
+    }
+    Ok(InitOutcome {
+        repo_root: repo_root.display().to_string(),
+        worktree_root: worktree_root.display().to_string(),
+        manifest,
+        ignore,
+        pointers,
+        docs,
+        ledger_dir: format!(".rally/{LOG_DIRNAME}/"),
+        room_cmd: "rally room".into(),
+    })
 }
 
 #[cfg(test)]

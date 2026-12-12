@@ -94,6 +94,9 @@ pub(crate) enum CliParse {
 
 #[derive(Clone, Debug)]
 pub(crate) struct InitArgs {
+    pub(crate) dry_run: bool,
+    pub(crate) save_undo: Option<String>,
+    pub(crate) undo: Option<String>,
     pub(crate) json: bool,
 }
 
@@ -136,6 +139,7 @@ pub(crate) struct HooksRoomDetailArgs {
 #[derive(Clone, Debug)]
 pub(crate) enum HooksSubcommand {
     Status,
+    Reset(HooksSetArgs),
     On(HooksSetArgs),
     Off(HooksSetArgs),
     Prompt(HooksPromptArgs),
@@ -1543,7 +1547,15 @@ fn status_parser() -> impl Parser<StatusArgs> {
 
 fn init_parser() -> impl Parser<InitArgs> {
     let json = json_flag();
-    construct!(InitArgs { json })
+    let dry_run = dry_run_flag();
+    let save_undo = long("save-undo").argument::<String>("FILE").optional();
+    let undo = long("undo").argument::<String>("FILE").optional();
+    construct!(InitArgs {
+        json,
+        dry_run,
+        save_undo,
+        undo
+    })
 }
 
 fn hooks_parser() -> impl Parser<HooksArgs> {
@@ -1551,6 +1563,11 @@ fn hooks_parser() -> impl Parser<HooksArgs> {
         .to_options()
         .descr("Show effective hook policy after env, repo, user, and default resolution.")
         .command("status");
+    let reset = hooks_scope_parser()
+        .map(|scope| HooksSubcommand::Reset(HooksSetArgs { scope }))
+        .to_options()
+        .descr("Clear enabled, prompt and room detail preferences for this scope.")
+        .command("reset");
     let on = hooks_scope_parser()
         .map(|scope| HooksSubcommand::On(HooksSetArgs { scope }))
         .to_options()
@@ -1572,7 +1589,7 @@ fn hooks_parser() -> impl Parser<HooksArgs> {
         .descr("Set room-detail level: --brief or --verbose.")
         .command("room-detail");
     let json = json_flag();
-    let subcommand = construct!([status, on, off, prompt, room_detail]);
+    let subcommand = construct!([status, on, off, prompt, room_detail, reset]);
     construct!(json, subcommand).map(|(json, subcommand)| HooksArgs { json, subcommand })
 }
 

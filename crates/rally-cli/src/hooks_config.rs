@@ -135,6 +135,12 @@ pub(crate) fn resolve(repo_root: &Path) -> Result<HooksEffective> {
         enabled_source = "env:RALLY_HOOKS".to_string();
     }
 
+    // An explicit user opt-out is a ceiling, not a project suggestion.
+    if user_settings.enabled == Some(false) && enabled {
+        enabled = false;
+        enabled_source = "user".into();
+    }
+
     let mut prompt = PromptMode::Once;
     let mut prompt_source = "default".to_string();
     if let Some(value) = user_settings.prompt {
@@ -182,11 +188,13 @@ pub(crate) fn resolve(repo_root: &Path) -> Result<HooksEffective> {
         prompt_source,
         repo_config_path: repo_path.to_string_lossy().to_string(),
         user_config_path: user_path.map(|path| path.to_string_lossy().to_string()),
-        session_hooks_override,
-        session_prompt_override,
+        session_hooks_override: session_hooks_override
+            .filter(|v| parse_enabled_override(v).is_some()),
+        session_prompt_override: session_prompt_override.filter(|v| PromptMode::parse(v).is_some()),
         room_detail: room_detail.as_str().to_string(),
         room_detail_source,
-        session_room_detail_override,
+        session_room_detail_override: session_room_detail_override
+            .filter(|v| RoomDetail::parse(v).is_some()),
     })
 }
 
@@ -197,6 +205,7 @@ pub(crate) fn set_enabled(
 ) -> Result<ConfigWriteOutcome> {
     let path = config_path(repo_root, scope)?;
     let mut value = read_config_value(&path)?;
+    validate_structure(&value)?;
     set_hook_field(&mut value, "enabled", json!(enabled));
     write_config_value(&path, &value)?;
     Ok(ConfigWriteOutcome {
@@ -216,6 +225,7 @@ pub(crate) fn set_prompt(
 ) -> Result<ConfigWriteOutcome> {
     let path = config_path(repo_root, scope)?;
     let mut value = read_config_value(&path)?;
+    validate_structure(&value)?;
     set_hook_field(&mut value, "prompt", json!(prompt.as_str()));
     write_config_value(&path, &value)?;
     Ok(ConfigWriteOutcome {
@@ -235,6 +245,7 @@ pub(crate) fn set_room_detail(
 ) -> Result<ConfigWriteOutcome> {
     let path = config_path(repo_root, scope)?;
     let mut value = read_config_value(&path)?;
+    validate_structure(&value)?;
     set_hook_field(&mut value, "room_detail", json!(room_detail.as_str()));
     write_config_value(&path, &value)?;
     Ok(ConfigWriteOutcome {
@@ -284,18 +295,27 @@ fn read_config_value(path: &Path) -> Result<Value> {
 }
 
 fn write_config_value(path: &Path, value: &Value) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(RallyError::io(format!(
-            "create hook config dir {}",
-            parent.display()
-        )))?;
+    if path.is_symlink() || path.parent().is_some_and(Path::is_symlink) {
+        return Err(RallyError::Message(
+            "Cannot edit settings through a symlink".into(),
+        ));
     }
     let rendered =
         serde_json::to_string_pretty(value).map_err(RallyError::json("render hook config"))? + "\n";
-    fs::write(path, rendered).map_err(RallyError::io(format!(
-        "write hook config {}",
-        path.display()
-    )))
+    crate::init::atomic_write(path, &rendered)
+}
+
+/// Only remove fields owned by the hooks CLI. Leave future and unrelated fields intact.
+pub(crate) fn reset(repo: &Path, scope: ConfigScope) -> Result<()> {
+    let path = config_path(repo, scope)?;
+    let mut config = read_config_value(&path)?;
+    if let Some(hooks) = config.get_mut("hooks").and_then(Value::as_object_mut) {
+        hooks.remove("enabled");
+        hooks.remove("prompt");
+        hooks.remove("room_detail");
+        write_config_value(&path, &config)?;
+    }
+    Ok(())
 }
 
 fn settings_from_value(value: &Value) -> HookSettings {
@@ -313,6 +333,16 @@ fn settings_from_value(value: &Value) -> HookSettings {
             .and_then(Value::as_str)
             .and_then(RoomDetail::parse),
     }
+}
+
+fn validate_structure(value: &Value) -> Result<()> {
+    if !value.is_object() || value.get("hooks").is_some_and(|v| !v.is_object()) {
+        return Err(RallyError::Message(
+            "Expected JSON objects for the configuration and hooks section. No settings changed."
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 fn set_hook_field(value: &mut Value, field: &str, field_value: Value) {

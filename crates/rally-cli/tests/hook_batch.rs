@@ -270,3 +270,34 @@ fn capabilities_advertise_batch_for_the_wrapper_probe() {
     assert_eq!(body["data"]["hook"]["batch"]["contract"], 1);
     room.cleanup();
 }
+
+#[test]
+fn compact_wrapper_keeps_reads_and_errors_but_skips_unused_success_bodies() {
+    let room = Room::new("compact");
+    let ops: [&[&str]; 5] = [
+        &["hooks", "status", "--json"],
+        &["enter", "--tool", "test:1", "--json"],
+        &[
+            "status", "post", "--tool", "test:1", "--state", "idle", "--json",
+        ],
+        &["status", "read", "--json"],
+        &[
+            "status", "post", "--tool", "test:1", "--state", "invalid", "--json",
+        ],
+    ];
+    let args = batch_args(&ops, true);
+    let refs: Vec<_> = args.iter().map(String::as_str).collect();
+    let out = room.run(&refs, &[("RALLY_HOOK_COMPACT", "1")]);
+    let frames = split(&out.stdout);
+    for i in [0, 3] {
+        assert_eq!(frames[i].0, 0);
+        let body: Value = serde_json::from_str(&frames[i].1).unwrap();
+        assert_eq!(body["ok"], true);
+        assert!(!frames[i].1.contains('\n'));
+    }
+    for i in [1, 2] {
+        assert_eq!(frames[i], (0, String::new()));
+    }
+    assert_ne!(frames[4].0, 0);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid"));
+}

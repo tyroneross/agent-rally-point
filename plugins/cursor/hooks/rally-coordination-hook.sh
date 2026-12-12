@@ -1044,6 +1044,7 @@ let enabled=true;
 const home=process.env.HOME || "";
 if (home) {
   const user=configured(path.join(home,".config","rally","config.json"));
+  if (user === false) process.exit(1);
   if (user !== undefined) enabled=user;
 }
 const repo=configured(path.join(process.env.RALLY_NATIVE_ROOT || "",".rally","config.json"));
@@ -1092,7 +1093,7 @@ if [ -z "$_rally_native_root" ]; then
       _cfg_prompt="$(node -e '
 const fs = require("fs");
 const p = (process.env.HOME || "") + "/.config/rally/config.json";
-try { const c = JSON.parse(fs.readFileSync(p,"utf8")); process.stdout.write(String(c?.hooks?.prompt || "")); } catch (_) {}
+try { const c = JSON.parse(fs.readFileSync(p,"utf8")); process.stdout.write(c?.hooks?.enabled === false ? "off" : String(c?.hooks?.prompt || "")); } catch (_) {}
 ' 2>/dev/null || true)"
       if [ "$_cfg_prompt" = "off" ]; then _no_offer=1; fi
     fi
@@ -2076,7 +2077,7 @@ if [ "$have_node" = "1" ] && [ "$_rally_batch_opt_out" = "0" ] && \
           _rb_add heartbeat 400 status post --tool "$tool" --state idle --json
         fi
         _rb_raw_rc=0
-        _rb_raw="$(rally_timeout_ms "$_rb_budget" hook batch --gate-hooks --counts "$_rb_counts" -- "${_rb_ops[@]}" 2>/dev/null)" || _rb_raw_rc=$?
+        _rb_raw="$(RALLY_HOOK_COMPACT="${RALLY_HOOK_COMPACT:-1}" rally_timeout_ms "$_rb_budget" hook batch --gate-hooks --counts "$_rb_counts" -- "${_rb_ops[@]}" 2>/dev/null)" || _rb_raw_rc=$?
         if _rally_batch_split "$_rb_raw" "${#_rb_names[@]}"; then
           _rally_batched=1
         elif [ "$_rb_raw_rc" = "124" ] || [ "$_rb_raw_rc" = "137" ]; then

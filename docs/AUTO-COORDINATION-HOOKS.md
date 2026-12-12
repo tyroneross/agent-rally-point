@@ -430,6 +430,12 @@ low-severity findings remain advisory.
 - One session: set `RALLY_HOOKS=off`.
 - Legacy global uninstall: `scripts/install_rally_hooks.sh --uninstall`.
 
+### User opt-out and reset
+
+An explicit `rally hooks off --scope user` keeps automatic participation disabled even when a repository or `RALLY_HOOKS=on` requests it. Manual commands still work. Earlier versions allowed overrides. Check the actual result with `rally hooks status --json`. The setting controls participation by already installed hooks. It does not install, uninstall or authorize a host.
+
+Use `rally hooks reset --scope repo` or `rally hooks reset --scope user` to clear the three Rally preferences at that scope. This can re-enable participation. Other configuration keys survive. Review the effective status after reset.
+
 ## Why a hook (vs. lazy auto-enter)?
 
 Host hooks close the gap for **Claude Code and Codex today** because agents do
@@ -441,3 +447,13 @@ shim delegates to that same file so the installed path stays aligned.
 
 - [`../NORTH_STAR.md`](../NORTH_STAR.md) — product direction and operating boundaries.
 - [`../RALLY.md`](../RALLY.md) — 60-second guide.
+
+### Measure lifecycle traffic
+
+The wrapper sets `RALLY_HOOK_COMPACT=1` for lifecycle batches. Successful JSON reads lose whitespace. Successful enter and heartbeat operations still run and return frame codes, but skip bodies the wrapper discards when there are no projection or append issues. Set `RALLY_HOOK_COMPACT=0` to compare full frames. Direct CLI output is unchanged.
+
+Run `python3 scripts/stress-hook-traffic.py --bin target/release/rally --compact` with and without `--cold` for simultaneous joins and repeated idle heartbeats without changing deadlines. Bytes count the internal CLI response, excluding model prompts and ledger storage. Run `python3 scripts/audit-rally-messages.py --out /private/path/events.csv` to review active JSONL records. The report infers purpose from event type. A later reference shows a link. Missing links cannot establish that a message went unused. Similarity ignores thread IDs and timestamps, so check session identity, intervening state and deadlines before considering suppression.
+
+For critical-message triage, capture `rally room --json` privately and pass the file to the audit with `--room FILE`. Use a snapshot from the same checkout. Filter the CSV by `priority` and `room_snapshot`. Check active blockers first. Historical warnings and wording matches require verification. Preserve ownership, authority, routing, state transitions, handoffs and their receipts even when they do not need an immediate notification. The audit never closes work.
+
+For an inspection-only poll use `rally next --tool <id> --audit --json`. This avoids creating a wake or advancing the read checkpoint. Use regular `next` when recording progress is intentional.
