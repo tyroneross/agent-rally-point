@@ -87,6 +87,11 @@ test("offline handoff, competing clients, durable restart and unattended executi
   await mf.dispose(); mf=await start();
   assert.deepEqual(await ok("mac-b","watch",{...watch,cursor:"first"}),{cursor:"second"});
   assert.deepEqual(await ok("cloud","watch",watch),{cursor:"other-target"});
+  const ids = ["second","missing","other-target"];
+  assert.deepEqual(await ok("mac-b","statuses",{ids}),[await ok("mac-b","status",{id:"second"}),null,null]);
+  assert.equal((await call("outsider","statuses",{ids})).status,403);
+  for (const bad of [[],["a","b","c","d"],["x","x"],["bad /"],{}])
+    assert.equal((await call("mac-b","statuses",{ids:bad})).status,400);
   const git = async (...args) => (await promisify(execFile)("git",["-C",dir,...args])).stdout.trim();
   await git("init","-q");
   await writeFile(join(dir,"work.txt"),"revision to verify\n");

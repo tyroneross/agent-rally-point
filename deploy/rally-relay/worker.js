@@ -8,7 +8,7 @@ const error = (message, status) => reply({error: message}, status);
 export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
-    const match = /^\/rooms\/([\w.:-]+)\/(send|claim|ack|complete|status|members|watch)$/.exec(path);
+    const match = /^\/rooms\/([\w.:-]+)\/(send|claim|ack|complete|status|members|watch|statuses)$/.exec(path);
     if (!match || !identifier(match[1])) return error("unknown route", 404);
     if (request.method !== "POST") return error("POST required", 405);
     const token = /^Bearer ([A-Za-z0-9_-]{32,128})$/.exec(request.headers.get("Authorization") || "");
@@ -71,6 +71,16 @@ export class Room extends DurableObject {
     if (action === "members") {
       const seen = new Map(sql.exec("SELECT * FROM presence").toArray().map(r => [r.id,r.seen]));
       return reply(members.map(id => ({id, last_seen: seen.get(id) ?? null, recently_seen: now - (seen.get(id) ?? 0) < 60000})));
+    }
+    if (action === "statuses") {
+      const {ids} = data;
+      if (!Array.isArray(ids) || ids.length < 1 || ids.length > 3 ||
+          !ids.every(identifier) || new Set(ids).size !== ids.length) return error("invalid batch",400);
+      // Preserve single-status visibility and ordering. No claims or writes.
+      return reply(ids.map(key => {
+        const row = sql.exec("SELECT rowid AS seq,* FROM items WHERE id=?",key).toArray()[0];
+        return row && [row.sender,row.target,row.owner].includes(actor) ? this.view(room,row) : null;
+      }));
     }
     const {id, target, capability = "handoff", text} = data;
     if (action !== "claim" && !identifier(id)) return error("valid event id required", 400);

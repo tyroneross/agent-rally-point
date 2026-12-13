@@ -543,3 +543,15 @@ rally ack --tool <you>
 ```
 
 The committed hooks also need `node` on PATH to render output (they parse `rally`'s JSON in Node). Without it the hooks still run their Rally calls silently but produce no advisory text; a one-line stderr notice names the gap once per session and the hooks stay fail-open (exit 0).
+
+## Parallel local inboxes
+
+Give each model its own tool ID. Start one reader per target in the shared repository.
+
+```sh
+rally watch --inbox --tool "$TOOL" --json --interval 5 --max-interval 5
+```
+
+Read lines with `event == "inbox"`. Each contains the addressed page for that tool at startup, after room activity and on fallback checks. Concurrent writes can share a wake. Process all new items in `page.items` and persist processed event IDs so repeated snapshots and reconnects are safe. If `page.total` exceeds `page.emitted`, page back with `rally inbox --tool "$TOOL" --before "$OLDEST_SEQ" --limit 64 --json`. Match replies by the original event ID. The watch command never acknowledges or executes the work.
+
+Use ordinary watch without `--inbox` when only a signal is needed. The inbox stream includes message content and should stay with the intended consumer.

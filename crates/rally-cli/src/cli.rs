@@ -675,6 +675,7 @@ pub(crate) struct StatusReadArgs {
 
 #[derive(Clone, Debug)]
 pub(crate) struct WatchArgs {
+    pub(crate) inbox: bool,
     /// Optional tool label — used only to annotate heartbeat output, not to
     /// impersonate the engaged agent.
     pub(crate) tool: Option<String>,
@@ -2454,6 +2455,9 @@ fn watch_parser() -> impl Parser<WatchArgs> {
     let json = json_flag();
     let print_launchd = long("print-launchd").switch();
     let print_systemd = long("print-systemd").switch();
+    let inbox = long("inbox")
+        .help("Stream the addressed inbox page for --tool in JSON mode")
+        .switch();
     let poll = long("poll").switch();
     let ack_file = optional_string_arg("ack-file", "PATH");
     construct!(
@@ -2467,6 +2471,7 @@ fn watch_parser() -> impl Parser<WatchArgs> {
         print_launchd,
         print_systemd,
         poll,
+        inbox,
         ack_file
     )
     .map(
@@ -2481,6 +2486,7 @@ fn watch_parser() -> impl Parser<WatchArgs> {
             print_launchd,
             print_systemd,
             poll,
+            inbox,
             ack_file,
         )| WatchArgs {
             tool,
@@ -2493,6 +2499,7 @@ fn watch_parser() -> impl Parser<WatchArgs> {
             print_launchd,
             print_systemd,
             poll,
+            inbox,
             ack_file,
         },
     )

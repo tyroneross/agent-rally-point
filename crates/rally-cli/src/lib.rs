@@ -8438,7 +8438,51 @@ WantedBy=default.target
     );
 }
 
+// A snapshot can repeat after unrelated activity or a timeout. Consumers
+// deduplicate by event_id and page older rows through the normal inbox.
+fn watch_inbox(tool: &str, seq: i64) -> Result<()> {
+    let room = RoomStore::open()?;
+    let request = rally_protocol::store_wire::CallerProjectionRequest {
+        reuse_inbox_probe: true,
+        ..Default::default()
+    };
+    let snapshot = room.snapshot_for_obligation_page(tool, 64, &request)?;
+    // Direct access normally lasts for the process lifetime. Finish the read
+    // before writing to a possibly slow pipe or waiting for another change.
+    room.release_direct_ownership_for_daemon_handover()?;
+    drop(room);
+    let page = snapshot
+        .caller_projection
+        .ok_or_else(|| RallyError::Usage("addressed inbox unavailable".into()))?
+        .addressed_page;
+    crate::output::write_line_or_exit_on_broken_pipe(
+        &serde_json::json!({"event":"inbox","tool":tool,"through":seq,"page":page}).to_string(),
+    );
+    Ok(())
+}
+
 fn command_watch(args: WatchArgs) -> Result<Output> {
+    let inbox_tool = if args.inbox {
+        if !args.json
+            || args.once
+            || args.print_launchd
+            || args.print_systemd
+            || args.on_activity.is_some()
+            || args.ack_file.is_some()
+        {
+            return Err(RallyError::Usage(
+                "--inbox requires continuous --json watch without adapters".into(),
+            ));
+        }
+        Some(
+            args.tool
+                .as_deref()
+                .filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| RallyError::Usage("--inbox requires --tool".into()))?,
+        )
+    } else {
+        None
+    };
     let repo = repo_root()?;
     let rally_dir = repo.join(".rally");
     let log_dir = rally_dir.join(store::LOG_DIRNAME);
@@ -8565,6 +8609,9 @@ fn command_watch(args: WatchArgs) -> Result<Output> {
 
     // Start cursor at the current max_seq so we react only to NEW activity.
     let mut last_seq = watch_read_max_seq(&log_dir);
+    if let Some(tool) = inbox_tool {
+        watch_inbox(tool, last_seq)?;
+    }
     let mut current_interval = args.interval;
     // When the --on-activity adapter last ran; throttles the adapter->fact->
     // adapter feedback cycle. See the call site.
@@ -8621,6 +8668,11 @@ fn command_watch(args: WatchArgs) -> Result<Output> {
         // whole defect this loop exists to avoid.
         let new_seq = watch_read_max_seq(&log_dir);
 
+        if let Some(tool) = inbox_tool
+            && (new_seq > last_seq || mode != "event")
+        {
+            watch_inbox(tool, new_seq)?;
+        }
         if new_seq > last_seq {
             // Activity detected.
             watch_emit_activity(

@@ -44,6 +44,10 @@ An authenticated client can POST `{"peer":"studio:agent-1","cursor":null}` to `/
 
 Watch only signals activity. Clients still need to fetch, authenticate and reconcile their own pending items on startup, cursor changes and a fallback timer. Several sessions sharing the same actor pair may wake together. The relay limits concurrent waits to 16 per recipient and 256 per room. Retry failures with backoff. Older clients can continue polling.
 
+## Batched reads
+
+POST `{"ids":["first","second"]}` to `/rooms/<room>/statuses` with the same credentials as `status`. Supply one to three distinct IDs. Each position contains the corresponding status or null if the item is absent or inaccessible. This operation never claims work.
+
 ## Unattended execution
 
 On an always-on Linux or macOS worker with read access to the approved Git source, run a foreground worker under your process supervisor. Keep the SQLite journal on persistent disk. The handler executable, working environment, and repository source are chosen by the worker operator. The task supplies a full commit SHA.
