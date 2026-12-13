@@ -123,6 +123,18 @@ rally sessions --json
 
 Bounded Codex tasks write their final response to `.rally/task-results/`. Rally closes the session and removes its clean worktree or reports the retained recovery path. Interactive sessions can receive later handoffs. `rally run claude` is one interactive entry point. Its `--backend <auto|tmux|cmux|ptyd|ptyd-strict>` option controls the terminal runtime. Use [setup and route tests](docs/SETUP-AND-ROUTING.md) to check whether a specific recipient can receive a live prompt. Use [handoff receipts](docs/HANDOFFS-AND-LAUNCHING-AGENTS.md) to verify what a recipient actually acknowledged.
 
+### Persistent input to a local agent
+
+On Unix, a trusted controller can keep one connection to a running open-source ptyd with `pane.input_stream` support. Use the exact socket and live pane ID returned by `rally run --backend ptyd-strict`. Check the recipient before writing. The command submits every complete line as terminal input, including Enter. Never pipe untrusted content or model output into a shell.
+
+```sh
+rally pty-stream "$SOCKET" "$PANE_ID"
+```
+
+Wait for `stream` before sending input. Each nonempty UTF-8 line accepts up to 65,535 bytes without control characters. Wait for `sent` after each line. EOF ends the connection and leaves the agent running. A lost reply leaves the outcome unknown. Inspect the pane before retrying. Older daemons reject the handshake without writing input.
+
+This is a low-level terminal operation. Keep assignments, claims, receipts and verification in the room. Only the PTY write is confirmed here. Existing managed delivery and tmux routes remain available.
+
 ## Where state lives
 
 Rally is local-first. The append-only ledger under `.rally/log/` is the canonical coordination record. `.rally/facts.db` is a rebuildable index. Commands can work directly against the local store. An optional per-repo coordinator serves the same state through a Unix socket. This project tracks its Rally manifest and keeps live ledger history local. Review the trust implications before opting to commit any room history.
