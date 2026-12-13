@@ -6733,6 +6733,10 @@ fn rally_run_codex_task_renders_one_shot_command_and_lifecycle() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug-only mock agent or prelaunch failure"
+)]
 fn rally_run_codex_task_exits_captures_result_and_cleans_lifecycle() {
     if !git_available() || !tmux_available() {
         return;
@@ -6936,6 +6940,10 @@ printf 'completed: %s\n' "$prompt" > "$result"
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug-only mock agent or prelaunch failure"
+)]
 fn routed_codex_task_finalizes_over_eight_mib_ledger() {
     if !git_available() || !tmux_available() {
         return;
@@ -7119,6 +7127,10 @@ printf 'completed: %s\n' "$prompt" > "$result"
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug-only mock agent or prelaunch failure"
+)]
 fn rally_run_codex_task_completion_preserves_same_tool_sibling_claim() {
     if !git_available() || !tmux_available() {
         return;
@@ -7344,6 +7356,10 @@ fn rally_inject_rejects_task_scoped_session() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug-only mock agent or prelaunch failure"
+)]
 fn rally_run_codex_task_retains_and_reports_dirty_worktree() {
     if !git_available() || !tmux_available() {
         return;
@@ -7447,6 +7463,10 @@ printf 'completed: %s\n' "$prompt" > "$result"
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug-only mock agent or prelaunch failure"
+)]
 fn rally_run_codex_task_reaps_child_when_stdin_write_fails() {
     if !git_available() || !tmux_available() {
         return;
@@ -7530,6 +7550,10 @@ time.sleep(30)
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug-only mock agent or prelaunch failure"
+)]
 fn rally_run_codex_task_unlink_failure_never_starts_child() {
     if !git_available() || !tmux_available() {
         return;
@@ -8051,11 +8075,19 @@ esac
 /// A successful Git provision followed by a refused record append must never
 /// start a backend, silently delete the checkout, or report an active agent.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug-only mock agent or prelaunch failure"
+)]
 fn run_prelaunch_record_failure_retires_reservation_and_preserves_worktree() {
     run_prelaunch_failure_case("record", true);
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug-only mock agent or prelaunch failure"
+)]
 fn run_prelaunch_record_failure_exposes_recovery_when_retirement_fails() {
     run_prelaunch_failure_case("retirement", false);
 }

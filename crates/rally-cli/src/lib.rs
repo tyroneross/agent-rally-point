@@ -120,6 +120,7 @@ mod agent_state;
 mod agent_view;
 #[cfg(test)]
 mod append_path_tests;
+mod assignment;
 mod backends;
 mod backlog;
 mod board;
@@ -910,8 +911,10 @@ fn resolve_watchdog_timeout(args: &[String]) -> Duration {
     if matches!(first_positionals(args), (Some("say"), Some("handoff")))
         && !args
             .windows(2)
-            .any(|w| w[0] == "--deliver" && w[1] == "record")
-        && !args.iter().any(|a| a == "--deliver=record")
+            .any(|w| w[0] == "--deliver" && matches!(w[1].as_str(), "record" | "local"))
+        && !args
+            .iter()
+            .any(|a| matches!(a.as_str(), "--deliver=record" | "--deliver=local"))
     {
         let ms = 10_000u64
             .saturating_add(INJECT_WATCHDOG_HEADROOM_MS)
@@ -4155,10 +4158,11 @@ fn command_say(args: SayArgs) -> Result<Output> {
             if kind == FactKind::Handoff
                 && args.ref_id.is_none()
                 && args.ref_standby.is_none()
+                && !matches!(handoff_delivery_mode, Some((HandoffDeliveryMode::Local, _)))
                 && target != "all"
                 && target != args.tool =>
         {
-            route_targeted_handoff(&room, target)
+            route_targeted_handoff(&room, target)?
         }
         _ => (HandoffRoomRoute::Sender { pane_bound: false }, None),
     };
@@ -4757,6 +4761,7 @@ fn command_say(args: SayArgs) -> Result<Output> {
     } else if fact.kind == FactKind::Handoff
         && fact.ref_id.is_none()
         && !sender_pane_bound
+        && !matches!(handoff_delivery_mode, Some((HandoffDeliveryMode::Local, _)))
         && let Some(target) = fact.target.as_deref()
         && target != "all"
         && target != args.tool
@@ -6078,7 +6083,12 @@ struct RepliesEnvelope {
 }
 
 fn command_replies(args: RepliesArgs) -> Result<Output> {
-    let data = discovery::replies(&args.event_ids)?;
+    let window = args
+        .progress_within
+        .as_deref()
+        .map(|value| parse_window("--progress-within", value))
+        .transpose()?;
+    let data = discovery::replies(&args.event_ids, window)?;
     let mut text = format!(
         "replies room={} count={}",
         data.repo_root.display(),
@@ -6095,6 +6105,9 @@ fn command_replies(args: RepliesArgs) -> Result<Output> {
                 "absent-in-room"
             });
         text.push_str(&format!("\n{} {state}", row.event_id));
+        if let Some(a) = &row.assignment {
+            text.push_str(&format!("  {}  {}", a.diagnosis, a.next_action));
+        }
     }
     let body = envelope("replies", SCHEMA_REPLIES, RepliesEnvelope { replies: data })?;
     Ok(Output::new(args.json, text, body))
@@ -9682,7 +9695,32 @@ fn prelaunch_record_failure(
     Ok(output)
 }
 
+// A release binary cannot honor test-only dispatch and fault injection.
+// Refuse before creating a reservation, including when the override is empty.
+fn check_task_fixture_env() -> Result<()> {
+    if !cfg!(debug_assertions)
+        && [
+            "RALLY_TASK_AGENT_BIN",
+            "RALLY_TEST_RUN_PRELAUNCH_RECORD_FAILURE",
+            "RALLY_TEST_TASK_INPUT_UNLINK_FAILURE",
+            "RALLY_TEST_PROMPT_CAPTURE",
+            "RALLY_TEST_ARGV_CAPTURE",
+            "RALLY_TEST_CHILD_PID_CAPTURE",
+        ]
+        .iter()
+        .any(|key| env::var_os(key).is_some())
+    {
+        return Err(RallyError::NotStarted(
+            "task_fixture_unavailable: use the standard test profile. No agent started".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn command_run(args: RunArgs) -> Result<Output> {
+    if !args.dry_run {
+        check_task_fixture_env()?;
+    }
     let RunArgs {
         command_json,
         json,
@@ -10164,6 +10202,7 @@ fn command_run(args: RunArgs) -> Result<Output> {
 }
 
 fn command_task_worker(args: TaskWorkerArgs) -> Result<Output> {
+    check_task_fixture_env()?;
     let inherited_session = env::var("RALLY_SESSION_ID").ok();
     if inherited_session.as_deref() != Some(args.session_id.as_str()) {
         return Err(RallyError::Usage(
@@ -11288,6 +11327,19 @@ fn command_inject_probe(args: InjectArgs, challenge: String) -> Result<Output> {
 
 fn command_inject_inner(args: InjectArgs, transport_challenge: Option<String>) -> Result<Output> {
     let dry_run = args.dry_run;
+    if args.require_ack
+        && !dry_run
+        && args.handoff.is_some()
+        && let Some(remaining) = watchdog_remaining()
+        && remaining <= Duration::from_secs(args.timeout_seconds as u64)
+    {
+        return Err(RallyError::NotStarted(format!(
+            "ack_budget_conflict: {}ms remaining cannot cover {}s ACK wait. Remove the watchdog override or allow {}ms including headroom. No delivery attempted.",
+            remaining.as_millis(),
+            args.timeout_seconds,
+            args.timeout_seconds as u64 * 1000 + INJECT_WATCHDOG_HEADROOM_MS
+        )));
+    }
     let target = args.target;
     let sender_tool = args.tool;
     let intent = args.intent;
@@ -13589,6 +13641,17 @@ fn build_agent_injectability(
                 };
             }
 
+            if reach.probe_incomplete {
+                return AgentInjectability {
+                    tool,
+                    injectable: false,
+                    status: "pane_probe_incomplete".into(),
+                    via: None,
+                    session_id: None,
+                    target: None,
+                    reason: Some("Pane lookup incomplete. Check the route before delivery.".into()),
+                };
+            }
             AgentInjectability {
                 tool: tool.clone(),
                 injectable: false,
@@ -15977,6 +16040,7 @@ mod tests {
     fn injectability_reports_et_router_routed_with_bound_pane_target() {
         let snapshot = injectability_snapshot("lead-tool", &[]);
         let reach = EtReach {
+            probe_incomplete: false,
             router_routed: BTreeSet::from(["lead-tool".to_string()]),
             daemon_bound: BTreeMap::from([("lead-tool".to_string(), "pane-9".to_string())]),
         };
@@ -15994,6 +16058,7 @@ mod tests {
     fn injectability_reports_daemon_registered_pane_when_only_bound() {
         let snapshot = injectability_snapshot("lead-tool", &[]);
         let reach = EtReach {
+            probe_incomplete: false,
             router_routed: BTreeSet::new(),
             daemon_bound: BTreeMap::from([("lead-tool".to_string(), "pane-3".to_string())]),
         };
@@ -16010,6 +16075,7 @@ mod tests {
     fn injectability_router_routed_wins_over_daemon_bound() {
         let snapshot = injectability_snapshot("lead-tool", &[]);
         let reach = EtReach {
+            probe_incomplete: false,
             router_routed: BTreeSet::from(["lead-tool".to_string()]),
             daemon_bound: BTreeMap::from([("lead-tool".to_string(), "pane-1".to_string())]),
         };
@@ -16024,6 +16090,7 @@ mod tests {
     fn injectability_managed_session_ignores_et_reach() {
         let snapshot = injectability_snapshot("managed-tool", &[]);
         let reach = EtReach {
+            probe_incomplete: false,
             router_routed: BTreeSet::from(["managed-tool".to_string()]),
             daemon_bound: BTreeMap::from([("managed-tool".to_string(), "pane-1".to_string())]),
         };
@@ -16054,6 +16121,7 @@ mod tests {
         let snapshot = injectability_snapshot("lead-tool", &["other-tool", "third-tool"]);
         let calls = std::cell::Cell::new(0);
         let reach = EtReach {
+            probe_incomplete: false,
             router_routed: BTreeSet::from(["third-tool".to_string()]),
             daemon_bound: BTreeMap::new(),
         };
@@ -22676,6 +22744,7 @@ fn ptyd_socket_candidates() -> Vec<String> {
 /// Read-only evidence for `agent_injectability`; never a delivery path.
 #[derive(Default)]
 struct EtReach {
+    probe_incomplete: bool,
     /// Identities a fresh, healthy ET router health file lists as routed.
     router_routed: BTreeSet<String>,
     /// identity -> pane_id for live ptyd panes bound via `agent.register`.
@@ -22687,15 +22756,36 @@ struct EtReach {
 /// identity wins.
 fn collect_et_reach() -> EtReach {
     let mut reach = EtReach {
+        probe_incomplete: false,
         router_routed: et_router_health::et_router_routed_identities(et_router_health::now_ms())
             .into_iter()
             .collect(),
         daemon_bound: BTreeMap::new(),
     };
-    for (_socket, identity, pane_id) in live_daemon_bindings() {
-        reach.daemon_bound.entry(identity).or_insert(pane_id);
+    // Only the optional room display uses this bound. Delivery must still
+    // inspect every candidate to disambiguate a recipient before writing.
+    let budget = (watchdog_remaining().unwrap_or(Duration::from_millis(600)) / 3)
+        .min(Duration::from_millis(200));
+    if let Some(bindings) = bounded_pane_probe(budget, live_daemon_bindings) {
+        for (_socket, identity, pane_id) in bindings {
+            reach.daemon_bound.entry(identity).or_insert(pane_id);
+        }
+    } else {
+        reach.probe_incomplete = true;
     }
     reach
+}
+
+/// Only run read-only probes here. A slow reader may outlive the wait.
+fn bounded_pane_probe<T: Send + 'static>(budget: Duration, probe: fn() -> T) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("rally-pane-list".into())
+        .spawn(move || {
+            let _ = tx.send(probe());
+        })
+        .ok()?;
+    rx.recv_timeout(budget).ok()
 }
 
 /// Every `(socket, identity, pane_id)` binding a live ptyd daemon reports via
@@ -22910,7 +23000,7 @@ pub(crate) enum HandoffRoomRoute {
 fn route_targeted_handoff(
     room: &RoomStore,
     target: &str,
-) -> (HandoffRoomRoute, Option<PaneWakeBinding>) {
+) -> Result<(HandoffRoomRoute, Option<PaneWakeBinding>)> {
     // A managed session recorded in this room is delivered from this room.
     let managed_here = active_session_records(room).is_ok_and(|sessions| {
         sessions
@@ -22918,9 +23008,24 @@ fn route_targeted_handoff(
             .any(|s| s.session_id == target || s.name == target || s.tool == target)
     });
     if managed_here {
-        return (HandoffRoomRoute::Sender { pane_bound: false }, None);
+        return Ok((HandoffRoomRoute::Sender { pane_bound: false }, None));
     }
-    let binding = pane_wake_binding(target);
+    // Reserve part of a short watchdog for the durable append. On a slow
+    // lookup never guess the room or create a second handoff.
+    let binding = if let Some(remaining) = watchdog_remaining()
+        && remaining <= Duration::from_secs(3)
+    {
+        let panes = bounded_pane_probe(remaining * 2 / 3, bound_wake_panes).ok_or_else(|| {
+            RallyError::NotStarted(
+                "handoff_route_incomplete: pane lookup did not finish. No handoff recorded. \
+                 Check the route or use --deliver local for a confirmed current-room reader."
+                    .into(),
+            )
+        })?;
+        select_pane_wake_binding(target, panes)
+    } else {
+        pane_wake_binding(target)
+    };
     let cwd = match &binding {
         PaneWakeBinding::One { pane, .. } => pane.cwd.clone().filter(|cwd| !cwd.is_empty()),
         _ => None,
@@ -22929,7 +23034,7 @@ fn route_targeted_handoff(
         Some(cwd) => route_for_pane_cwd(room.repo_root(), target, &cwd),
         None => HandoffRoomRoute::Sender { pane_bound: false },
     };
-    (route, Some(binding))
+    Ok((route, Some(binding)))
 }
 
 fn route_for_pane_cwd(sender_root: &Path, target: &str, cwd: &str) -> HandoffRoomRoute {
@@ -24433,7 +24538,7 @@ fn help_text() -> String {
         "    open obligations addressed to <tool>; read-only, and cleared only by an ack <tool> itself authors",
         "    follow each item's ack_command; accepting a handoff keeps its work open. Age, cursor, decay, and reaper expiry never remove one.",
         "  rally locate <event-id> [--json]",
-        "  rally replies --ref <event-id> [--ref <event-id> ...] [--json]  # one current-room read; missing ids may belong to another room",
+        "  rally replies --ref <event-id> [--ref <event-id> ...] [--progress-within 10m] [--json]  # one current-room read; missing ids may belong to another room",
         "  rally recent [--all] [--limit <n>] [--json]",
         "  rally migrate-legacy [--json]  # one-shot replay of legacy ~/.agent-rally-point/apps/<slug>/changes.jsonl into this repo ledger",
         "  rally ack --tool <tool> [--json]  # acknowledge rules/guardrails/lead/mission (coordination-mandate C1)",
@@ -24537,6 +24642,7 @@ const MAX_ACK_WITHIN_SECS: i64 = 7 * 24 * 3600;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HandoffDeliveryMode {
+    Local,
     Inject,
     Record,
 }
@@ -24561,9 +24667,10 @@ fn parse_handoff_delivery_flags(
     let mode = match deliver.unwrap_or("inject") {
         "inject" | "auto" => HandoffDeliveryMode::Inject,
         "record" => HandoffDeliveryMode::Record,
+        "local" => HandoffDeliveryMode::Local,
         other => {
             return Err(RallyError::Usage(format!(
-                "--deliver must be inject or record; got {other}"
+                "--deliver must be inject or record or local; got {other}"
             )));
         }
     };
@@ -24572,6 +24679,10 @@ fn parse_handoff_delivery_flags(
 }
 
 fn parse_ack_within(raw: &str) -> Result<i64> {
+    parse_window("--ack-within", raw)
+}
+
+fn parse_window(flag: &str, raw: &str) -> Result<i64> {
     let raw = raw.trim();
     let (digits, unit) = match raw.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
         Some((idx, _)) => raw.split_at(idx),
@@ -24590,7 +24701,7 @@ fn parse_ack_within(raw: &str) -> Result<i64> {
         .filter(|secs| (1..=MAX_ACK_WITHIN_SECS).contains(secs));
     secs.ok_or_else(|| {
         RallyError::Usage(format!(
-            "--ack-within must be a duration like 90s, 10m, or 2h (1s..7d); got {raw}"
+            "{flag} must be a duration like 90s, 10m, or 2h (1s..7d); got {raw}"
         ))
     })
 }
@@ -24648,6 +24759,7 @@ fn deliver_handoff(
         mode: match mode {
             HandoffDeliveryMode::Inject => "inject",
             HandoffDeliveryMode::Record => "record",
+            HandoffDeliveryMode::Local => "local",
         }
         .to_string(),
         status: "record_only".to_string(),
@@ -24656,6 +24768,9 @@ fn deliver_handoff(
         pane_message_id: None,
         wake_event_id: None,
     };
+    if mode == HandoffDeliveryMode::Local {
+        return record_only("Recorded in the current room. No pane lookup or injection.".into());
+    }
     if mode == HandoffDeliveryMode::Record {
         return record_only("--deliver record: not injected".to_string());
     }
@@ -24988,13 +25103,15 @@ struct OverdueHandoff {
 }
 
 /// Open handoffs authored by `tool` whose `ack-by:` deadline is before `now`.
-/// A receiver ack closes the handoff, which removes it from `open_handoffs`
-/// and therefore from this list — that is the only thing that clears it.
+/// Typed acceptance clears the receiver obligation while leaving the work
+/// open. Only a full snapshot still has other agents' obligations. Sender
+/// pages get a batched canonical check below before reporting or writing.
 fn overdue_handoffs_at(
     snapshot: &RoomSnapshot,
     tool: &str,
     now: chrono::DateTime<Utc>,
 ) -> Vec<OverdueHandoff> {
+    let mut owed = None;
     snapshot
         .open_handoffs
         .iter()
@@ -25002,8 +25119,25 @@ fn overdue_handoffs_at(
         .filter_map(|fact| {
             let target = fact.target.clone()?;
             let (deadline_raw, deadline) = ack_by_from_evidence(&fact.evidence)?;
+            if now < deadline {
+                return None;
+            }
+            if snapshot.open_obligations_target.is_none()
+                && store::fact_is_addressed_obligation(fact)
+            {
+                let unanswered = owed.get_or_insert_with(|| {
+                    snapshot
+                        .open_obligations
+                        .iter()
+                        .map(|f| f.event_id.as_str())
+                        .collect::<BTreeSet<_>>()
+                });
+                if !unanswered.contains(fact.event_id.as_str()) {
+                    return None;
+                }
+            }
             let overdue_secs = (now - deadline).num_seconds();
-            (overdue_secs >= 0).then(|| OverdueHandoff {
+            Some(OverdueHandoff {
                 event_id: fact.event_id.clone(),
                 target,
                 subject: fact.subject.clone(),
@@ -25029,6 +25163,18 @@ fn escalate_overdue_handoffs(
     write: bool,
 ) -> Result<Vec<OverdueHandoff>> {
     let mut overdue = overdue_handoffs_at(snapshot, tool, Utc::now());
+    // A sender page (including one from an older daemon) omits peer inboxes.
+    // Missing data or a terminal reply cannot justify a no-response risk.
+    if !overdue.is_empty() {
+        let ids: Vec<_> = overdue.iter().map(|row| row.event_id.clone()).collect();
+        let facts = room.batch_reply_facts(&ids)?;
+        let pending: BTreeSet<_> = discovery::project_batch_replies(&ids, &facts, None)
+            .into_iter()
+            .filter(|row| row.reply.as_ref().is_some_and(|r| r.state == "pending"))
+            .map(|row| row.event_id)
+            .collect();
+        overdue.retain(|row| pending.contains(&row.event_id));
+    }
     if !write {
         return Ok(overdue);
     }
@@ -25041,15 +25187,15 @@ fn escalate_overdue_handoffs(
             ),
             format!(
                 "no response from {} to handoff {} ({}) — ack deadline {} passed {}s ago. \
-                 Escalate: re-inject (`rally inject {} --handoff {} --tool {tool}`), post a \
-                 backup locator, or reroute. {} can read `rally inbox --tool {} --json` and use the item's ack_command; acceptance keeps unfinished work open.",
+                 Check `rally replies --ref {} --json` and confirm ownership with {} before any retry. \
+                 {} can read `rally inbox --tool {} --json` and use the item's ack_command; acceptance keeps unfinished work open.",
                 item.target,
                 item.event_id,
                 obligations::single_line(&item.subject),
                 item.ack_by,
                 item.overdue_secs,
-                item.target,
                 item.event_id,
+                item.target,
                 item.target,
                 item.target,
             ),

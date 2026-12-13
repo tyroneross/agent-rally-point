@@ -954,6 +954,10 @@ fn opaque_shell_and_target_cap() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug-only clock or watchdog injection"
+)]
 fn deadline_miss_is_fail_loud_advisory() {
     warm_up();
 

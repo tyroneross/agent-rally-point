@@ -456,6 +456,10 @@ fn spawn_say(
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug-only clock or watchdog injection"
+)]
 fn parallel_say_invocations_never_drop_or_duplicate_facts() {
     let room = TempRoom::new("invariant");
 

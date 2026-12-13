@@ -182,9 +182,47 @@ Default communication order:
 2. Use `rally inject` to deliver the first instruction or urgent steering into a `rally run`-managed session.
 3. Use a committed handoff doc only when the payload is too long or durable enough to review outside the ledger.
 
+### Track an assignment through a missed deadline
+
+Use one stable parent session per agent. Keep the original handoff event ID in the sender and receiver records. For a reader confirmed in this repository, use the local ledger directly.
+
+```sh
+rally say handoff --tool lead:1 --target review:1 --subject "Check the build log" --deliver local --ack-within 90s --json
+```
+
+Use the returned `data.say.fact.event_id` as `$ID`. In the receiver's session, accept once and use a new checkpoint key for each real milestone. Reuse the exact key and payload when reconciling a retry of that same checkpoint.
+
+```sh
+rally say handoff --tool review:1 --target lead:1 --ref "$ID" --handoff-state accepted --subject "Accepted" --idempotency-key "$ID-accept" --deliver local --json
+rally say handoff --tool review:1 --target lead:1 --ref "$ID" --handoff-state accepted --subject "Build log read" --idempotency-key "$ID-log" --deliver local --json
+rally replies --ref "$ID" --progress-within 10m --json
+```
+
+For a completed review, the receiver can post a linked artifact with real evidence. A receipt alone can close the ledger item, so reserve receipts for acknowledgments that end the obligation. Use typed acceptance to keep unfinished work visible.
+
+Read `data.replies.rows[].assignment` for a named handoff. The original event and counted reply history remain authoritative. The sender sets the ACK deadline once. The observer chooses the progress window per query (1 second through 7 days). Omitting that option disables progress alarms. Timestamps come from ledger facts. They cannot establish when the model first generated output.
+
+| Diagnosis | Recovery |
+|---|---|
+| awaiting_ack or ack_overdue | Check the receiver, inbox, ownership and route. Silence leaves execution uncertain. |
+| acknowledged or accepted | Keep the same owner. Acceptance ends the ACK alarm. |
+| progress_overdue | Ask that owner for a checkpoint. A distinct typed acceptance refreshes the window. |
+| closed_without_evidence or receiver_unconfirmed | Reconcile the original item with the intended reader and request evidence. |
+| result_reported or late_result | Verify the first qualifying artifact against the expected result and base. Integration still requires authorization. |
+| clock_invalid | Inspect timestamps and event order. Durations with invalid clocks are suppressed. |
+| rejected, expired or withdrawn | Stop and review ownership and previous effects before considering another assignment. |
+
+`retry_allowed` is always false. Neither a deadline nor a route change proves a job never started. Keep application idempotency keys and independent execution evidence across replacement sessions.
+
+**Choosing a delivery mode.** `--deliver local` explicitly selects the current room. It skips recipient pane discovery and injection. Existing watchers can still observe that ledger. `--deliver record` resolves the recipient room first. A timed-out short route check returns `handoff_route_incomplete` before the handoff is written. Check the route before changing modes. The default injection mode keeps its own routing checks.
+
+Full room display limits optional pane discovery to 200 ms or one third of the remaining watchdog, whichever is smaller. `pane_probe_incomplete` means reachability is unknown. Explicit synchronous injection waits that cannot fit the remaining watchdog fail before delivery with `ack_budget_conflict`. Prefer the default watchdog headroom.
+
+Use the standard test profile for mock agents, simulated deadlines and clocks. The release binary refuses task fixture variables before reservation or worker dispatch. Release-only refusal tests use an isolated backend. Never rely on a release binary to intercept a real agent through a debug override.
+
 ### Cross-room targeted handoffs
 
-Rooms are keyed by the writer's directory. A new `say handoff --to <id>` (no `--ref`) whose recipient is not a managed session in the sender's room, but has exactly one live Easy Terminal pane working in another repository that already has a room, is written to the **recipient's** room, and the reply says so (`handoff:routed_to_recipient_room`). In that room the sender only records presence; it never takes an open lead seat. The pane wake is authorized by that room's lead and consent rules: a sender that is not that room's lead and has no invitation from the recipient gets `record_only`, and the handoff waits there for `rally next`. Path scopes stay relative to the sender's repository, named by a `scope_root:` evidence marker; overwrite-guard base markers are not recorded on routed handoffs. If the recipient's room cannot be determined (no pane binding and no presence here, or its directory has no room), the handoff stays in the sender's room with a `handoff:recipient_room_unknown` warning.
+Rooms are keyed by the writer's directory. Except for explicit local delivery, a new `say handoff --to <id>` (no `--ref`) whose recipient is not a managed session in the sender's room, but has exactly one live Easy Terminal pane working in another repository that already has a room, is written to the **recipient's** room, and the reply says so (`handoff:routed_to_recipient_room`). In that room the sender only records presence; it never takes an open lead seat. The pane wake is authorized by that room's lead and consent rules: a sender that is not that room's lead and has no invitation from the recipient gets `record_only`, and the handoff waits there for `rally next`. Path scopes stay relative to the sender's repository, named by a `scope_root:` evidence marker; overwrite-guard base markers are not recorded on routed handoffs. If the recipient's room cannot be determined (no pane binding and no presence here, or its directory has no room), the handoff stays in the sender's room with a `handoff:recipient_room_unknown` warning.
 
 ### Named handoffs and the open queue
 

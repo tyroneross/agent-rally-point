@@ -223,6 +223,10 @@ impl Room {
 /// THE control. A repo-sized ledger with `EXPIRED_CLAIMS` eligible claims must
 /// drain to zero under deterministic one-write budget slices.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug-only clock or watchdog injection"
+)]
 fn a_repo_sized_ledger_drains_under_an_injected_budget_clock() {
     let room = Room::seeded("drain");
 
@@ -307,6 +311,10 @@ fn a_repo_sized_ledger_drains_under_an_injected_budget_clock() {
 /// the 2000ms budget as spent. This pins the injected clock itself so the drain
 /// test cannot turn green because the seam was ignored.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug-only clock or watchdog injection"
+)]
 fn injected_clock_controls_exact_pass_partition() {
     let room = Room::seeded("logical-partition");
     let report = room.json(

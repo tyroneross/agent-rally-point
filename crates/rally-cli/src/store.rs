@@ -11089,7 +11089,7 @@ fn closers_by_ref(facts: &[Fact]) -> BTreeMap<&str, Vec<&Fact>> {
 ///
 /// Every condition is a falsifier for a way the obligation could otherwise be
 /// closed by someone other than the agent that owes the answer.
-fn receiver_ack_closes_obligation(obligation: &Fact, closer: &Fact) -> bool {
+pub(crate) fn receiver_ack_closes_obligation(obligation: &Fact, closer: &Fact) -> bool {
     // Receipt obligations also accept typed responses. These do NOT close
     // open_handoffs: receipt/acceptance must not manufacture task completion.
     if !matches!(
@@ -26016,6 +26016,7 @@ mod ledger_tests {
             risk.subject = "no-response: peer".into();
             risk.ref_id = Some(f.event_id.clone());
             risk.seq = (TOTAL + seq) as i64;
+            snapshot.open_obligations.push(f.clone());
             snapshot.open_handoffs.push(f);
             snapshot.current_risks.push(risk);
         }

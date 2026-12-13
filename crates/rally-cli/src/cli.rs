@@ -327,6 +327,7 @@ pub(crate) struct LocateArgs {
 
 #[derive(Clone, Debug)]
 pub(crate) struct RepliesArgs {
+    pub(crate) progress_within: Option<String>,
     pub(crate) json: bool,
     pub(crate) event_ids: Vec<String>,
 }
@@ -1670,7 +1671,7 @@ fn say_parser() -> impl Parser<SayArgs> {
     let wake_after = optional_string_arg("wake-after", "OFFSET_OR_ISO");
     let ref_standby = optional_string_arg("ref-standby", "EVENT_ID");
     let deliver = long("deliver")
-        .help("handoff only: `inject` (default) records the handoff AND injects it into the target's live rally-managed pane; falls back to record-only (with a reported reason) when the target is not a live managed session or inject is refused. `record` never injects.")
+        .help("handoff only: `inject` (default) records the handoff AND injects it into the target's live rally-managed pane; falls back to record-only (with a reported reason) when the target is not a live managed session or inject is refused. `record` resolves the recipient room without injection. `local` records in this room without a pane lookup or injection.")
         .argument::<String>("MODE")
         .optional();
     let ack_within = long("ack-within")
@@ -1909,7 +1910,15 @@ fn replies_parser() -> impl Parser<RepliesArgs> {
         .argument::<String>("EVENT_ID")
         .guard(|id| !id.trim().is_empty(), "--ref must not be blank")
         .some("at least one --ref is required");
-    construct!(RepliesArgs { json, event_ids })
+    let progress_within = long("progress-within")
+        .help("Warn on silence after a receiver response, e.g. 10m. Never retries work.")
+        .argument::<String>("DURATION")
+        .optional();
+    construct!(RepliesArgs {
+        json,
+        event_ids,
+        progress_within
+    })
 }
 
 fn recent_parser() -> impl Parser<RecentArgs> {

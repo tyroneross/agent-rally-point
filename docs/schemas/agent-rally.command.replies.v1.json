@@ -170,6 +170,93 @@
                       "evidenced",
                       "resolved-unverified"
                     ]
+                  },
+                  "assignment": {
+                    "type": "object",
+                    "description": "Advisory diagnosis for named assignments. No retry, execution or integration authority.",
+                    "required": [
+                      "diagnosis",
+                      "next_action",
+                      "ack_by",
+                      "first_response_at",
+                      "last_progress_at",
+                      "progress_window_secs",
+                      "silence_secs",
+                      "ack_late",
+                      "progress_late",
+                      "accepted_at",
+                      "result_at",
+                      "clock_valid",
+                      "retry_allowed"
+                    ],
+                    "properties": {
+                      "diagnosis": {
+                        "type": "string"
+                      },
+                      "next_action": {
+                        "type": "string"
+                      },
+                      "ack_by": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "first_response_at": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "last_progress_at": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "progress_window_secs": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "silence_secs": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "ack_late": {
+                        "type": [
+                          "boolean",
+                          "null"
+                        ]
+                      },
+                      "progress_late": {
+                        "type": [
+                          "boolean",
+                          "null"
+                        ]
+                      },
+                      "accepted_at": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "result_at": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "clock_valid": {
+                        "type": "boolean"
+                      },
+                      "retry_allowed": {
+                        "const": false
+                      }
+                    }
                   }
                 }
               }

@@ -134,6 +134,10 @@ fn type_matches(type_schema: &serde_json::Value, value: &serde_json::Value) -> b
 /// The command body sleeps 30s but the budget is 300ms → must return fast,
 /// exit 0, and print a named fail-open timeout envelope, not hang.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug-only clock or watchdog injection"
+)]
 fn hook_that_blocks_fails_open_within_budget() {
     let room = TempRoom::new("blocks-fails-open");
     let budget_ms: u64 = 300;
@@ -228,6 +232,10 @@ fn hook_that_blocks_fails_open_within_budget() {
 
 /// `--timeout-ms` argument takes effect and is honored just like the env var.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug-only clock or watchdog injection"
+)]
 fn timeout_ms_flag_is_honored() {
     let room = TempRoom::new("timeout-ms-honored");
     let started = Instant::now();

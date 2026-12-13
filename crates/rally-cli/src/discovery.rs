@@ -81,18 +81,28 @@ pub(crate) struct BatchReplyRow {
     /// `evidenced` means a counted receiver artifact has nonblank evidence,
     /// not that Rally independently verified the work or an external effect.
     pub(crate) completion_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) assignment: Option<crate::assignment::Assignment>,
 }
 
-pub(crate) fn replies(event_ids: &[String]) -> Result<BatchRepliesData> {
+pub(crate) fn replies(
+    event_ids: &[String],
+    progress_secs: Option<i64>,
+) -> Result<BatchRepliesData> {
     let room = RoomStore::open()?;
     let facts = room.batch_reply_facts(event_ids)?;
     Ok(BatchRepliesData {
         repo_root: room.repo_root().to_path_buf(),
-        rows: project_batch_replies(event_ids, &facts),
+        rows: project_batch_replies(event_ids, &facts, progress_secs),
     })
 }
 
-fn project_batch_replies(event_ids: &[String], facts: &[Fact]) -> Vec<BatchReplyRow> {
+pub(crate) fn project_batch_replies(
+    event_ids: &[String],
+    facts: &[Fact],
+    progress_secs: Option<i64>,
+) -> Vec<BatchReplyRow> {
+    let now = chrono::Utc::now();
     let retracted = crate::retraction::retracted_ids(facts);
     let mut by_id: BTreeMap<&str, &Fact> = BTreeMap::new();
     let mut by_ref: BTreeMap<&str, Vec<&Fact>> = BTreeMap::new();
@@ -120,25 +130,33 @@ fn project_batch_replies(event_ids: &[String], facts: &[Fact]) -> Vec<BatchReply
                 .and_then(|reply| reply.reply_event_id.as_deref())
                 .and_then(|id| by_id.get(id).copied())
                 .cloned();
-            let completion_status = reply
+            let handoff = reply
                 .as_ref()
                 .filter(|reply| reply.kind == "handoff" && reply.state == "done")
-                .and(fact)
-                .map(|original| {
-                    if related
-                        .iter()
-                        .filter(|fact| !retracted.contains(&fact.event_id))
-                        .any(|artifact| {
-                            crate::store::artifact_is_completion_evidence(original, artifact)
-                        })
-                    {
-                        "evidenced"
-                    } else {
-                        crate::store::RESOLVED_UNVERIFIED_STATUS
-                    }
-                    .to_string()
-                });
+                .and(fact);
+            let result = handoff.and_then(|original| {
+                related
+                    .iter()
+                    .copied()
+                    .filter(|r| {
+                        !retracted.contains(&r.event_id)
+                            && crate::store::artifact_is_completion_evidence(original, r)
+                    })
+                    .min_by_key(|r| r.seq)
+            });
+            let completion_status = handoff.map(|_| {
+                if result.is_some() {
+                    "evidenced"
+                } else {
+                    crate::store::RESOLVED_UNVERIFIED_STATUS
+                }
+                .to_string()
+            });
+            let assignment = fact.zip(reply.as_ref()).and_then(|(original, state)| {
+                crate::assignment::project(original, state, &by_id, result, progress_secs, now)
+            });
             BatchReplyRow {
+                assignment,
                 event_id: event_id.clone(),
                 found: fact.is_some(),
                 fact: fact.cloned(),
@@ -1161,7 +1179,7 @@ mod tests {
             vec![request.clone(), reply.clone()],
             vec![request.clone(), reply, withdrawal],
         ] {
-            let rows = project_batch_replies(&requested, &facts);
+            let rows = project_batch_replies(&requested, &facts, None);
             assert_eq!(rows.len(), 2);
             assert_eq!(
                 rows[0].reply,
@@ -1259,7 +1277,7 @@ mod tests {
             let facts = std::iter::once(request.clone())
                 .chain(extra)
                 .collect::<Vec<_>>();
-            let row = project_batch_replies(&["request".into()], &facts).remove(0);
+            let row = project_batch_replies(&["request".into()], &facts, None).remove(0);
             assert_eq!(
                 row.reply,
                 crate::store::project_reply_state(
@@ -1286,7 +1304,7 @@ mod tests {
             ref_id: Some("request".into()),
             ..Default::default()
         };
-        let row = project_batch_replies(&["request".into()], &[request, legacy]).remove(0);
+        let row = project_batch_replies(&["request".into()], &[request, legacy], None).remove(0);
         assert_eq!(row.reply.as_ref().unwrap().state, "done");
         assert_eq!(row.reply.as_ref().unwrap().receiver_answered, Some(false));
     }

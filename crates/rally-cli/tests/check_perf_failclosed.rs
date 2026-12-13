@@ -249,6 +249,10 @@ fn snapshot_cache_invalidates_on_mutation() {
 // -------------------------------------------------------------------------
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug-only clock or watchdog injection"
+)]
 fn before_write_fails_closed_on_watchdog_timeout_when_configured() {
     let ws = Workspace::new("rally-failclosed-before-write");
 
@@ -326,6 +330,10 @@ fn before_write_fails_closed_on_watchdog_timeout_when_configured() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug-only clock or watchdog injection"
+)]
 fn read_only_command_still_fails_open_on_watchdog_timeout() {
     // The fail-closed posture is scoped to `check before-write` ONLY. A
     // stuck `rally room` must still fail open — that command is purely
@@ -373,6 +381,10 @@ fn read_only_command_still_fails_open_on_watchdog_timeout() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug-only clock or watchdog injection"
+)]
 fn before_write_default_still_fails_open() {
     // Sanity: without the env var, `check before-write` still fails OPEN
     // on a watchdog timeout. The new fail-closed path is strictly
@@ -405,6 +417,10 @@ fn before_write_default_still_fails_open() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug-only clock or watchdog injection"
+)]
 fn fail_open_flag_overrides_failclosed_env() {
     // `--fail-open` on the call site must beat
     // RALLY_BEFORE_WRITE_FAILCLOSED=1 — per-call escape hatch for an

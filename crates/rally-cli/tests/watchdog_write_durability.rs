@@ -100,6 +100,10 @@ fn unique_subject(label: &str) -> String {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug-only clock or watchdog injection"
+)]
 fn uncommitted_mutation_timeout_fails_closed_and_does_not_claim_success() {
     let room = TempRoom::new("uncommitted");
     let subject = unique_subject("uncommitted");
@@ -150,6 +154,10 @@ fn uncommitted_mutation_timeout_fails_closed_and_does_not_claim_success() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug-only clock or watchdog injection"
+)]
 fn committed_worker_interruption_reports_committed_and_survives_replay_once() {
     let room = TempRoom::new("committed");
     let subject = unique_subject("committed");
@@ -199,6 +207,10 @@ fn committed_worker_interruption_reports_committed_and_survives_replay_once() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug-only clock or watchdog injection"
+)]
 fn inject_worker_interruption_marks_committed_only_after_directive_is_durable() {
     let room = TempRoom::new("inject-committed");
     // Initialize the room before checking the directive's durable boundary.
