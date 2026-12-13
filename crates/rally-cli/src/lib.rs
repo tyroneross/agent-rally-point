@@ -135,7 +135,24 @@ mod decay;
 mod discovery;
 mod doctor;
 mod error;
-mod et_router_health;
+#[cfg(feature = "easy-terminal")]
+use rally_et_client as et_router_health;
+
+#[cfg(not(feature = "easy-terminal"))]
+mod et_router_health {
+    pub fn now_ms() -> i64 {
+        chrono::Utc::now().timestamp_millis()
+    }
+    pub fn et_router_routed_identities(_: i64) -> Vec<String> {
+        Vec::new()
+    }
+    pub fn et_router_owns_delivery(_: &str, _: i64) -> bool {
+        false
+    }
+    pub fn host_present() -> bool {
+        false
+    }
+}
 mod event_envelope;
 mod hook_runtime;
 mod hooks_config;
@@ -175,6 +192,7 @@ pub(crate) mod test_temp_root;
 mod text_spacing;
 mod tier_fit;
 mod upstream_drift;
+mod watch_delivery;
 pub mod worktree_gc;
 mod worktree_guard;
 mod worktree_plan;
@@ -8158,6 +8176,7 @@ fn watch_emit_delivery(
 ) {
     let line = serde_json::json!({
         "event": "delivery",
+        "outcome": if exit_code == Some(0) { "exited_ok" } else { "uncertain" },
         "from_seq": from_seq,
         "to_seq": to_seq,
         "exit_code": exit_code,
@@ -8230,12 +8249,14 @@ fn watch_run_on_activity(
     from_seq: i64,
     to_seq: i64,
     tool: Option<&str>,
+    origin: &str,
     repo: &Path,
 ) -> (Option<i32>, u64) {
     let started = Instant::now();
     let mut child = match std::process::Command::new("sh")
         .arg("-c")
         .arg(cmd)
+        .env(watch_delivery::ORIGIN, origin)
         .env("RALLY_ROOM", room_id)
         .env("RALLY_FROM_SEQ", from_seq.to_string())
         .env("RALLY_TO_SEQ", to_seq.to_string())
@@ -8626,9 +8647,7 @@ fn command_watch(args: WatchArgs) -> Result<Output> {
         watch_inbox(tool, last_seq)?;
     }
     let mut current_interval = args.interval;
-    // When the --on-activity adapter last ran; throttles the adapter->fact->
-    // adapter feedback cycle. See the call site.
-    let mut last_fired: Option<Instant> = None;
+    let mut delivery = watch_delivery::Delivery::new();
 
     loop {
         // Check deadline.
@@ -8646,6 +8665,15 @@ fn command_watch(args: WatchArgs) -> Result<Output> {
         // the legacy sleep path (the event backend is bypassed entirely,
         // even when one is available on this platform).
         let wait_started = Instant::now();
+        let ceiling = Duration::from_secs(current_interval);
+        let budget = deadline.map_or_else(
+            || delivery.wait(ceiling),
+            |end| {
+                delivery
+                    .wait(ceiling)
+                    .min(end.saturating_duration_since(Instant::now()))
+            },
+        );
         // `mode` is the only per-tick signal an operator has for whether the
         // event seam is actually live, so it must not flatter itself. Three
         // distinct outcomes, three distinct labels:
@@ -8657,11 +8685,12 @@ fn command_watch(args: WatchArgs) -> Result<Output> {
         // Collapsing "timeout" into "event" is what hid a watcher that never
         // armed at all: it reported event delivery while delivering nothing.
         let mode: &str = match watcher {
+            _ if budget.is_zero() => "deferred",
             None => {
-                thread::sleep(Duration::from_secs(current_interval));
+                thread::sleep(budget);
                 "poll"
             }
-            Some(ref mut w) => match w.wait(Duration::from_secs(current_interval)) {
+            Some(ref mut w) => match w.wait(budget) {
                 log_watch::WaitOutcome::Unsupported => "poll",
                 log_watch::WaitOutcome::TimedOut => {
                     if w.is_armed() {
@@ -8697,72 +8726,19 @@ fn command_watch(args: WatchArgs) -> Result<Output> {
                 mode,
                 wait_ms,
             );
-            // Run --on-activity command if set (one in-flight; blocks here),
-            // then emit a delivery ack (stdout + optional --ack-file) so an
-            // external adapter can confirm the handoff actually ran, not
-            // just that activity was detected.
-            if let Some(ref cmd) = args.on_activity {
-                // THE REAL SELF-TRIGGER CHANNEL. An adapter — or the agent it
-                // wakes — posting any rally fact bumps max_seq, which is
-                // exactly what this loop watches, so the adapter re-fires and
-                // posts again. That cycle already existed, but it ran at the
-                // 5s poll interval where it was slow and visible. Event
-                // delivery cut the period to tens of milliseconds, against
-                // the append-only ledger that is the canonical record.
-                //
-                // (Note for anyone re-reading the ack-file guard: an ack file
-                // written inside .rally/log/ does NOT self-trigger this way.
-                // `watch_read_max_seq` reads only index.json's segment
-                // last_seq — it never enumerates the directory — so such a
-                // write costs one spurious wake, not a loop. The guard is
-                // still worth keeping to avoid that waste, but THIS is the
-                // channel that can actually run away.)
-                //
-                // A minimum period between adapter runs bounds it: bursts
-                // coalesce into one delivery carrying the full seq range, so
-                // nothing is dropped, it is just batched.
-                let since_last = last_fired.map(|t: Instant| t.elapsed());
-                if since_last.is_none_or(|d| d >= WATCH_ON_ACTIVITY_MIN_PERIOD) {
-                    let (exit_code, duration_ms) = watch_run_on_activity(
-                        cmd,
-                        &room_id,
-                        last_seq,
-                        new_seq,
-                        args.tool.as_deref(),
-                        &repo,
-                    );
-                    last_fired = Some(Instant::now());
-                    watch_emit_delivery(
-                        &room_id,
-                        args.tool.as_deref(),
-                        last_seq,
-                        new_seq,
-                        exit_code,
-                        duration_ms,
-                        args.ack_file.as_deref(),
-                        &repo,
-                    );
-                } else if args.json {
-                    // Say so rather than dropping it silently: an operator
-                    // debugging a feedback loop needs to see the throttle.
+            if args.on_activity.is_some() {
+                let external = delivery.observe(&log_dir, last_seq, new_seq);
+                if args.json && (!external || delivery.throttled()) {
                     crate::output::write_line_or_exit_on_broken_pipe(
-                        &serde_json::json!({
-                            "event": "delivery_throttled",
-                            "from_seq": last_seq,
-                            "to_seq": new_seq,
-                            "room": room_id,
-                            "tool": args.tool.as_deref(),
-                            "min_period_ms": WATCH_ON_ACTIVITY_MIN_PERIOD.as_millis() as u64,
-                            "ts": now_string(),
-                        })
-                        .to_string(),
-                    );
+                            &json!({"event": if external {"delivery_throttled"} else {"delivery_self"},
+                              "room":room_id,"tool":args.tool,"from_seq":last_seq,"to_seq":new_seq,
+                              "min_period_ms":WATCH_ON_ACTIVITY_MIN_PERIOD.as_millis() as u64,"ts":now_string()}).to_string());
                 }
             }
             last_seq = new_seq;
             // Reset interval on activity.
             current_interval = args.interval;
-        } else {
+        } else if budget == ceiling {
             // Idle: emit heartbeat under --json, then back off.
             if args.json {
                 watch_emit_heartbeat(
@@ -8782,6 +8758,33 @@ fn command_watch(args: WatchArgs) -> Result<Output> {
             // behavior byte-for-byte.
             let next = ((current_interval as f64) * 1.5) as u64;
             current_interval = next.min(args.max_interval);
+        }
+        // Dispatch on expiry as well as activity. Consume the range before
+        // invoking the adapter, including failed or ambiguous invocations.
+        if let Some(cmd) = &args.on_activity
+            && deadline.is_none_or(|end| Instant::now() < end)
+            && let Some((from, to)) = delivery.take_ready(&log_dir)
+        {
+            let (code, ms) = watch_run_on_activity(
+                cmd,
+                &room_id,
+                from,
+                to,
+                args.tool.as_deref(),
+                &delivery.origin,
+                &repo,
+            );
+            delivery.finished();
+            watch_emit_delivery(
+                &room_id,
+                args.tool.as_deref(),
+                from,
+                to,
+                code,
+                ms,
+                args.ack_file.as_deref(),
+                &repo,
+            );
         }
     }
 
@@ -19339,7 +19342,7 @@ mod tests {
         let repo = std::env::temp_dir(); // temp-root-read: command cwd only, nothing is created
         let started = Instant::now();
         let (exit_code, duration_ms) =
-            watch_run_on_activity("sleep 0.4", "room-1", 1, 2, Some("t"), &repo);
+            watch_run_on_activity("sleep 0.4", "room-1", 1, 2, Some("t"), "test", &repo);
         let elapsed = started.elapsed();
 
         assert_eq!(
@@ -19360,7 +19363,8 @@ mod tests {
     #[test]
     fn watch_on_activity_reports_a_failing_command_without_dying() {
         let repo = std::env::temp_dir(); // temp-root-read: command cwd only, nothing is created
-        let (exit_code, _) = watch_run_on_activity("exit 7", "room-1", 1, 2, Some("t"), &repo);
+        let (exit_code, _) =
+            watch_run_on_activity("exit 7", "room-1", 1, 2, Some("t"), "test", &repo);
         assert_eq!(
             exit_code,
             Some(7),
@@ -19411,7 +19415,15 @@ mod tests {
         let cmd = format!("printf '%s' \"$RALLY_TO_SEQ\" > {}", out_file.display());
         let room_id = "test-room";
 
-        watch_run_on_activity(&cmd, room_id, from_seq, to_seq, Some("actor"), &root);
+        watch_run_on_activity(
+            &cmd,
+            room_id,
+            from_seq,
+            to_seq,
+            Some("actor"),
+            "test",
+            &root,
+        );
 
         // Verify the output file contains the correct TO_SEQ value.
         let written = std::fs::read_to_string(&out_file)
@@ -22724,7 +22736,8 @@ fn ptyd_socket_candidates() -> Vec<String> {
     let home = env::var("HOME").unwrap_or_default();
     let mut candidates: Vec<String> = vec![
         // Easy Terminal app daemon socket (was herdr.sock, renamed to ptyd.sock).
-        format!("{home}/Library/Application Support/EasyTerminal/ptyd.sock"),
+        #[cfg(feature = "easy-terminal")]
+        et_router_health::app_socket(&home),
         // ptyd CLI socket.
         format!("{home}/.config/ptyd/ptyd.sock"),
         format!("{home}/.local/share/ptyd/ptyd.sock"),
@@ -22755,6 +22768,15 @@ struct EtReach {
 /// unreachable socket contributes nothing. The first binding seen for an
 /// identity wins.
 fn collect_et_reach() -> EtReach {
+    // A display-only request in an ordinary shell must not discover hosts.
+    // Explicit routing still checks the full candidate set before a write.
+    if !et_router_health::host_present()
+        && !PINNED_PTYD_SOCKET_ENVS
+            .iter()
+            .any(|key| env::var(key).is_ok_and(|v| !v.trim().is_empty()))
+    {
+        return EtReach::default();
+    }
     let mut reach = EtReach {
         probe_incomplete: false,
         router_routed: et_router_health::et_router_routed_identities(et_router_health::now_ms())
@@ -23540,8 +23562,9 @@ pub(crate) fn new_id(prefix: &str) -> String {
         *last = next;
         next
     };
-    let id = format!("{prefix}_{:x}_{:x}", std::process::id(), nanos);
+    let mut id = format!("{prefix}_{:x}_{:x}", std::process::id(), nanos);
     if prefix == "fact" {
+        id = watch_delivery::mark(id);
         store::note_minted_fact_id(&id);
     }
     id
@@ -24773,6 +24796,15 @@ fn deliver_handoff(
     }
     if mode == HandoffDeliveryMode::Record {
         return record_only("--deliver record: not injected".to_string());
+    }
+    #[cfg(not(feature = "easy-terminal"))]
+    if ["RALLY_ET_ROUTER_HEALTH", "EASY_TERMINAL_PANE_ID"]
+        .iter()
+        .any(|key| env::var_os(key).is_some())
+    {
+        return record_only(
+            "Plain build cannot verify Easy Terminal ownership. Recorded only.".into(),
+        );
     }
     // stage2 LD-H / U5: when ET's rally-router already owns delivery to
     // this identity (a fresh, non-degraded health file lists it), a second

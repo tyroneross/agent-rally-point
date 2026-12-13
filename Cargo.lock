@@ -1401,6 +1401,7 @@ dependencies = [
  "factstr",
  "factstr-sqlite",
  "libc",
+ "rally-et-client",
  "rally-protocol",
  "rusqlite",
  "schemars",
@@ -1410,6 +1411,14 @@ dependencies = [
  "shlex",
  "thiserror 2.0.21",
  "uuid",
+]
+
+[[package]]
+name = "rally-et-client"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

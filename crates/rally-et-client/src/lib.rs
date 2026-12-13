@@ -18,6 +18,20 @@
 //! unchanged. Only an unambiguous, fresh, healthy, matching health file
 //! suppresses the pane write.
 
+#[cfg(test)]
+#[path = "../../test-support/temp_root.rs"]
+mod test_temp_root;
+
+pub fn app_socket(home: &str) -> String {
+    format!("{home}/Library/Application Support/EasyTerminal/ptyd.sock")
+}
+
+pub fn host_present() -> bool {
+    [HEALTH_ENV_VAR, "EASY_TERMINAL_PANE_ID"]
+        .iter()
+        .any(|key| std::env::var(key).is_ok_and(|v| !v.trim().is_empty()))
+}
+
 use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};

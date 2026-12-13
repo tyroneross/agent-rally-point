@@ -4,6 +4,7 @@
 [workspace]
 members = [
     "crates/rally-cli",
+    "crates/rally-et-client",
     "crates/rally-protocol",
     "crates/rally-router-core",
     "crates/rallyd",

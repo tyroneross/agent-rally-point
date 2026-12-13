@@ -14323,6 +14323,54 @@ pub(crate) fn room_has_storage(rally_dir: &Path) -> bool {
             .any(|dir| read_segment_files(&rally_dir.join(dir)).is_ok_and(|v| !v.is_empty()))
 }
 
+/// Only inspect appends after a callback was armed. This works with a daemon
+/// owning facts.db and preserves the canonical segment validation rules.
+#[derive(Default)]
+pub(crate) struct WatchTail(std::collections::BTreeMap<PathBuf, u64>);
+
+impl WatchTail {
+    pub(crate) fn capture(log_dir: &Path) -> Option<Self> {
+        let mut offsets = Self::default();
+        for path in read_segment_files(log_dir).ok()? {
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            offsets.0.insert(path, meta.len());
+        }
+        Some(offsets)
+    }
+
+    pub(crate) fn all_match(
+        &self,
+        log_dir: &Path,
+        from: i64,
+        to: i64,
+        matches: impl Fn(&str) -> bool,
+    ) -> Option<bool> {
+        let mut seen = std::collections::BTreeSet::new();
+        for path in read_segment_files(log_dir).ok()? {
+            let meta = fs::symlink_metadata(&path).ok()?;
+            let offset = self.0.get(&path).copied().unwrap_or_default();
+            if !meta.is_file() || meta.len() < offset {
+                return None;
+            }
+            if meta.len() == offset {
+                continue;
+            }
+            for line in read_segment_entries_from(&path, offset).ok()? {
+                if line.seq > from
+                    && line.seq <= to
+                    && (!matches(line.payload["event_id"].as_str()?) || !seen.insert(line.seq))
+                {
+                    return Some(false);
+                }
+            }
+        }
+        Some(i64::try_from(seen.len()).ok()? == to.checked_sub(from)?)
+    }
+}
+
 /// Sorted segment file paths in a directory. Empty / missing dir → empty Vec.
 fn read_segment_files(dir: &Path) -> Result<Vec<PathBuf>> {
     if !dir.exists() {

@@ -160,11 +160,27 @@ rally watch --on-activity '<adapter command>' --ack-file .rally/watch-acks.jsonl
   becomes a safety-net ceiling, not the delivery latency. Install it as a
   background service with `rally watch --print-launchd` (macOS) or
   `--print-systemd` (Linux).
-- `--ack-file` appends a `{"event":"delivery",...}` JSONL line per
-  `--on-activity` run, so you (or a monitor) can confirm delivery, not just
-  detection. Keep it outside `.rally/log/` — `.rally/watch-acks.jsonl` is the
-  documented convention; a path inside the watched log dir is refused at
-  startup (it would self-trigger the watcher).
+- `--on-activity` runs one command at a time. The watcher combines changes
+  during its 750 ms guard into one pending range, exclusive of `RALLY_FROM_SEQ`
+  and inclusive of `RALLY_TO_SEQ`. The guard reopening triggers a check even
+  when no more changes arrive. A child using this Rally version inherits
+  `RALLY_WATCH_ORIGIN`. The watcher skips a range only when every event can
+  be attributed to that callback chain. Preserve the environment when writing
+  back to Rally. An older client, a separate agent or an unverifiable log can
+  still generate feedback. Avoid writing an unconditional response to each wake.
+- `--ack-file` records each local invocation. `exited_ok` means exit zero.
+  Treat `uncertain` as a possible external effect. The watcher never retries
+  that invocation automatically. Require the receiver's reply for acceptance.
+  Keep the file outside `.rally/log/`. Pending notifications are in memory.
+  On startup or after a gap, reconcile `rally inbox --tool <id> --json`,
+  page with `--before` and deduplicate by original event ID before acting.
+- Regular installations can build `cargo build -p rally-cli --no-default-features`
+  for a plain CLI. This omits the Easy Terminal router client and automatic
+  app socket discovery. Explicit ptyd routes remain available. Use the default
+  build inside Easy Terminal for router ownership checks. The plain build
+  records handoffs without injecting when Easy Terminal advertises ownership.
+  Outside a terminal host, `room` skips optional pane discovery unless a
+  socket or router health path was supplied.
 - `scripts/rally_wake.py` is the reference tmux-doorbell adapter; `rally-termd`
   is the ptyd/Easy Terminal adapter (subscribes to the same `.rally` ledger
   Directives `rally inject` writes for managed sessions).

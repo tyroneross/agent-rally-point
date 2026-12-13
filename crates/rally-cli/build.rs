@@ -72,7 +72,12 @@ fn main() {
         ""
     };
 
-    let build_id = format!("{version}+{hash}{dirty_suffix}");
+    let profile = if std::env::var_os("CARGO_FEATURE_EASY_TERMINAL").is_some() {
+        ""
+    } else {
+        "-plain"
+    };
+    let build_id = format!("{version}{profile}+{hash}{dirty_suffix}");
     println!("cargo:rustc-env=RALLY_BUILD_ID={build_id}");
 }
 
