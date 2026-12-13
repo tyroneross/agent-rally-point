@@ -8,7 +8,7 @@ const error = (message, status) => reply({error: message}, status);
 export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
-    const match = /^\/rooms\/([\w.:-]+)\/(send|claim|ack|complete|status|members)$/.exec(path);
+    const match = /^\/rooms\/([\w.:-]+)\/(send|claim|ack|complete|status|members|watch)$/.exec(path);
     if (!match || !identifier(match[1])) return error("unknown route", 404);
     if (request.method !== "POST") return error("POST required", 405);
     const token = /^Bearer ([A-Za-z0-9_-]{32,128})$/.exec(request.headers.get("Authorization") || "");
@@ -33,10 +33,12 @@ export default {
 export class Room extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
+    this.waiters = new Set();
     this.sql = ctx.storage.sql;
     this.sql.exec(`CREATE TABLE IF NOT EXISTS items (
       id TEXT PRIMARY KEY, sender TEXT NOT NULL, target TEXT NOT NULL, capability TEXT NOT NULL,
       text TEXT NOT NULL, created REAL NOT NULL, owner TEXT, accepted INTEGER DEFAULT 0, result TEXT);
+      CREATE INDEX IF NOT EXISTS addressed ON items(target,sender,capability);
       CREATE INDEX IF NOT EXISTS pending ON items(owner, target, capability);
       CREATE TABLE IF NOT EXISTS presence (id TEXT PRIMARY KEY, seen INTEGER NOT NULL)`);
   }
@@ -44,6 +46,26 @@ export class Room extends DurableObject {
   apply(room, member, members, action, data) {
     const sql = this.sql;
     const actor = member.id;
+    // Only hints for the authenticated recipient. Check and arm in one turn.
+    if (action === "watch") {
+      const {peer, cursor} = data;
+      if (!identifier(peer) || !members.includes(peer) ||
+          !(cursor === null || cursor === "" || identifier(cursor))) return error("invalid watch",400);
+      const latest = sql.exec(`SELECT id FROM items WHERE target=? AND sender=? AND capability='sealed-v1'
+        ORDER BY rowid DESC LIMIT 1`,actor,peer).toArray()[0]?.id ?? "";
+      if (cursor !== latest) return reply({cursor:latest});
+      if (this.waiters.size >= 256 ||
+          [...this.waiters].filter(w => w.actor === actor).length >= 16) return error("busy",429);
+      return new Promise(resolve => {
+        const waiter = {actor,peer,finish: id => {
+          clearTimeout(timer);
+          this.waiters.delete(waiter);
+          resolve(reply({cursor:id}));
+        }};
+        const timer = setTimeout(() => waiter.finish(latest), 12000);
+        this.waiters.add(waiter);
+      });
+    }
     const now = Date.now();
     sql.exec("INSERT INTO presence VALUES (?,?) ON CONFLICT(id) DO UPDATE SET seen=excluded.seen", actor, now);
     if (action === "members") {
@@ -61,6 +83,11 @@ export class Room extends DurableObject {
         return error("event id already used", 409);
       sql.exec("INSERT OR IGNORE INTO items(id,sender,target,capability,text,created) VALUES(?,?,?,?,?,?)",
         id,actor,target,capability,text,now/1000);
+      if (!old && capability === "sealed-v1") {
+        for (const w of this.waiters) {
+          if (w.actor === target && w.peer === actor) w.finish(id);
+        }
+      }
     }
     if (action === "claim") {
       if (!identifier(capability) || !member.capabilities.includes(capability)) return error("capability denied", 403);

@@ -38,6 +38,12 @@ python3 client.py complete review-123 'Reviewed the Projects change'
 
 Reuse the event ID when retrying a send. Claim reserves one item and returns it again until completed. Only its owner can acknowledge or complete it. A session explicitly acknowledges after reading the item. Membership shows the last contact time. A disconnected session keeps its claim, so a sleeping agent can resume without a competing run. An abandoned claim currently requires operator investigation. Run `wait` inside the enrolled agent session to poll across transient disconnects and return the next handoff. Use `claim` for one poll.
 
+## Notifications for encrypted mail
+
+An authenticated client can POST `{"peer":"studio:agent-1","cursor":null}` to `/rooms/<room>/watch`. The reply contains only a cursor for the latest sealed-v1 item from that peer to the authenticated caller. An empty string means no matching item exists. Send the returned cursor on each subsequent request. The relay replies immediately on a change or returns the same cursor after 12 seconds. Reconnect with the last cursor after interruptions.
+
+Watch only signals activity. Clients still need to fetch, authenticate and reconcile their own pending items on startup, cursor changes and a fallback timer. Several sessions sharing the same actor pair may wake together. The relay limits concurrent waits to 16 per recipient and 256 per room. Retry failures with backoff. Older clients can continue polling.
+
 ## Unattended execution
 
 On an always-on Linux or macOS worker with read access to the approved Git source, run a foreground worker under your process supervisor. Keep the SQLite journal on persistent disk. The handler executable, working environment, and repository source are chosen by the worker operator. The task supplies a full commit SHA.
