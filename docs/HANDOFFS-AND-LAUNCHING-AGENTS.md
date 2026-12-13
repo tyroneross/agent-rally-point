@@ -165,7 +165,7 @@ rally watch --on-activity '<adapter command>' --ack-file .rally/watch-acks.jsonl
   and inclusive of `RALLY_TO_SEQ`. The guard reopening triggers a check even
   when no more changes arrive. A child using this Rally version inherits
   `RALLY_WATCH_ORIGIN`. The watcher skips a range only when every event can
-  be attributed to that callback chain. Preserve the environment when writing
+  be attributed to that invocation before it finishes. Preserve the environment when writing
   back to Rally. An older client, a separate agent or an unverifiable log can
   still generate feedback. Avoid writing an unconditional response to each wake.
 - `--ack-file` records each local invocation. `exited_ok` means exit zero.

@@ -37,6 +37,7 @@ pub(super) fn mark(id: String) -> String {
 pub(super) struct Delivery {
     pub origin: String,
     tail: Option<super::store::WatchTail>,
+    completed_through: i64,
     pending: Option<(i64, i64)>,
     ready: Option<Instant>,
 }
@@ -44,14 +45,16 @@ pub(super) struct Delivery {
 impl Delivery {
     pub fn new() -> Self {
         Self {
-            origin: uuid::Uuid::new_v4().to_string(),
+            origin: String::new(),
             pending: None,
             tail: None,
+            completed_through: 0,
             ready: None,
         }
     }
     pub fn observe(&mut self, root: &Path, from: i64, to: i64) -> bool {
-        if self.pending.is_none()
+        if to <= self.completed_through
+            && self.pending.is_none()
             && self.tail.as_ref().is_some_and(|tail| {
                 tail.all_match(root, from, to, |id| {
                     id.rsplit_once("_w")
@@ -78,10 +81,14 @@ impl Delivery {
             return None;
         }
         let range = self.pending.take()?;
+        self.origin = uuid::Uuid::new_v4().to_string();
         self.tail = super::store::WatchTail::capture(log);
         Some(range)
     }
-    pub fn finished(&mut self) {
+    pub fn finished(&mut self, through: i64) {
+        // A long-lived descendant may inherit the marker. Never suppress
+        // anything committed after this invocation completed.
+        self.completed_through = through;
         self.ready = Some(Instant::now() + super::WATCH_ON_ACTIVITY_MIN_PERIOD);
     }
 }

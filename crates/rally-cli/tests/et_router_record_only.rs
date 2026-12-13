@@ -8,7 +8,7 @@
 //! the target's pane.
 //!
 //! Ownership is decided from `RALLY_ET_ROUTER_HEALTH`, a path to a health
-//! file the router writes atomically (`crates/rally-cli/src/et_router_health.rs`).
+//! file the router writes atomically (`crates/rally-et-client/src/lib.rs`).
 //! rally suppresses its own inject only when that file is a regular file (no
 //! symlink), parses as `et.rally-router.health.v1`, is fresh
 //! (`now_ms - updated_ms <= 10s`), not `degraded`, and lists the target
@@ -40,6 +40,7 @@ const SENDER: &str = "sender:01";
 /// Matches `et_router_health::FRESHNESS_WINDOW_MS`. Duplicated on purpose —
 /// an integration test that imported the constant would pass even if the
 /// production window and the test's fixture drifted apart together.
+#[cfg(feature = "easy-terminal")]
 const FRESHNESS_WINDOW_MS: i64 = 10_000;
 
 fn now_ms() -> i64 {
@@ -216,6 +217,17 @@ fn send_handoff(
 //     rally never touches the backend at all (spy log stays empty).
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "easy-terminal"))]
+#[test]
+fn plain_build_refuses_to_guess_even_with_invalid_router_health() {
+    let sandbox = ChannelSandbox::spawn();
+    let session = add_recorded_session(&sandbox, &unique_name("plain"));
+    let missing = sandbox.root().join("missing-health.json");
+    let said = send_handoff(&sandbox, &session, Some(&missing), &[]);
+    assert_eq!(said["data"]["delivery"]["status"], "record_only");
+    assert!(spy_log_is_empty(&session.log));
+}
+
 #[test]
 fn fresh_healthy_listed_identity_is_record_only_with_no_backend_call() {
     let sandbox = ChannelSandbox::spawn();
@@ -263,6 +275,7 @@ fn assert_normal_inject_path(said: &Value, session: &RecordedSession) {
     );
 }
 
+#[cfg(feature = "easy-terminal")]
 #[test]
 fn stale_health_falls_back_to_normal_inject() {
     let sandbox = ChannelSandbox::spawn();
@@ -282,6 +295,7 @@ fn stale_health_falls_back_to_normal_inject() {
     assert_normal_inject_path(&said, &session);
 }
 
+#[cfg(feature = "easy-terminal")]
 #[test]
 fn degraded_health_falls_back_to_normal_inject() {
     let sandbox = ChannelSandbox::spawn();
@@ -295,6 +309,7 @@ fn degraded_health_falls_back_to_normal_inject() {
     assert_normal_inject_path(&said, &session);
 }
 
+#[cfg(feature = "easy-terminal")]
 #[test]
 fn target_absent_from_routed_identities_falls_back_to_normal_inject() {
     let sandbox = ChannelSandbox::spawn();
@@ -308,6 +323,7 @@ fn target_absent_from_routed_identities_falls_back_to_normal_inject() {
     assert_normal_inject_path(&said, &session);
 }
 
+#[cfg(feature = "easy-terminal")]
 #[test]
 fn symlink_health_file_falls_back_to_normal_inject() {
     let sandbox = ChannelSandbox::spawn();
@@ -323,6 +339,7 @@ fn symlink_health_file_falls_back_to_normal_inject() {
     assert_normal_inject_path(&said, &session);
 }
 
+#[cfg(feature = "easy-terminal")]
 #[test]
 fn corrupt_json_health_falls_back_to_normal_inject() {
     let sandbox = ChannelSandbox::spawn();

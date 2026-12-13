@@ -8774,7 +8774,7 @@ fn command_watch(args: WatchArgs) -> Result<Output> {
                 &delivery.origin,
                 &repo,
             );
-            delivery.finished();
+            delivery.finished(watch_read_max_seq(&log_dir));
             watch_emit_delivery(
                 &room_id,
                 args.tool.as_deref(),
@@ -17194,7 +17194,7 @@ mod tests {
     }
 
     #[test]
-    fn detect_host_runtime_finds_easy_terminal_ptyd_socket() {
+    fn host_runtime_detects_app_socket_only_in_easy_terminal_build() {
         // SL-2: when …/EasyTerminal/ptyd.sock exists, detect_host_runtime
         // reports under_ptyd=true with that path in sockets_found. Empty
         // socket *files* are not live daemons: a second stale file must not
@@ -17265,6 +17265,14 @@ mod tests {
         let et_sock = et_dir.join("ptyd.sock");
         std::fs::write(&et_sock, b"").unwrap();
         let hr = detect_host_runtime();
+        if !cfg!(feature = "easy-terminal") {
+            assert!(
+                !hr.sockets_found
+                    .iter()
+                    .any(|s| s == &et_sock.to_string_lossy())
+            );
+            return;
+        }
         assert!(
             hr.under_ptyd,
             "under_ptyd must be true when …/EasyTerminal/ptyd.sock exists"
@@ -24802,9 +24810,7 @@ fn deliver_handoff(
         .iter()
         .any(|key| env::var_os(key).is_some())
     {
-        return record_only(
-            "Plain build cannot verify Easy Terminal ownership. Recorded only.".into(),
-        );
+        return record_only("Plain build cannot verify et-router ownership. Recorded only.".into());
     }
     // stage2 LD-H / U5: when ET's rally-router already owns delivery to
     // this identity (a fresh, non-degraded health file lists it), a second

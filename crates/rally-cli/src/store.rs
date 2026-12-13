@@ -13284,14 +13284,10 @@ fn open_fact_store(path: &Path) -> Result<SqliteStore> {
                     // Budget spent — say that, rather than asserting a
                     // contender nobody observed.
                     return Err(RallyError::Message(format!(
-                        "open fact store: retry budget exhausted after {} attempts \
-                         within this command's watchdog budget while the database \
-                         stayed contended ({err}). Something is holding or \
-                         saturating {}; \
-                         `rally doctor --reap-stale` lists holders and stale \
-                         presence, and `--timeout-ms` raises this command's budget.",
+                        "open fact store: retry budget exhausted after {} attempts for {}. {} ({err})",
                         budget.attempts(),
                         path.display(),
+                        open_failure_reason(&err)
                     )));
                 };
                 thread::sleep(backoff);
@@ -13322,9 +13318,21 @@ fn is_db_locked(err: &impl std::fmt::Display) -> bool {
     msg.contains("database is locked") || msg.contains("code: 5")
 }
 
+const POOL_TIMEOUT: &str = "pool timed out while waiting for an open connection";
+
+fn open_failure_reason(err: &impl std::fmt::Display) -> &'static str {
+    if err.to_string().contains(POOL_TIMEOUT) {
+        "Connection pool checkout timed out. Check connection creation and system load. A SQLite lock was not confirmed."
+    } else if is_bootstrap_metadata_race(err) {
+        "Concurrent store initialization conflicted. Check startup activity."
+    } else {
+        "SQLite reported a busy database. Check active writers before retrying."
+    }
+}
+
 fn is_transient_store_contention(err: &impl std::fmt::Display) -> bool {
     let msg = err.to_string();
-    is_db_locked(err) || msg.contains("pool timed out while waiting for an open connection")
+    is_db_locked(err) || msg.contains(POOL_TIMEOUT)
 }
 
 #[cfg(test)]
@@ -13336,6 +13344,16 @@ mod store_contention_tests {
         assert!(is_transient_store_contention(
             &"sqlx backend failure: pool timed out while waiting for an open connection"
         ));
+    }
+
+    #[test]
+    fn failed_open_names_only_the_observed_stage() {
+        assert!(open_failure_reason(&POOL_TIMEOUT).starts_with("Connection pool"));
+        assert!(open_failure_reason(&"database is locked").starts_with("SQLite"));
+        assert!(
+            open_failure_reason(&"UNIQUE constraint failed: store_metadata.key")
+                .starts_with("Concurrent")
+        );
     }
 
     #[test]
