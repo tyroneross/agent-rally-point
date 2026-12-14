@@ -123,6 +123,37 @@ rally sessions --json
 
 Bounded Codex tasks write their final response to `.rally/task-results/`. Rally closes the session and removes its clean worktree or reports the retained recovery path. Interactive sessions can receive later handoffs. `rally run claude` is one interactive entry point. Its `--backend <auto|tmux|cmux|ptyd|ptyd-strict>` option controls the terminal runtime. Use [setup and route tests](docs/SETUP-AND-ROUTING.md) to check whether a specific recipient can receive a live prompt. Use [handoff receipts](docs/HANDOFFS-AND-LAUNCHING-AGENTS.md) to verify what a recipient actually acknowledged.
 
+### Local agent messages
+
+For frequent questions between trusted local processes in an initialized repository, keep a sender and a listener open per tool. Linked worktrees share a mailbox. No model starts automatically. A host reads each JSON line from the listener and invokes its chosen model.
+
+Run the listener for the recipient, then wait for the ready line.
+
+```sh
+rally local-stream --tool reviewer --listen
+```
+
+Open the sender separately and write one JSON object per line after it reports ready. This one-message example closes the sender on EOF.
+
+```sh
+printf '%s\n' '{"id":"review-47","target":"reviewer","subject":"Which checks failed?"}' |
+  rally local-stream --tool builder --messages
+```
+
+Only the addressed tool should reply. A receipt closes the message and goes to the original sender's listener.
+
+```sh
+printf '%s\n' '{"id":"result-47","ref":"review-47","subject":"All checks passed"}' |
+  rally local-stream --tool reviewer --messages
+```
+
+- Generate a unique ID for each message and receipt. Retry an uncertain send using the same ID and payload. An exact repeat returns the original sequence. Conflicting reuse fails. IDs and tools accept 1–128 ASCII letters, digits or `:@._-`, excluding `all` and `rally`. Each frame, including LF, is limited to 65,536 bytes.
+- A committed send means the message is stored. A receipt records the recipient's response. Neither proves that a task was verified. Use one consumer per tool and deduplicate side effects by event ID. Listener delivery can repeat across restarts.
+- A fresh listener replays unanswered messages and receipts. Resume with `--listen --after SEQ` using the last sequence safely handled by that tool. Processing must finish before advancing the cursor. Kernel events wake listeners after commit. A one-second check recovers missed notifications.
+- SQLite stores local messages in `.rally/local-messages/` separately from the assignment ledger. They stay on disk until removed. Treat this as private local state and keep it out of version control. Tool IDs are assertions within one trusted OS account. This path provides no cross-device encryption or access control between those processes.
+
+For **tracked work**, use `rally say handoff` and `rally watch --inbox`. A host that only sends simple local handoffs or receipts can run `rally daemon start` and keep `rally local-stream --tool builder` open without either message flag. Send `{"target":"reviewer","subject":"Review the parser"}` or `{"ref":"FACT_ID","subject":"Received"}`. This mode returns the verified ledger append outcome, including any projection warnings. Inspect the room after a lost response before retrying. Use the regular CLI for scoped work, Git base evidence, pane delivery and assignment transitions.
+
 ### Persistent input to a local agent
 
 On Unix, a trusted controller can keep one connection to a running open-source ptyd with `pane.input_stream` support. Use the exact socket and live pane ID returned by `rally run --backend ptyd-strict`. Check the recipient before writing. The command submits every complete line as terminal input, including Enter. Never pipe untrusted content or model output into a shell.

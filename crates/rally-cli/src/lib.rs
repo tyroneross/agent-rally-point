@@ -1027,8 +1027,20 @@ fn strip_timeout_flag(args: Vec<String>) -> Vec<String> {
     out
 }
 
+mod local_stream;
+
 pub fn main() -> ExitCode {
-    run_with_watchdog(env::args().skip(1).collect())
+    let args: Vec<_> = env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "local-stream") {
+        return match local_stream::run(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("rally local-stream: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    run_with_watchdog(args)
 }
 
 /// Run a single command under a hard wall-clock watchdog.
