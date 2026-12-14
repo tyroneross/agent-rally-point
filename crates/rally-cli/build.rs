@@ -51,6 +51,14 @@ fn main() {
     for path in git_watch_paths() {
         println!("cargo:rerun-if-changed={}", path.display());
     }
+    // An unstaged source edit changes none of the git paths above, so the
+    // stamp stayed clean: on 2026-12-14 a release build of uncommitted source
+    // reported `0.2.10+3a0b051`, the same id as a different installed binary.
+    // Watching the build inputs makes Cargo recompute `-dirty` whenever the
+    // code that reaches the compiler changes.
+    for path in build_input_watch_paths() {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
     println!("cargo:rerun-if-changed=build.rs");
 
     let hash = git_short_hash().unwrap_or_else(|| "nogit".to_string());
@@ -128,6 +136,21 @@ fn git_watch_paths() -> Vec<PathBuf> {
     }
 
     paths
+}
+
+/// Existing build inputs under the repository root, from the same list that
+/// decides whether an untracked file counts as dirty. Cargo watches a
+/// directory recursively. Missing entries are skipped, since a path that never
+/// exists would rerun this script on every build.
+fn build_input_watch_paths() -> Vec<PathBuf> {
+    let Some(root) = run_git_trimmed(["rev-parse", "--show-toplevel"]).map(PathBuf::from) else {
+        return Vec::new();
+    };
+    UNTRACKED_BUILD_INPUT_PREFIXES
+        .iter()
+        .map(|entry| root.join(entry.trim_end_matches('/')))
+        .filter(|path| path.exists())
+        .collect()
 }
 
 /// `git rev-parse --git-path <arg>` — resolves to the correct absolute path
