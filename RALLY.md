@@ -298,34 +298,50 @@ rally say risk --tool <you> --subject "managed session unavailable" --severity m
 
 ### Decisions you make without asking
 
-Sometimes you choose for the user so work keeps moving: a design, a scope cut,
-a tradeoff or a default they would normally be asked about. Record each one,
-on any host, at the moment you make it:
+Rally records who made every decision. You do not tag it yourself. When
+`rally say decision` runs, Rally reads the calling process and writes one
+reserved evidence entry:
+
+- `origin:agent signal=<marker>` when an agent host started the command, or
+  when its input is not a terminal.
+- `origin:operator signal=terminal` only when a person typed it at a terminal
+  with no agent host around the process.
+
+A caller cannot supply an `origin:` entry; the write is refused. So when you
+choose something the user would normally be asked about (a design, a scope
+cut, a tradeoff, a default), record it as an ordinary decision and say what
+you passed over and how to undo it:
 
 ```bash
-rally say decision --tool <you> --status agent-decided \
+rally say decision --tool <you> \
   --subject "Store the cache in SQLite" \
   --summary "Chose SQLite over JSON files and Redis. Reversible until the first release." \
   --evidence "docs/plan.md#cache" --json
 ```
 
-Name what you chose, the options you passed over, why, and how to undo it. Do
-not record routine implementation detail. Never use this status for a choice
-the user made: quote their words and use `binding` or another status.
-
-The user reviews later. Their answer is a separate fact that points at yours:
+The user audits these later:
 
 ```bash
-rally decisions --agent-made --unreviewed        # the review queue
-rally say decision --tool <you> --ref <decision-id> --status user-confirmed \
-  --subject "Confirmed: SQLite cache" --evidence 'user: "fine, keep it"' --json
+rally decisions --agent-made               # every agent-made decision, with its review
+rally decisions --agent-made --unreviewed  # those the user has not reviewed themselves
 ```
 
-Use `user-confirmed`, `user-overturned` or `user-amended`, and put the user's
-own words in `--evidence`. Record a review only when the user gave one. An
-overturned decision still needs its work undone; say so in the room.
-`rally decisions --agent-made --json` returns every agent-made decision with
-its `review_state` and the review fact.
+A review is a separate decision that points at yours, with `--status
+user-confirmed`, `user-overturned` or `user-amended`. It counts as the user's
+own input only when the user types it in their terminal:
+
+```bash
+rally say decision --tool operator --ref <decision-id> --status user-confirmed --subject "Keep SQLite"
+```
+
+If the user answers you in chat, you may record their answer with the same
+command and their words in `--evidence`. Rally stamps that review as yours, the
+view reports it as `relayed-confirmed`, and the decision stays in the user's
+queue. An overturned decision still needs its work undone; say so in the room.
+
+This label is deterministic, not tamper-proof: agents and the operator share
+one OS account. See the [trust model](docs/security/TRUST-MODEL.md).
+
 
 ### Withdrawing a fact you should not have posted
 

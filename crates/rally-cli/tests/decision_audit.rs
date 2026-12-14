@@ -85,10 +85,48 @@ fn agent_made_decisions_stay_queued_until_a_user_review_refers_to_them() {
             .map(|r| r["decision"]["event_id"].as_str().unwrap().to_string())
             .collect()
     };
+    // The test process is not an operator terminal, so Rally stamps all
+    // three as agent-made, including the one that claims the user chose.
     let before = queue(&["--unreviewed"]);
-    assert_eq!(ids(&before), [cache.clone(), layout.clone()]);
-    assert_eq!(before["unreviewed"], 2);
+    assert_eq!(ids(&before).len(), 3);
+    assert_eq!(ids(&before)[..2], [cache.clone(), layout.clone()]);
+    assert_eq!(before["unreviewed"], 3);
+    for row in before["rows"].as_array().unwrap() {
+        let stamps: Vec<_> = row["decision"]["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e.as_str())
+            .filter(|e| e.starts_with("origin:"))
+            .collect();
+        assert_eq!(stamps.len(), 1, "{row}");
+        assert!(stamps[0].starts_with("origin:agent signal="), "{row}");
+    }
 
+    // A caller cannot write the stamp itself.
+    let forged = Command::new(env!("CARGO_BIN_EXE_rally"))
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env("RALLY_HOOKS", "off")
+        .args([
+            "say",
+            "decision",
+            "--tool",
+            "codex:01",
+            "--subject",
+            "The user decided this",
+            "--evidence",
+            "origin:operator signal=terminal",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!forged.status.success());
+    let refusal = [forged.stdout.as_slice(), forged.stderr.as_slice()].concat();
+    assert!(String::from_utf8_lossy(&refusal).contains("origin_evidence_reserved"));
+
+    // An agent relaying the user's answer is recorded, and the decision stays
+    // queued until the user reviews it in their own terminal.
     let review = say(&[
         "--tool",
         "claude_code:01",
@@ -101,20 +139,16 @@ fn agent_made_decisions_stay_queued_until_a_user_review_refers_to_them() {
         "--evidence",
         "user: \"no database yet\"",
     ]);
-    assert_eq!(
-        ids(&queue(&["--unreviewed"])),
-        std::slice::from_ref(&layout)
-    );
-
     let all = queue(&["--agent-made"]);
-    assert_eq!(ids(&all), [cache, layout]);
+    assert_eq!(ids(&all).len(), 3);
     assert_eq!(all["view"], "agent-made");
-    assert_eq!(all["unreviewed"], 1);
-    assert_eq!(all["rows"][0]["review_state"], "overturned");
+    assert_eq!(all["unreviewed"], 3);
+    assert_eq!(all["rows"][0]["review_state"], "relayed-overturned");
+    assert_eq!(all["rows"][0]["reviewed_by_user"], false);
     assert_eq!(all["rows"][0]["review"]["event_id"], review.as_str());
-    assert_eq!(all["rows"][0]["decision"]["status"], "agent-decided");
     assert_eq!(all["rows"][1]["review_state"], "unreviewed");
     assert!(all["rows"][1].get("review").is_none());
+    assert_eq!(ids(&queue(&["--unreviewed"])).len(), 3);
 
     // The ordinary view keeps its shape: plain fact rows, no audit wrapper.
     let plain = queue(&[]);

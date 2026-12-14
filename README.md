@@ -176,6 +176,8 @@ On Unix, a trusted controller can keep one connection to a running open-source p
 rally pty-stream "$SOCKET" "$PANE_ID"
 ```
 
+When an agent process runs this command, Rally puts `[RALLY AGENT INPUT | typed-by=agent-process | … | not typed by the user]` in front of every line, so the agent reading that pane cannot take the text for the user's own typing. Only a person typing at a terminal, with no agent host around the process, sends unframed lines. The frame counts toward the line limit.
+
 Wait for `stream` before sending input. Each nonempty UTF-8 line accepts up to 65,535 bytes without control characters. Wait for `sent` after each line. EOF ends the connection and leaves the agent running. A lost reply leaves the outcome unknown. Inspect the pane before retrying. Older daemons reject the handshake without writing input.
 
 This is a low-level terminal operation. Keep assignments, claims, receipts and verification in the room. Only the PTY write is confirmed here. Existing managed delivery and tmux routes remain available.

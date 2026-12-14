@@ -144,14 +144,16 @@ rally say decision --tool "$TOOL" --subject "binding decision" --status binding 
 rally say release --tool "$TOOL" --ref <claim-id> --subject "done" --json
 ```
 
-   When you choose something the user would normally be asked about (a design,
-   scope cut, tradeoff or default) so work can keep moving, record it as
-   `rally say decision --status agent-decided` with the options you passed
-   over and how to undo it. The user reviews with
-   `rally decisions --agent-made --unreviewed`. Record their answer as a
-   separate decision with `--ref <id>` and `--status user-confirmed`,
-   `user-overturned` or `user-amended`, quoting their words. See RALLY.md,
-   "Decisions you make without asking".
+   Rally stamps who made each decision from the calling process
+   (`origin:agent` or `origin:operator`); you cannot set it. When you choose
+   something the user would normally be asked about (a design, scope cut,
+   tradeoff or default) so work can keep moving, record it with
+   `rally say decision`, naming the options you passed over and how to undo
+   it. The user audits with `rally decisions --agent-made --unreviewed`. If
+   they answer you in chat, record a separate decision with `--ref <id>` and
+   `--status user-confirmed`, `user-overturned` or `user-amended`, quoting
+   their words; it is reported as relayed until they review it themselves.
+   See RALLY.md, "Decisions you make without asking".
 
 5. **Loop back**:
 

@@ -3,12 +3,17 @@
 
 //! Explicit, local terminal input for trusted controllers. No room state,
 //! provider acknowledgement, name lookup or resend on an ambiguous write.
+//!
+//! A line typed here lands in the pane exactly like a keystroke, so the agent
+//! reading that pane could take it for the user's own input. When the calling
+//! process is an agent, every line is sent with a fixed Rally frame in front.
+//! Only an operator typing at a terminal sends unframed lines.
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
-const USAGE: &str = "rally pty-stream SOCKET PANE_ID\nSubmit trusted UTF-8 lines to an exact local ptyd pane. Each sent reply confirms only the PTY write. Never pipe untrusted output into a shell.";
+const USAGE: &str = "rally pty-stream SOCKET PANE_ID\nSubmit trusted UTF-8 lines to an exact local ptyd pane. Each sent reply confirms only the PTY write. Never pipe untrusted output into a shell.\nLines from an agent process are prefixed with [RALLY AGENT INPUT | ...] so the pane's reader cannot take them for the user's typing.";
 
 pub fn run(args: &[String]) -> io::Result<()> {
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
@@ -21,12 +26,20 @@ pub fn run(args: &[String]) -> io::Result<()> {
     let conn = UnixStream::connect(socket)?;
     conn.set_read_timeout(Some(Duration::from_secs(5)))?;
     conn.set_write_timeout(Some(Duration::from_secs(5)))?;
-    pump(conn, pane, io::stdin().lock(), io::stdout().lock())
+    let frame = rally_cli::origin::terminal_frame(&rally_cli::origin::current());
+    pump(
+        conn,
+        pane,
+        frame.as_deref(),
+        io::stdin().lock(),
+        io::stdout().lock(),
+    )
 }
 
 fn pump(
     mut conn: UnixStream,
     pane: &str,
+    frame: Option<&str>,
     mut input: impl BufRead,
     mut output: impl Write,
 ) -> io::Result<()> {
@@ -61,8 +74,17 @@ fn pump(
                 "expected a complete 1–65535 byte line without control characters",
             ));
         }
+        // The frame counts toward the pane's line limit, so a framed line
+        // that no longer fits is refused instead of being sent unframed.
+        let framed = format!("{}{line}", frame.unwrap_or(""));
+        if framed.len() > 65536 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "line is too long once the agent input frame is added",
+            ));
+        }
         let mut response = [0; 5];
-        if reply.get_mut().write_all(line.as_bytes()).is_err()
+        if reply.get_mut().write_all(framed.as_bytes()).is_err()
             || reply.read_exact(&mut response).is_err()
             || &response != b"sent\n"
         {
@@ -80,6 +102,15 @@ mod tests {
     use super::*;
 
     fn run_case(input: &[u8], pane: &'static str, ack: bool) -> (bool, Vec<u8>, String) {
+        run_framed(input, pane, ack, None)
+    }
+
+    fn run_framed(
+        input: &[u8],
+        pane: &'static str,
+        ack: bool,
+        frame: Option<&str>,
+    ) -> (bool, Vec<u8>, String) {
         let (client, server) = UnixStream::pair().unwrap();
         let handler = std::thread::spawn(move || {
             let mut socket = BufReader::new(server);
@@ -105,7 +136,7 @@ mod tests {
             received
         });
         let mut out = Vec::new();
-        let ok = pump(client, "exact", input, &mut out).is_ok();
+        let ok = pump(client, "exact", frame, input, &mut out).is_ok();
         (ok, out, handler.join().unwrap())
     }
     #[test]
@@ -114,6 +145,22 @@ mod tests {
             run_case(b"one\ntwo\n", "exact", true),
             (true, b"stream\nsent\nsent\n".to_vec(), "one\ntwo\n".into())
         );
+    }
+    #[test]
+    fn agent_lines_carry_the_frame_and_operator_lines_do_not() {
+        let agent = rally_cli::origin::Origin::Agent("CLAUDECODE".into());
+        let frame = rally_cli::origin::terminal_frame(&agent).unwrap();
+        let (ok, out, received) =
+            run_framed(b"run the tests\nship it\n", "exact", true, Some(&frame));
+        assert!(ok);
+        assert_eq!(out, b"stream\nsent\nsent\n");
+        assert_eq!(received, format!("{frame}run the tests\n{frame}ship it\n"));
+        assert!(frame.contains("not typed by the user") && !frame.contains(char::is_control));
+        assert!(rally_cli::origin::terminal_frame(&rally_cli::origin::Origin::Operator).is_none());
+        // A line that fits alone but not with its frame is refused, not sent bare.
+        let long = [vec![b'x'; 65500], b"\n".to_vec()].concat();
+        let (ok, _, received) = run_framed(&long, "exact", true, Some(&frame));
+        assert!(!ok && received.is_empty());
     }
     #[test]
     fn fail_closed() {

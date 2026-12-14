@@ -136,6 +136,7 @@ mod decision_audit;
 mod discovery;
 mod doctor;
 mod error;
+pub mod origin;
 #[cfg(feature = "easy-terminal")]
 use rally_et_client as et_router_health;
 
@@ -4233,6 +4234,19 @@ fn command_say(args: SayArgs) -> Result<Output> {
         return Err(RallyError::Usage(
             "handoff_protocol_evidence_reserved: evidence entries beginning with `protocol:` are written by Rally; remove the caller-supplied marker and retry".to_string(),
         ));
+    }
+    if evidence
+        .iter()
+        .any(|entry| entry.starts_with(origin::EVIDENCE_PREFIX))
+    {
+        return Err(RallyError::Usage(
+            "origin_evidence_reserved: evidence entries beginning with `origin:` are written by Rally from the calling process; remove the caller-supplied marker".to_string()
+        ));
+    }
+    // Who made a decision is read from the process, never from the caller's
+    // words, so an agent cannot record its own choice as the user's.
+    if kind == FactKind::Decision {
+        evidence.push(origin::current().evidence());
     }
     for p in &args.produces {
         evidence.push(format!("produces:{p}"));
@@ -23934,7 +23948,7 @@ fn command_kind_read(args: KindReadArgs, kind: KindRead) -> Result<Output> {
         // view and may drop an old decision that was never reviewed.
         let rows = decision_audit::agent_decisions(&room.facts()?, args.unreviewed);
         let text = decision_audit::text(&rows);
-        let unreviewed = rows.iter().filter(|r| r.review.is_none()).count();
+        let unreviewed = decision_audit::pending(&rows);
         let body = envelope_value(
             "decisions",
             SCHEMA_DECISIONS,
