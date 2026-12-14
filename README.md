@@ -152,6 +152,18 @@ printf '%s\n' '{"id":"result-47","ref":"review-47","subject":"All checks passed"
 - A fresh listener replays unanswered messages and receipts. Resume with `--listen --after SEQ` using the last sequence safely handled by that tool. Processing must finish before advancing the cursor. Kernel events wake listeners after commit. A one-second check recovers missed notifications.
 - SQLite stores local messages in `.rally/local-messages/` separately from the assignment ledger. They stay on disk until removed. Treat this as private local state and keep it out of version control. Tool IDs are assertions within one trusted OS account. This path provides no cross-device encryption or access control between those processes.
 
+**Wait for a specific reply.** Keep `rally local-stream --tool builder --receipts` open. After the ready line, send one request per line.
+
+```json
+{"ref":"review-47","timeout_ms":5000}
+```
+
+Rally matches the original sender, recipient and message ID. It returns the receipt or `{"kind":"timeout","ref":"review-47"}`. A timeout leaves the request intact. Repeat the lookup with the same reference to recover a late reply. Check the worker’s progress before retrying any work. Unknown outgoing IDs return an error frame. Waits run in order on each stream, up to 300,000 ms each. Use zero for an immediate lookup. Looking up a receipt leaves the inbox cursor unchanged.
+
+**Resume a worker after restart.** Run `rally local-stream --tool reviewer --consume` with stdin open. Only one managed consumer can hold a tool’s inbox at once. The ready line includes its saved sequence in `after`. For each event, finish processing and record the result before writing `{"ack":"review-47"}` with that event’s exact ID. Wait for the matching `ack` and saved `after` sequence. This checkpoint is local to the consumer. Send a separate receipt to reply to the original sender.
+
+A crash before the checkpoint can replay an unanswered event. A message with a committed reply is already closed. Make external actions safe to repeat by event ID. Closing the input pipe with an outstanding event exits with an error. Passive `--listen` observers remain independent.
+
 For **tracked work**, use `rally say handoff` and `rally watch --inbox`. A host that only sends simple local handoffs or receipts can run `rally daemon start` and keep `rally local-stream --tool builder` open without either message flag. Send `{"target":"reviewer","subject":"Review the parser"}` or `{"ref":"FACT_ID","subject":"Received"}`. This mode returns the verified ledger append outcome, including any projection warnings. Inspect the room after a lost response before retrying. Use the regular CLI for scoped work, Git base evidence, pane delivery and assignment transitions.
 
 ### Persistent input to a local agent

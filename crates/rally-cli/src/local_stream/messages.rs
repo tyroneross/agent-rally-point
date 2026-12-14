@@ -6,9 +6,10 @@
 use super::{Frame, valid_actor};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -43,7 +44,9 @@ fn open(dir: &Path) -> Result<(Connection, std::fs::File)> {
           seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,
           sender TEXT NOT NULL, target TEXT NOT NULL, subject TEXT NOT NULL,
           reply TEXT UNIQUE REFERENCES messages(id));
-        CREATE INDEX IF NOT EXISTS by_target ON messages(target,seq);",
+        CREATE INDEX IF NOT EXISTS by_target ON messages(target,seq);
+        CREATE TABLE IF NOT EXISTS consumer_progress(
+          tool TEXT PRIMARY KEY, seq INTEGER NOT NULL);",
     )?;
     wake.unlock()?;
     Ok((db, wake))
@@ -86,31 +89,142 @@ fn send(db: &mut Connection, tool: &str, frame: Frame) -> Result<Value> {
 
 // Drain in bounded pages. Release the read transaction before writing stdout,
 // so a blocked consumer cannot pin the WAL or stall another reader.
-fn page(db: &Connection, tool: &str, cursor: i64) -> Result<Vec<(i64, Value)>> {
+fn page(db: &Connection, tool: &str, cursor: i64, limit: usize) -> Result<Vec<(i64, Value)>> {
     let mut query = db.prepare_cached(
-        "SELECT seq,id,sender,subject,reply FROM messages m
+        "SELECT seq,id,sender,subject,reply,target FROM messages m
       WHERE target=?1 AND seq>?2 AND NOT EXISTS (SELECT 1 FROM messages WHERE reply=m.id)
-      ORDER BY seq LIMIT 64",
+      ORDER BY seq LIMIT ?3",
     )?;
-    let rows = query.query_map(params![tool, cursor], |r| {
-        let seq = r.get::<_, i64>(0)?;
-        let reference = r.get::<_, Option<String>>(4)?;
-        let kind = if reference.is_some() {
-            "receipt"
-        } else {
-            "message"
-        };
-        let item = json!({
-            "seq": seq, "event_id": r.get::<_,String>(1)?,
-            "from": r.get::<_,String>(2)?, "target": tool,
-            "subject": r.get::<_,String>(3)?, "ref": reference, "kind": kind
-        });
-        Ok((seq, item))
-    })?;
+    let rows = query.query_map(params![tool, cursor, limit as i64], event)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-pub(super) fn run(tool: &str, listen: bool, mut cursor: i64) -> Result<()> {
+fn event(r: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, Value)> {
+    let seq = r.get::<_, i64>(0)?;
+    let reference = r.get::<_, Option<String>>(4)?;
+    let kind = if reference.is_some() {
+        "receipt"
+    } else {
+        "message"
+    };
+    let item = json!({
+        "seq": seq, "event_id": r.get::<_,String>(1)?,
+        "from": r.get::<_,String>(2)?, "target": r.get::<_,String>(5)?,
+        "subject": r.get::<_,String>(3)?, "ref": reference, "kind": kind
+    });
+    Ok((seq, item))
+}
+
+pub(super) enum Mode {
+    Send,
+    Listen(i64),
+    Receipts,
+    Consume,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Wait {
+    #[serde(rename = "ref")]
+    id: String,
+    timeout_ms: u32,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ack {
+    ack: String,
+}
+
+fn read_frame<T: serde::de::DeserializeOwned>(input: &mut impl BufRead) -> Result<Option<T>> {
+    let mut line = String::new();
+    if input.by_ref().take(65537).read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
+    if !line.ends_with('\n') || line.len() > 65536 {
+        return Err("incomplete or oversized frame".into());
+    }
+    Ok(Some(serde_json::from_str(&line)?))
+}
+
+// An exact wait never advances the replay cursor, even for an old receipt.
+fn receipt(
+    db: &Connection,
+    tool: &str,
+    w: Wait,
+    watcher: &mut crate::log_watch::LogWatcher,
+) -> Result<Value> {
+    let start = Instant::now();
+    let timeout = Duration::from_millis(w.timeout_ms.into());
+    if !valid_actor(&w.id) || w.timeout_ms > 300_000 {
+        return Ok(
+            json!({"kind":"error","ref":w.id,"error":"invalid id or timeout above 300000 ms"}),
+        );
+    }
+    let Some(peer) = db
+        .query_row(
+            "SELECT target FROM messages WHERE id=?1 AND sender=?2 AND reply IS NULL",
+            params![w.id, tool],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    else {
+        return Ok(json!({"kind":"error","ref":w.id,"error":"unknown outgoing message"}));
+    };
+    let mut query = db.prepare_cached(
+        "SELECT seq,id,sender,subject,reply,target FROM messages
+         WHERE reply=?1 AND target=?2 AND sender=?3",
+    )?;
+    loop {
+        if let Some((_, item)) = query
+            .query_row(params![w.id, tool, peer], event)
+            .optional()?
+        {
+            return Ok(item);
+        }
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Ok(json!({"kind":"timeout","ref":w.id}));
+        }
+        watcher.wait(remaining.min(Duration::from_secs(1)));
+    }
+}
+
+// Only managed consumers compete for this lock. Passive listeners can still
+// observe the inbox. The OS releases the lease on process exit.
+fn consumer(dir: &Path, db: &Connection, tool: &str) -> Result<(std::fs::File, i64)> {
+    let mut opts = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW);
+    let path = dir.join(format!("consumer-{:x}", Sha256::digest(tool)));
+    let lease = opts.create(true).write(true).truncate(false).open(path)?;
+    lease.try_lock()?;
+
+    let seq = db
+        .query_row(
+            "SELECT seq FROM consumer_progress WHERE tool=?1",
+            [tool],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    Ok((lease, seq))
+}
+
+#[cfg(unix)]
+fn disconnected() -> bool {
+    let mut fd = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one initialized pollfd is valid for the duration of this
+    // nonblocking call. No input is read while the consumer is idle.
+    let ready = unsafe { libc::poll(&mut fd, 1, 0) };
+    ready > 0 && fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+}
+
+pub(super) fn run(tool: &str, mode: Mode) -> Result<()> {
     let root = crate::repo_root()?.join(".rally");
     if !root.join("manifest.json").is_file() {
         return Err("run rally init first".into());
@@ -119,19 +233,65 @@ pub(super) fn run(tool: &str, listen: bool, mut cursor: i64) -> Result<()> {
     let (mut db, mut wake) = open(&dir)?;
     let pulse = dir.join("wake");
     let mut out = std::io::stdout().lock();
-    let mut emit = |value: Value| -> Result<()> {
+    let mut emit = |value: &Value| -> Result<()> {
         writeln!(out, "{value}")?;
         out.flush()?;
         Ok(())
     };
-    if listen {
+    if matches!(mode, Mode::Receipts) {
         let mut watcher = crate::log_watch::LogWatcher::new(&dir, &pulse);
-        emit(json!({"ready":true,"tool":tool,"listen":true}))?;
+        let mut input = std::io::stdin().lock();
+        emit(&json!({"ready":true,"tool":tool,"receipts":true}))?;
+        while let Some(w) = read_frame::<Wait>(&mut input)? {
+            emit(&receipt(&db, tool, w, &mut watcher)?)?;
+        }
+        return Ok(());
+    }
+    if !matches!(mode, Mode::Send) {
+        let (_lease, mut cursor) = match mode {
+            Mode::Listen(seq) => (None, seq),
+            Mode::Consume => {
+                let (lease, seq) = consumer(&dir, &db, tool)?;
+                (Some(lease), seq)
+            }
+            _ => unreachable!(),
+        };
+        let managed = matches!(mode, Mode::Consume);
+        let mut watcher = crate::log_watch::LogWatcher::new(&dir, &pulse);
+        let mut input = std::io::stdin().lock();
+        if managed {
+            emit(&json!({"ready":true,"tool":tool,"consume":true,"after":cursor}))?
+        } else {
+            emit(&json!({"ready":true,"tool":tool,"listen":true}))?
+        }
         loop {
-            let rows = page(&db, tool, cursor)?;
-            let full = rows.len() == 64;
+            let limit = if managed { 1 } else { 64 };
+            let rows = page(&db, tool, cursor, limit)?;
+            #[cfg(unix)]
+            if managed && rows.is_empty() && disconnected() {
+                return Ok(());
+            }
+            let full = rows.len() == limit;
             for (seq, item) in rows {
-                emit(item)?;
+                emit(&item)?;
+                if managed {
+                    let Some(ack) = read_frame::<Ack>(&mut input)? else {
+                        return Err("input closed before ack".into());
+                    };
+                    let id = &item["event_id"];
+                    if id.as_str() != Some(ack.ack.as_str()) {
+                        return Err("ack must match the outstanding event".into());
+                    }
+                    wake.lock()?;
+                    let saved = db.execute(
+                        "INSERT INTO consumer_progress(tool,seq) VALUES(?1,?2)
+                         ON CONFLICT(tool) DO UPDATE SET seq=excluded.seq",
+                        params![tool, seq],
+                    );
+                    wake.unlock()?;
+                    saved?;
+                    emit(&json!({"ack":id,"after":seq}))?;
+                }
                 cursor = seq;
             }
             if !full {
@@ -139,18 +299,9 @@ pub(super) fn run(tool: &str, listen: bool, mut cursor: i64) -> Result<()> {
             }
         }
     }
-    emit(json!({"ready":true,"tool":tool,"listen":false}))?;
+    emit(&json!({"ready":true,"tool":tool,"listen":false}))?;
     let mut input = std::io::stdin().lock();
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if input.by_ref().take(65537).read_line(&mut line)? == 0 {
-            return Ok(());
-        }
-        if !line.ends_with('\n') || line.len() > 65536 {
-            return Err("incomplete or oversized frame".into());
-        }
-        let frame = serde_json::from_str(&line)?;
+    while let Some(frame) = read_frame::<Frame>(&mut input)? {
         // SQLite retries writer contention using increasing sleeps. Queue
         // writers in the kernel instead. Never hold the lock across pipe I/O.
         wake.lock()?;
@@ -162,6 +313,7 @@ pub(super) fn run(tool: &str, listen: bool, mut cursor: i64) -> Result<()> {
         if wake.rewind().and_then(|_| wake.write_all(b"1")).is_err() {
             eprintln!("wake failed, receiver will reconcile on its next poll");
         }
-        emit(result)?;
+        emit(&result)?;
     }
+    Ok(())
 }

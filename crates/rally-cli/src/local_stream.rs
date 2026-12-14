@@ -78,7 +78,21 @@ fn submit(
 }
 
 pub(super) fn run(args: &[String]) -> Result<()> {
-    const HELP: &str = "rally local-stream --tool ID [--messages | --listen [--after SEQ]]\nDirect messages require an id and a target or ref. Without flags, writes verified assignment facts. Requires rally daemon start. Wait for ready, then send one JSON line with subject and either target or ref. Check committed before proceeding. A lost reply is ambiguous. Inspect the room before retrying.";
+    const HELP: &str = r#"rally local-stream --tool ID [MODE]
+Wait for ready, then use one JSON object per line.
+
+  --messages  Send {"id":"m1","target":"peer","subject":"Review"}
+              Reply with {"id":"r1","ref":"m1","subject":"Received"}
+  --listen [--after SEQ]  Stream addressed events after SEQ (default 0).
+  --consume   Process one event at a time. Send {"ack":"EVENT_ID"} after
+              handling it. Wait for the saved checkpoint before stopping.
+  --receipts  Send {"ref":"m1","timeout_ms":1000} to wait for one reply.
+              Requests run in order. Use 0 for a lookup, up to 300000 ms.
+              A timeout leaves the message pending.
+
+Without MODE, start the Rally daemon first. Send tracked handoffs with
+subject and target, or receipts with subject and ref. Check committed.
+Inspect the room before retrying a tracked write if its response was lost."#;
     if matches!(args,[flag] if flag=="--help" || flag=="-h") {
         println!("{HELP}");
         return Ok(());
@@ -90,11 +104,13 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         return Err(RallyError::Usage(HELP.into()));
     }
     if !rest.is_empty() {
-        let (listen, cursor) = match rest {
-            [mode] if mode == "--messages" => (false, 0),
-            [mode] if mode == "--listen" => (true, 0),
-            [mode, after, n] if mode == "--listen" && after == "--after" => (
-                true,
+        use messages::Mode;
+        let mode = match rest {
+            [mode] if mode == "--messages" => Mode::Send,
+            [mode] if mode == "--listen" => Mode::Listen(0),
+            [mode] if mode == "--receipts" => Mode::Receipts,
+            [mode] if mode == "--consume" => Mode::Consume,
+            [mode, after, n] if mode == "--listen" && after == "--after" => Mode::Listen(
                 n.parse::<i64>()
                     .ok()
                     .filter(|n| *n >= 0)
@@ -102,7 +118,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             ),
             _ => return Err(RallyError::Usage(HELP.into())),
         };
-        return messages::run(tool, listen, cursor).map_err(|e| RallyError::Message(e.to_string()));
+        return messages::run(tool, mode).map_err(|e| RallyError::Message(e.to_string()));
     }
     let room = RoomStore::open()?;
     if !matches!(room, RoomStore::Routed(_)) {

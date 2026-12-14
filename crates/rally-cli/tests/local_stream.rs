@@ -132,3 +132,100 @@ fn direct_messages_replay_in_sequence_and_reject_conflicting_retries() {
     assert_eq!(listen("a", "0")["ref"], "m1");
     assert_eq!(listen("b", "0")["event_id"], "m2");
 }
+
+#[test]
+fn exact_wait_and_consumer_restart_do_not_confuse_old_receipts() {
+    use std::io::{BufRead, BufReader};
+    let room = ChannelSandbox::spawn();
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rally"));
+        cmd.current_dir(room.cwd())
+            .env("HOME", room.home())
+            .env_remove("PWD")
+            .env("RALLY_HOOKS", "off");
+        cmd
+    };
+    assert!(command().arg("init").output().unwrap().status.success());
+    let stream = |tool: &str, mode: &str, frames: Vec<Value>| {
+        let mut p = command()
+            .args(["local-stream", "--tool", tool, mode])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = p.stdin.take().unwrap();
+        for frame in frames {
+            writeln!(stdin, "{frame}").unwrap();
+        }
+        drop(stdin);
+        let out = p.wait_with_output().unwrap();
+        let rows = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect::<Vec<_>>();
+        (out.status.success(), rows)
+    };
+    let reply = |id: &str, parent: &str| json!({"id":id,"ref":parent,"subject":"received"});
+    assert!(
+        stream(
+            "a",
+            "--messages",
+            vec![
+                json!({"id":"old","target":"b","subject":"first"}),
+                json!({"id":"new","target":"b","subject":"second"})
+            ]
+        )
+        .0
+    );
+    assert!(stream("b", "--messages", vec![reply("r1", "old")]).0);
+    let wait = json!({"ref":"new","timeout_ms":20});
+    let (ok, rows) = stream(
+        "a",
+        "--receipts",
+        vec![wait.clone(), json!({"ref":"old","timeout_ms":0})],
+    );
+    assert!(ok);
+    assert_eq!(rows[1], json!({"ref":"new","kind":"timeout"}));
+    assert_eq!(rows[2]["event_id"], "r1");
+    let (ok, denied) = stream("c", "--receipts", vec![wait.clone()]);
+    assert!(ok);
+    assert_eq!(denied[1]["kind"], "error");
+    assert!(stream("b", "--messages", vec![reply("r2", "new")]).0);
+    let (ok, rows) = stream(
+        "a",
+        "--receipts",
+        vec![json!({"ref":"new","timeout_ms":300001}), wait],
+    );
+    assert!(ok);
+    assert_eq!(rows[1]["kind"], "error");
+    assert_eq!(rows[2]["event_id"], "r2");
+    assert_eq!(rows[2]["ref"], "new");
+
+    // Exact waits leave general consumption untouched. A crash before ack
+    // must release ownership and replay the outstanding item.
+    let mut live = command()
+        .args(["local-stream", "--tool", "a", "--consume"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(live.stdout.take().unwrap()).lines();
+    assert!(lines.next().unwrap().unwrap().contains("ready"));
+    assert!(lines.next().unwrap().unwrap().contains("r1"));
+    assert!(!stream("a", "--consume", vec![]).0);
+    live.kill().unwrap();
+    live.wait().unwrap();
+    let (ok, rows) = stream("a", "--consume", vec![json!({"ack":"r2"})]);
+    assert!(!ok);
+    assert_eq!(rows[1]["event_id"], "r1");
+    let (ok, rows) = stream("a", "--consume", vec![json!({"ack":"r1"})]);
+    assert!(!ok); // EOF with r2 outstanding
+    assert_eq!(rows[1]["event_id"], "r1");
+    assert_eq!(rows[2]["after"], rows[1]["seq"]);
+    assert_eq!(rows[3]["event_id"], "r2");
+    let (ok, restart) = stream("a", "--consume", vec![]);
+    assert!(!ok);
+    assert_eq!(restart[0]["after"], rows[1]["seq"]);
+    assert_eq!(restart[1]["event_id"], "r2");
+}
