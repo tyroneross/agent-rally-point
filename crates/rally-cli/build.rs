@@ -3,7 +3,9 @@
 
 //! Build script for rally-cli.
 //!
-//! Emits `RALLY_BUILD_ID` = `<CARGO_PKG_VERSION>+<git-short-hash>[-dirty]`.
+//! Emits `RALLY_BUILD_ID` =
+//! `<CARGO_PKG_VERSION>+<git-short-hash>[-dirty.<fingerprint>][.debug]`, so
+//! builds of different source or profile never share an id.
 //! Falls back to `<version>+nogit` when git is unavailable or the working
 //! tree is not a git repo. Never panics — a degraded stamp is still useful.
 //!
@@ -74,10 +76,21 @@ fn main() {
             println!("cargo:rerun-if-changed={}", never.display());
         }
     }
+    // Two builds of different uncommitted source used to share one
+    // `+<hash>-dirty` id. The fingerprint separates them, and the same
+    // source always yields the same id on any machine.
     let dirty_suffix = if hash != "nogit" && has_relevant_dirty_state() {
-        "-dirty"
+        format!(
+            "-dirty.{}",
+            dirty_fingerprint().unwrap_or_else(|| "unknown".to_string())
+        )
     } else {
-        ""
+        String::new()
+    };
+    // A debug and a release build of one commit are different binaries.
+    let debug_suffix = match std::env::var("PROFILE").as_deref() {
+        Ok("release") => "",
+        _ => ".debug",
     };
 
     let profile = if std::env::var_os("CARGO_FEATURE_EASY_TERMINAL").is_some() {
@@ -85,7 +98,7 @@ fn main() {
     } else {
         "-plain"
     };
-    let build_id = format!("{version}{profile}+{hash}{dirty_suffix}");
+    let build_id = format!("{version}{profile}+{hash}{dirty_suffix}{debug_suffix}");
     println!("cargo:rustc-env=RALLY_BUILD_ID={build_id}");
 }
 
@@ -122,35 +135,85 @@ fn unquote(p: &str) -> &str {
 fn git_watch_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
 
-    if let Some(p) = git_path("HEAD") {
-        paths.push(p);
-    }
-    if let Some(p) = git_path("packed-refs") {
-        paths.push(p);
-    }
-    if let Some(p) = git_path("index") {
-        paths.push(p);
+    // `logs/HEAD` gains a line on every move of HEAD, including an amend or a
+    // soft reset that rewrites only a branch ref.
+    for name in ["HEAD", "packed-refs", "index", "logs/HEAD"] {
+        if let Some(p) = git_path(name) {
+            paths.push(p);
+        }
     }
     if let (Some(common_dir), Some(target)) = (git_common_dir(), symbolic_head_target()) {
         paths.push(common_dir.join(target));
     }
 
+    // Cargo reruns this script on every build while a watched path is
+    // missing, for example a branch ref that lives only in `packed-refs`.
+    paths.retain(|p| p.exists());
     paths
 }
 
-/// Existing build inputs under the repository root, from the same list that
-/// decides whether an untracked file counts as dirty. Cargo watches a
-/// directory recursively. Missing entries are skipped, since a path that never
-/// exists would rerun this script on every build.
+/// Existing paths under the repository root whose change can alter the build
+/// id. Cargo watches a directory recursively. Missing entries are skipped,
+/// since a path that never exists would rerun this script on every build. A
+/// build input created later at a new top-level path is picked up at the next
+/// commit or source edit.
 fn build_input_watch_paths() -> Vec<PathBuf> {
     let Some(root) = run_git_trimmed(["rev-parse", "--show-toplevel"]).map(PathBuf::from) else {
         return Vec::new();
     };
-    UNTRACKED_BUILD_INPUT_PREFIXES
-        .iter()
-        .map(|entry| root.join(entry.trim_end_matches('/')))
-        .filter(|path| path.exists())
-        .collect()
+    // Every tracked top-level entry counts toward `-dirty` unless it sits
+    // under a Rally-runtime prefix, so watch the same set. That covers docs
+    // compiled in with `include_str!` and the shipped plugin manifests.
+    let tracked = Command::new("git")
+        .current_dir(&root)
+        .args(["ls-tree", "--name-only", "HEAD"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
+    let mut names: Vec<String> = tracked
+        .lines()
+        .map(|line| unquote(line).to_string())
+        .filter(|name| {
+            !DIRTY_EXCLUDED_PREFIXES
+                .iter()
+                .any(|prefix| prefix.trim_end_matches('/') == name)
+        })
+        .collect();
+    names.extend(
+        UNTRACKED_BUILD_INPUT_PREFIXES
+            .iter()
+            .map(|entry| entry.trim_end_matches('/').to_string()),
+    );
+    names.sort();
+    names.dedup();
+    let mut paths = Vec::new();
+    for name in names {
+        // Host folders such as `.claude/` also hold untracked agent worktrees
+        // and their build output. Watch only their tracked files, so a scan
+        // stays small and unrelated runtime files never trigger a rerun.
+        if name.starts_with('.') && root.join(&name).is_dir() {
+            let listed = Command::new("git")
+                .current_dir(&root)
+                .args(["ls-files", "-z", "--", &name])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| out.stdout)
+                .unwrap_or_default();
+            paths.extend(
+                listed
+                    .split(|b| *b == 0)
+                    .filter(|p| !p.is_empty())
+                    .map(|p| root.join(String::from_utf8_lossy(p).as_ref())),
+            );
+        } else {
+            paths.push(root.join(name));
+        }
+    }
+    paths.retain(|path| path.exists());
+    paths
 }
 
 /// `git rev-parse --git-path <arg>` — resolves to the correct absolute path
@@ -185,6 +248,60 @@ fn has_relevant_dirty_state() -> bool {
         return false;
     };
     porcelain.lines().any(is_build_relevant_status_line)
+}
+
+/// Eight hex digits naming the uncommitted state that `-dirty` reports: the
+/// tracked diff against HEAD outside the Rally-runtime prefixes, plus the path
+/// and content hash of each untracked build input. Hashing goes through
+/// `git hash-object --stdin`, which writes nothing to the object store.
+fn dirty_fingerprint() -> Option<String> {
+    use std::io::Write;
+    let root = run_git_trimmed(["rev-parse", "--show-toplevel"])?;
+    let bytes = |args: &[String]| -> Option<Vec<u8>> {
+        let out = Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .ok()?;
+        out.status.success().then_some(out.stdout)
+    };
+    let mut diff: Vec<String> = ["diff", "HEAD", "--binary", "--", "."]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    for prefix in DIRTY_EXCLUDED_PREFIXES {
+        diff.push(format!(":(exclude){}", prefix.trim_end_matches('/')));
+    }
+    let mut state = bytes(&diff)?;
+    let mut others: Vec<String> = ["ls-files", "--others", "--exclude-standard", "-z", "--"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    others.extend(
+        UNTRACKED_BUILD_INPUT_PREFIXES
+            .iter()
+            .map(|p| p.trim_end_matches('/').to_string()),
+    );
+    for path in bytes(&others)?.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+        let name = String::from_utf8_lossy(path).to_string();
+        let hash = bytes(&["hash-object".to_string(), "--".to_string(), name])?;
+        state.extend_from_slice(path);
+        state.push(0);
+        state.extend_from_slice(&hash);
+    }
+    let mut child = Command::new("git")
+        .current_dir(&root)
+        .args(["hash-object", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+    child.stdin.take()?.write_all(&state).ok()?;
+    let out = child.wait_with_output().ok()?;
+    let hex = String::from_utf8(out.stdout).ok()?;
+    out.status
+        .success()
+        .then(|| hex.trim().chars().take(8).collect())
 }
 
 /// `git status --porcelain` lines look like `XY path` or, for renames,
