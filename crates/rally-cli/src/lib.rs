@@ -132,6 +132,7 @@ mod daemon_autostart;
 mod daemon_client;
 mod dag;
 mod decay;
+mod decision_audit;
 mod discovery;
 mod doctor;
 mod error;
@@ -23928,6 +23929,19 @@ fn command_kind_read(args: KindReadArgs, kind: KindRead) -> Result<Output> {
         let body = envelope_value("claims", SCHEMA_CLAIMS, json!({"claims": {"rows": rows}}))?;
         return Ok(Output::new(args.json, text, body));
     }
+    if matches!(kind, KindRead::Decisions) && (args.agent_made || args.unreviewed) {
+        // The audit reads the whole ledger: `current_decisions` is a recency
+        // view and may drop an old decision that was never reviewed.
+        let rows = decision_audit::agent_decisions(&room.facts()?, args.unreviewed);
+        let text = decision_audit::text(&rows);
+        let unreviewed = rows.iter().filter(|r| r.review.is_none()).count();
+        let body = envelope_value(
+            "decisions",
+            SCHEMA_DECISIONS,
+            json!({"decisions": {"view": "agent-made", "unreviewed": unreviewed, "rows": rows}}),
+        )?;
+        return Ok(Output::new(args.json, text, body));
+    }
     let (name, schema, rows) = match kind {
         KindRead::Risks => ("risks", SCHEMA_RISKS, snapshot.current_risks),
         KindRead::Decisions => ("decisions", SCHEMA_DECISIONS, snapshot.current_decisions),
@@ -24607,6 +24621,7 @@ fn help_text() -> String {
         "  rally claims [--json]      # retained claims, unexpired first; expired marked",
         "  rally risks [--json]       # active coordination risks",
         "  rally decisions [--json]   # current decisions",
+        "  rally decisions --agent-made [--unreviewed] [--json]  # audit: decisions an agent made without asking, with the user's review",
         "  rally artifacts [--json]   # recent artifacts",
         "",
         "  rally lead show|handoff|assign|relinquish [--json]  # lead title; the seat gates room-wide claims, the room freeze, and its own transfer",

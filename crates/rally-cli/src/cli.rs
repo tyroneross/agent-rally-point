@@ -940,6 +940,12 @@ pub(crate) struct CheckCiArgs {
 #[derive(Clone, Debug)]
 pub(crate) struct KindReadArgs {
     pub(crate) json: bool,
+    /// `rally decisions --agent-made`: the audit view of decisions an agent
+    /// took without asking the user. Always false for the other projections.
+    pub(crate) agent_made: bool,
+    /// `rally decisions --unreviewed`: only agent-made decisions that have no
+    /// user review yet. Implies `agent_made`.
+    pub(crate) unreviewed: bool,
 }
 
 /// Rank-11: `rally mission` args.
@@ -1328,9 +1334,9 @@ fn cli_parser() -> OptionParser<CliCommand> {
         .descr("Read-only: active coordination risks (room.current_risks).")
         .command("risks")
         .map(CliCommand::Risks);
-    let decisions = kind_read_parser()
+    let decisions = decisions_parser()
         .to_options()
-        .descr("Read-only: current decisions (room.current_decisions).")
+        .descr("Read-only: current decisions (room.current_decisions). --agent-made audits decisions agents took without asking.")
         .command("decisions")
         .map(CliCommand::Decisions);
     let artifacts = kind_read_parser()
@@ -2898,7 +2904,28 @@ fn board_parser() -> impl Parser<BoardArgs> {
 
 fn kind_read_parser() -> impl Parser<KindReadArgs> {
     let json = json_flag();
-    construct!(KindReadArgs { json })
+    let agent_made = bpaf::pure(false);
+    let unreviewed = bpaf::pure(false);
+    construct!(KindReadArgs {
+        json,
+        agent_made,
+        unreviewed
+    })
+}
+
+fn decisions_parser() -> impl Parser<KindReadArgs> {
+    let json = json_flag();
+    let agent_made = long("agent-made")
+        .help("List decisions an agent made on its own (status agent-decided), each with the user's review")
+        .switch();
+    let unreviewed = long("unreviewed")
+        .help("List only agent-made decisions that have no user review yet")
+        .switch();
+    construct!(KindReadArgs {
+        json,
+        agent_made,
+        unreviewed
+    })
 }
 
 fn route_findings_parser() -> impl Parser<RouteFindingsArgs> {

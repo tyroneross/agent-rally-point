@@ -296,6 +296,37 @@ rally say decision --tool <you> --subject "Rally is primary" --status binding --
 rally say risk --tool <you> --subject "managed session unavailable" --severity medium --json
 ```
 
+### Decisions you make without asking
+
+Sometimes you choose for the user so work keeps moving: a design, a scope cut,
+a tradeoff or a default they would normally be asked about. Record each one,
+on any host, at the moment you make it:
+
+```bash
+rally say decision --tool <you> --status agent-decided \
+  --subject "Store the cache in SQLite" \
+  --summary "Chose SQLite over JSON files and Redis. Reversible until the first release." \
+  --evidence "docs/plan.md#cache" --json
+```
+
+Name what you chose, the options you passed over, why, and how to undo it. Do
+not record routine implementation detail. Never use this status for a choice
+the user made: quote their words and use `binding` or another status.
+
+The user reviews later. Their answer is a separate fact that points at yours:
+
+```bash
+rally decisions --agent-made --unreviewed        # the review queue
+rally say decision --tool <you> --ref <decision-id> --status user-confirmed \
+  --subject "Confirmed: SQLite cache" --evidence 'user: "fine, keep it"' --json
+```
+
+Use `user-confirmed`, `user-overturned` or `user-amended`, and put the user's
+own words in `--evidence`. Record a review only when the user gave one. An
+overturned decision still needs its work undone; say so in the room.
+`rally decisions --agent-made --json` returns every agent-made decision with
+its `review_state` and the review fact.
+
 ### Withdrawing a fact you should not have posted
 
 ```bash
