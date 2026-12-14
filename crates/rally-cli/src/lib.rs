@@ -268,6 +268,44 @@ thread_local! {
     static WATCHDOG_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
     static PENDING_APPEND_OUTCOMES: RefCell<Vec<store::AppendOutcome>> = const { RefCell::new(Vec::new()) };
     static PENDING_APPEND_ISSUES: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
+    /// Host-supplied session id (Claude Code `session_id`, Cursor
+    /// `conversation_id`, ...) for the hook transaction running on this
+    /// thread. See [`HostSessionScope`].
+    static HOOK_HOST_SESSION: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Binds the host envelope's session id as this thread's parent lease for the
+/// duration of one hook transaction, restoring the previous value on drop.
+///
+/// Why: the hook names the claim `claude_code:<host-session>` from the
+/// envelope, but `from_session_id` used to come from env-only signals (the
+/// observer pid, `TERM_SESSION_ID`, ...). A CLI call from the same agent
+/// exports `RALLY_SESSION_ID=<host-session>` and therefore resolves
+/// `sess:parent:<host-session>#live`, which never equalled the hook's
+/// `sess:proc:...` lease: the agent could not release claims its own hook
+/// took. Treating the envelope id as the parent lease puts hook and CLI on one
+/// identity. It never overrides an exported `RALLY_SESSION_ID` (or any other
+/// managed/parent signal), so a launcher-assigned lease still wins.
+pub(crate) struct HostSessionScope {
+    previous: Option<String>,
+}
+
+impl HostSessionScope {
+    pub(crate) fn bind(host_session: Option<&str>) -> Self {
+        let value = host_session
+            .map(str::trim)
+            .filter(|raw| !raw.is_empty())
+            .map(str::to_string);
+        let previous = HOOK_HOST_SESSION.with(|cell| cell.replace(value));
+        Self { previous }
+    }
+}
+
+impl Drop for HostSessionScope {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        HOOK_HOST_SESSION.with(|cell| *cell.borrow_mut() = previous);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -7219,6 +7257,16 @@ fn command_version(args: VersionArgs) -> Result<Output> {
 /// registry-backed lease exists.
 fn current_protocol_session(tool: Option<&str>) -> session_identity::ProtocolSessionIdentity {
     let mut inputs = session_identity::EndpointInputs::from_env();
+    // A hook transaction carries the host's own session id. Use it as the
+    // parent lease unless the environment already supplied one, so the hook's
+    // claims carry the same lease as `RALLY_SESSION_ID=<host-session> rally ...`
+    // from that agent. See `HostSessionScope`.
+    if inputs.managed_session_id.is_none()
+        && inputs.parent_session_id.is_none()
+        && let Some(host_session) = HOOK_HOST_SESSION.with(|cell| cell.borrow().clone())
+    {
+        inputs.parent_session_id = Some(host_session);
+    }
     // In hook/non-interactive invocations the short-lived `rally` child pid is
     // not a stable session endpoint. The host-supplied observer pid identifies
     // the long-lived agent process and therefore keeps presence, claims, and

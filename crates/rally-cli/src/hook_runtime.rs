@@ -1992,6 +1992,17 @@ pub(crate) fn run_before_write(req: HookRequest) -> Value {
     );
     let tool = remap_claude_tool_to_cursor(&identity.tool, &req.stdin);
     let session = identity.session;
+    // The claim, heartbeat and lease renewal below stamp `from_session_id`.
+    // Bind the host's session id (the same id `tool` was named from) as the
+    // parent lease so a CLI call exporting `RALLY_SESSION_ID=<that id>` owns
+    // what this hook claims. Env fallbacks (`term-`, `ppid-`) are NOT bound:
+    // they are not ids the agent can export to match.
+    let _host_session = crate::HostSessionScope::bind(
+        req.session_arg
+            .as_deref()
+            .filter(|raw| !raw.trim().is_empty())
+            .or(Some(classification.session.as_str())),
+    );
 
     let paths = if unscoped {
         Vec::new()

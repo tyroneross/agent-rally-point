@@ -282,7 +282,12 @@ worker; otherwise the hook derives a stable id from host session metadata.
 Every concurrently working agent that posts Rally facts needs its own id.
 `--tool` identifies the actor peers can address. The session lease identifies
 which running instance holds a claim or wrote a receipt. CLI calls from a
-long-lived parent should reuse its `RALLY_SESSION_ID`.
+long-lived parent should reuse its `RALLY_SESSION_ID`. When `RALLY_SESSION_ID`
+is not exported, the hooks use the host envelope's session id (Claude Code
+`session_id`, Cursor `conversation_id`) as the parent lease, so their claims
+carry `sess:parent:<host-session>#live`. To release or check those claims from
+the CLI, export `RALLY_SESSION_ID=<host-session>` (the id after
+`claude_code:` in the hook's tool label).
 
 **Status model.** The hook uses Rally's typed agent-state surface rather than a
 host-specific side channel. Each working agent posts `rally status post` as it

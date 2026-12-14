@@ -1809,6 +1809,18 @@ try {
 ' ; } 2>/dev/null)"
   fi
 fi
+# The host's own session id names this agent's tool (`claude_code:<id>`). Make
+# it the parent lease for every rally call below unless the launcher already
+# exported one, so the claims, presence and before-complete checks this hook
+# writes carry `sess:parent:<id>#live` -- the same lease the agent gets from
+# `RALLY_SESSION_ID=<id> rally ...`. Without this they carried the observer
+# pid's lease and the agent could not release its own hook claims. Env
+# fallbacks below (term-, tmux-, tty-, ppid-) are not exported: they are not
+# ids the agent can reproduce. The native binary applies the same rule.
+if [ -n "$session" ] && [ -z "${RALLY_SESSION_ID:-}" ]; then
+  RALLY_SESSION_ID="$session"
+  export RALLY_SESSION_ID
+fi
 if [ -z "$session" ]; then
   if [ -n "${RALLY_SESSION_ID:-}" ]; then
     session="$RALLY_SESSION_ID"
