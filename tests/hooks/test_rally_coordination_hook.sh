@@ -1830,7 +1830,14 @@ if [ "$?" = "0" ]; then ok "$T"; else bad "$T" "watchdog did not bound runtime";
 # ----------------------------------------------------------------------
 T="SessionStart in rally repo → exit 0 + JSON output"
 (
-  cd "$REPO_ROOT"
+  # A linked checkout shares the operator's room and may have hooks disabled.
+  # Exercise the enabled path in its own Git root without entering that room.
+  repo="$tmpdir/session-start-enabled"
+  git init -q "$repo" || exit 1
+  cd "$repo" || exit 1
+  mkdir -p .rally || exit 1
+  cp "$REPO_ROOT/.rally/manifest.json" .rally/manifest.json || exit 1
+  export RALLY_HOOKS=on
   out=$("$HOOK" start claude_code </dev/null 2>/dev/null)
   rc=$?
   # Output is either {} or a JSON object with hookSpecificOutput / systemMessage.
