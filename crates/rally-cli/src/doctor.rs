@@ -3266,7 +3266,8 @@ pub(crate) fn run_prune_rooms(apply: bool) -> Result<PruneRoomsReport> {
 
 /// The build stamp `build.rs` embeds as `RALLY_BUILD_ID`, split into its parts.
 ///
-/// Format is `<version>+<git-short-hash>[-dirty]`, or `<version>+nogit` when
+/// Format is `<version>+<git-short-hash>[-dirty[.<fingerprint>]][.debug]`, or
+/// `<version>+nogit[.debug]` when
 /// the build had no git available. `nogit` is parsed as "no commit" rather than
 /// a commit literally named `nogit`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -3291,9 +3292,12 @@ pub(crate) fn parse_build_id(build_id: &str) -> ParsedBuildId {
             dirty: false,
         };
     };
-    let (hash, dirty) = match rest.strip_suffix("-dirty") {
-        Some(h) => (h, true),
-        None => (rest, false),
+    // `[-dirty[.<fingerprint>]][.debug]` follows the hash. Older stamps end in
+    // a bare `-dirty`.
+    let rest = rest.strip_suffix(".debug").unwrap_or(rest);
+    let (hash, dirty) = match rest.split_once("-dirty") {
+        Some((h, tail)) if tail.is_empty() || tail.starts_with('.') => (h, true),
+        _ => (rest, false),
     };
     let commit = if hash.is_empty() || hash == "nogit" {
         None
@@ -3652,6 +3656,19 @@ mod binary_skew_tests {
                 dirty: true,
             }
         );
+        // A fingerprinted or debug stamp still names its parent commit.
+        for stamp in [
+            "0.1.7+0448c33-dirty.5a2a69d7",
+            "0.1.7+0448c33-dirty.5a2a69d7.debug",
+        ] {
+            let parsed = parse_build_id(stamp);
+            assert_eq!(parsed.commit.as_deref(), Some("0448c33"), "{stamp}");
+            assert!(parsed.dirty, "{stamp}");
+        }
+        let debug = parse_build_id("0.1.7+0448c33.debug");
+        assert_eq!(debug.commit.as_deref(), Some("0448c33"));
+        assert!(!debug.dirty);
+        assert_eq!(parse_build_id("0.1.7+nogit.debug").commit, None);
         // `nogit` is build.rs's "git was unavailable" sentinel, not a commit.
         assert_eq!(parse_build_id("0.1.7+nogit").commit, None);
         // An unrecognised stamp must not invent a commit to compare.
