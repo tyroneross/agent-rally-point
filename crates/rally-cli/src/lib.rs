@@ -159,6 +159,7 @@ mod hooks_config;
 mod init;
 mod liveness;
 mod log_watch;
+mod models;
 mod next;
 mod obligations;
 mod observed_liveness;
@@ -9746,6 +9747,7 @@ fn command_run(args: RunArgs) -> Result<Output> {
         backend_raw,
         session_id,
         tool,
+        model,
         task,
         resources,
         bins,
@@ -9762,6 +9764,36 @@ fn command_run(args: RunArgs) -> Result<Output> {
     }
     let task_scoped = task.is_some();
     let resources = canonical_admission_resources(resources)?;
+
+    let repo = repo_root()?;
+    let agent_spec = AgentSpec::from_name(&agent)?
+        .with_command_json(command_json.as_deref())?
+        .with_model(model)?;
+    if !matches!(
+        agent_spec.agent.as_str(),
+        "codex" | "claude" | "gemini" | "opencode" | "antigravity" | "ollama"
+    ) && command_json.is_none()
+    {
+        return Err(RallyError::Usage(
+            "custom hosts require --command-json with their executable and arguments".into(),
+        ));
+    }
+    if task.is_some() && command_json.is_some() {
+        return Err(RallyError::Usage(
+            "--command-json uses an interactive host; --task requires a declared task adapter"
+                .into(),
+        ));
+    }
+    if task.is_some() {
+        // Validate agent support before reserving a durable session or
+        // provisioning a worktree. Rendering again after reservation is cheap;
+        // this early check prevents a rejected task mode from leaking state.
+        let result_path = managed_task_result_path(&repo, "validation");
+        agent_spec.task_command_line(&result_path)?;
+    }
+    if !dry_run {
+        agent_spec.preflight(task_scoped)?;
+    }
 
     // Backend resolution for the ptyd pane-ownership flip:
     //   * `--backend auto`: prefer Ptyd iff the RALLY-OWNED socket is LIVE
@@ -9808,30 +9840,6 @@ fn command_run(args: RunArgs) -> Result<Output> {
     };
 
     let backend_name = backend.as_str().to_string();
-    let repo = repo_root()?;
-    let agent_spec = AgentSpec::from_name(&agent)?.with_command_json(command_json.as_deref())?;
-    if !matches!(
-        agent_spec.agent.as_str(),
-        "codex" | "claude" | "gemini" | "opencode" | "antigravity"
-    ) && command_json.is_none()
-    {
-        return Err(RallyError::Usage(
-            "custom hosts require --command-json with their executable and arguments".into(),
-        ));
-    }
-    if task.is_some() && command_json.is_some() {
-        return Err(RallyError::Usage(
-            "--command-json uses an interactive host; --task requires a declared task adapter"
-                .into(),
-        ));
-    }
-    if task.is_some() {
-        // Validate agent support before reserving a durable session or
-        // provisioning a worktree. Rendering again after reservation is cheap;
-        // this early check prevents a rejected task mode from leaking state.
-        let result_path = managed_task_result_path(&repo, "validation");
-        agent_spec.task_command_line(&result_path)?;
-    }
     // Plan F functional core (Chunk 3): the herdr self-host guard was
     // removed; tmux/cmux do not share Easy Terminal's daemon socket so
     // the reentrancy risk it guarded against no longer exists.
@@ -9848,70 +9856,71 @@ fn command_run(args: RunArgs) -> Result<Output> {
     } else {
         caller_checkout_root()?
     };
-    let room = RoomStore::open()?;
-    let reservation = if dry_run {
-        let active_sessions = active_session_records(&room)?;
+    if dry_run {
+        // Opening RoomStore can create locks and reconcile indexes. The plan
+        // only needs the canonical session history for advisory numbering.
+        let active_sessions = store::read_only_closeout_snapshot(&repo)?
+            .map(|(facts, _)| active_session_records_from_facts(facts))
+            .unwrap_or_default();
         let identity =
             numbered_session_identity(&agent_spec, name, session_id, tool, &active_sessions)?;
-        ReservedSession {
-            fact: None,
-            session: ManagedSession {
-                session_id: identity.session_id.clone(),
-                name: identity.name.clone(),
-                agent: agent_spec.agent.to_string(),
-                tool: identity.tool.clone(),
-                backend: backend_name.clone(),
-                task_scoped,
-                task_id: task_scoped.then(|| format!("task-dry-run-{}", identity.session_id)),
-                admission_resources: resources.clone(),
-                admission_claim_id: None,
-                cwd: launch_cwd.clone(),
-                target: backend_target(backend, &identity.session_id),
-                worktree_path: None,
-                branch: None,
-                daemon_registered: false,
-                daemon_pane: None,
-                daemon_socket: None,
-                ..ManagedSession::default()
-            }
-            .with_adapter(backend),
+        let mut session = ManagedSession {
+            session_id: identity.session_id.clone(),
+            name: identity.name,
+            agent: agent_spec.agent.clone(),
+            tool: identity.tool,
+            backend: backend_name,
+            model: models::ModelEvidence::launch(&agent_spec, task_scoped),
+            task_scoped,
+            task_id: task_scoped.then(|| format!("task-dry-run-{}", identity.session_id)),
+            admission_resources: resources.clone(),
+            cwd: launch_cwd,
+            target: backend_target(backend, &identity.session_id),
+            ..ManagedSession::default()
         }
-    } else {
-        reserve_numbered_session(
-            &room,
-            &agent_spec,
-            SessionReservationInput {
-                requested_name: name,
-                requested_session_id: session_id,
-                requested_tool: tool,
-                task_scoped,
-                backend,
-                backend_name: &backend_name,
-                repo: &repo,
-                cwd: &launch_cwd,
-            },
-        )?
-    };
+        .with_adapter(backend);
+        if isolate_worktree {
+            session.cwd = run_worktree::planned_worktree_path(&repo, &session.session_id);
+            session.worktree_path = Some(session.cwd.clone());
+            session.branch = Some(run_worktree::planned_branch_name(&session.session_id));
+        }
+        let command = managed_agent_command(&agent_spec, &session)?;
+        let start = BackendRunner::new(backend, bins).start_commands(
+            &session.target,
+            &session.cwd,
+            &command,
+            &session.name,
+        )?;
+        let admission = (!resources.is_empty()).then_some(SessionAdmission {
+            state: "planned".to_string(),
+            resources,
+            claim_id: None,
+        });
+        return run_output(json, "dry-run", session, start, admission, None);
+    }
+    let room = RoomStore::open()?;
+    let reservation = reserve_numbered_session(
+        &room,
+        &agent_spec,
+        SessionReservationInput {
+            requested_name: name,
+            requested_session_id: session_id,
+            requested_tool: tool,
+            task_scoped,
+            backend,
+            backend_name: &backend_name,
+            repo: &repo,
+            cwd: &launch_cwd,
+        },
+    )?;
     let mut session = reservation.session;
-
-    let admission_acquisition = if dry_run {
-        (!resources.is_empty()).then(|| SessionAdmissionAcquisition {
-            admission: SessionAdmission {
-                state: "planned".to_string(),
-                resources: resources.clone(),
-                claim_id: None,
-            },
-            created: false,
-        })
-    } else {
-        match acquire_session_admission(&room, &session, resources) {
-            Ok(admission) => admission,
-            Err(error) => {
-                if let Some(fact) = &reservation.fact {
-                    let _ = append_stopped_session_record(&room, &session, fact);
-                }
-                return Err(error);
+    let admission_acquisition = match acquire_session_admission(&room, &session, resources) {
+        Ok(admission) => admission,
+        Err(error) => {
+            if let Some(fact) = &reservation.fact {
+                let _ = append_stopped_session_record(&room, &session, fact);
             }
+            return Err(error);
         }
     };
     let mut admission_rollback = admission_acquisition.as_ref().and_then(|acquisition| {
@@ -9935,7 +9944,7 @@ fn command_run(args: RunArgs) -> Result<Output> {
     {
         session.admission_resources = admission.resources.clone();
         session.admission_claim_id = admission.claim_id.clone();
-        if !dry_run && let Some(fact) = &reservation.fact {
+        if let Some(fact) = &reservation.fact {
             room.append_fact(&session_fact(
                 &session,
                 "active",
@@ -9946,60 +9955,42 @@ fn command_run(args: RunArgs) -> Result<Output> {
     }
     let admission = admission_acquisition.map(|acquisition| acquisition.admission);
 
-    // Provision the per-agent worktree (default-on).  Under dry-run we
-    // advertise the planned path/branch in the envelope but never touch
-    // the filesystem.
     let mut provisioned_path: Option<PathBuf> = None;
     if isolate_worktree {
-        if dry_run {
-            session.worktree_path = Some(run_worktree::planned_worktree_path(
-                &repo,
-                &session.session_id,
-            ));
-            session.branch = Some(run_worktree::planned_branch_name(&session.session_id));
-            session.cwd = session
-                .worktree_path
-                .clone()
-                .expect("planned worktree path");
-        } else {
-            match run_worktree::provision(&repo, &session.session_id, "git") {
-                Ok(pw) => {
-                    session.cwd = pw.path.clone();
-                    session.worktree_path = Some(pw.path.clone());
-                    session.branch = Some(pw.branch);
-                    session.merge_target_ref = pw.merge_target_ref;
-                    session.merge_target_commit = Some(pw.merge_target_commit);
-                    provisioned_path = Some(pw.path);
-                    // Refresh the session fact so the durable record reflects
-                    // the worktree-rooted cwd + branch.
-                    if let Some(fact) = &reservation.fact
-                        && let Err(error) = record_provisioned_session(&room, &session, fact)
-                    {
-                        return prelaunch_record_failure(&room, &session, fact, error, json);
-                    }
+        match run_worktree::provision(&repo, &session.session_id, "git") {
+            Ok(pw) => {
+                session.cwd = pw.path.clone();
+                session.worktree_path = Some(pw.path.clone());
+                session.branch = Some(pw.branch);
+                session.merge_target_ref = pw.merge_target_ref;
+                session.merge_target_commit = Some(pw.merge_target_commit);
+                provisioned_path = Some(pw.path);
+                // Refresh the session fact so the durable record reflects
+                // the worktree-rooted cwd + branch.
+                if let Some(fact) = &reservation.fact
+                    && let Err(error) = record_provisioned_session(&room, &session, fact)
+                {
+                    return prelaunch_record_failure(&room, &session, fact, error, json);
                 }
-                Err(err) => {
-                    // Fail-closed: surface the provisioning error rather than
-                    // silently falling back to the shared checkout. Mark the
-                    // reservation stopped so the room doesn't leak an active
-                    // record for a session that never launched.
-                    if let Some(fact) = &reservation.fact
-                        && let Err(cleanup_err) =
-                            append_stopped_session_record(&room, &session, fact)
-                    {
-                        return Err(RallyError::Message(format!(
-                            "worktree provisioning failed: {err}; additionally failed to mark managed session stopped: {cleanup_err}"
-                        )));
-                    }
-                    return Err(err);
+            }
+            Err(err) => {
+                // Fail-closed: surface the provisioning error rather than
+                // silently falling back to the shared checkout. Mark the
+                // reservation stopped so the room doesn't leak an active
+                // record for a session that never launched.
+                if let Some(fact) = &reservation.fact
+                    && let Err(cleanup_err) = append_stopped_session_record(&room, &session, fact)
+                {
+                    return Err(RallyError::Message(format!(
+                        "worktree provisioning failed: {err}; additionally failed to mark managed session stopped: {cleanup_err}"
+                    )));
                 }
+                return Err(err);
             }
         }
     }
 
-    let task_files = if dry_run {
-        None
-    } else if let Some(prompt) = task.as_deref() {
+    let task_files = if let Some(prompt) = task.as_deref() {
         match prepare_managed_task(&repo, &session, prompt) {
             Ok(paths) => Some(paths),
             Err(err) => {
@@ -10030,10 +10021,7 @@ fn command_run(args: RunArgs) -> Result<Output> {
     // but registration forced a tmux fallback (no silent orphaned panes).
     let mut run_warning: Option<String> = None;
 
-    if dry_run {
-        // Dry-run: no launch, no daemon contact. The envelope advertises the
-        // planned target only.
-    } else if backend.is_ptyd() {
+    if backend.is_ptyd() {
         // ----- ptyd pane-ownership spawn path (design-1 + design-3 start) -----
         // 1. ensure a rally-dedicated workspace so the pane never lands in the
         //    user's focused tab; 2. agent.start (focus:false) → pane id;
@@ -10188,31 +10176,49 @@ fn command_run(args: RunArgs) -> Result<Output> {
         try_register_session_with_daemon(&room, &reservation.fact, &mut session)?;
     }
 
-    let body = envelope(
-        "run",
-        SCHEMA_RUN,
-        RunEnvelope {
-            run: RunData {
-                mode: if dry_run { "dry-run" } else { "run" },
-                session: session.clone(),
-                commands: RunCommands {
-                    start: command_plan_json(&start_commands),
-                },
-                admission,
-                warning: run_warning,
-            },
-        },
-    )?;
-    let text = format!(
+    let output = run_output(json, "run", session, start_commands, admission, run_warning)?;
+    if let Some(rollback) = &mut admission_rollback {
+        rollback.disarm();
+    }
+    Ok(output)
+}
+
+fn run_output(
+    json: bool,
+    mode: &'static str,
+    session: ManagedSession,
+    start_commands: Vec<Vec<String>>,
+    admission: Option<SessionAdmission>,
+    warning: Option<String>,
+) -> Result<Output> {
+    let mut text = format!(
         "run agent={} backend={} session={} cwd={}",
         session.agent,
         session.backend,
         session.session_id,
         session.cwd.display()
     );
-    if let Some(rollback) = &mut admission_rollback {
-        rollback.disarm();
+    if let Some(model) = &session.model {
+        text.push_str(&format!(
+            "\nmodel requested={} observed=unverified",
+            model.requested.as_deref().unwrap_or("default")
+        ));
     }
+    let body = envelope(
+        "run",
+        SCHEMA_RUN,
+        RunEnvelope {
+            run: RunData {
+                mode,
+                session,
+                commands: RunCommands {
+                    start: command_plan_json(&start_commands),
+                },
+                admission,
+                warning,
+            },
+        },
+    )?;
     Ok(Output::new(json, text, body))
 }
 
@@ -10247,7 +10253,13 @@ fn command_task_worker(args: TaskWorkerArgs) -> Result<Output> {
             "switch to canonical repo {}",
             repo.display()
         )))?;
-        let _ = finalize_managed_task(&repo, None, &args.session_id, None, 1)?;
+        let _ = finalize_managed_task(
+            &repo,
+            None,
+            &args.session_id,
+            None,
+            models::TaskOutcome::failed("invalid_input"),
+        )?;
         return Err((RallyError::io("read managed task input"))(error));
     }
     // The private descriptor is no longer needed after reading. Unlink it
@@ -10265,17 +10277,29 @@ fn command_task_worker(args: TaskWorkerArgs) -> Result<Output> {
                 "switch to canonical repo {}",
                 repo.display()
             )))?;
-            let _ = finalize_managed_task(&repo, None, &args.session_id, None, 1)?;
+            let _ = finalize_managed_task(
+                &repo,
+                None,
+                &args.session_id,
+                None,
+                models::TaskOutcome::failed("invalid_input"),
+            )?;
             return Err((RallyError::json("decode managed task input"))(error));
         }
     };
-    let session = input.session;
+    let mut session = input.session;
     if session.session_id != args.session_id {
         env::set_current_dir(&repo).map_err(RallyError::io(format!(
             "switch to canonical repo {}",
             repo.display()
         )))?;
-        let _ = finalize_managed_task(&repo, None, &args.session_id, None, 1)?;
+        let _ = finalize_managed_task(
+            &repo,
+            None,
+            &args.session_id,
+            None,
+            models::TaskOutcome::failed("invalid_input"),
+        )?;
         return Err(RallyError::Usage(
             "managed task input does not match the inherited session".to_string(),
         ));
@@ -10294,57 +10318,16 @@ fn command_task_worker(args: TaskWorkerArgs) -> Result<Output> {
         ))
     })?;
     let result_path = managed_task_result_path(&repo, task_id);
-    let agent = AgentSpec::from_name(&session.agent)?;
-    let command = backends::with_codex_identity(
-        agent.task_command_line(&result_path)?,
-        &[
-            ("RALLY_SESSION_ID", session.session_id.as_str()),
-            ("RALLY_AGENT_ID", session.session_id.as_str()),
-            ("RALLY_TOOL_ID", session.tool.as_str()),
-            ("RALLY_MANAGED_SESSION_MODE", "task"),
-        ],
-    );
-    #[cfg(debug_assertions)]
-    let command = {
-        let mut command = command;
-        if let Some(test_bin) = env::var_os("RALLY_TASK_AGENT_BIN")
-            && !test_bin.is_empty()
-        {
-            command[0] = test_bin.to_string_lossy().into_owned();
-        }
-        command
-    };
-    let status = Command::new(&command[0])
-        .args(&command[1..])
-        .stdin(Stdio::piped())
-        .spawn()
-        .and_then(|mut child| {
-            let write_result = match child.stdin.take() {
-                Some(mut stdin) => std::io::Write::write_all(&mut stdin, input.prompt.as_bytes()),
-                None => Err(std::io::Error::other(
-                    "bounded agent child did not expose piped stdin",
-                )),
-            };
-            if let Err(error) = write_result {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error);
-            }
-            match child.wait() {
-                Ok(status) => Ok(status),
-                Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    Err(error)
-                }
-            }
-        });
-    let exit_code = status
+    let status = models::run_task(&mut session, &input.prompt, &result_path);
+    let outcome = status
         .as_ref()
-        .ok()
-        .and_then(std::process::ExitStatus::code)
-        .unwrap_or(1)
-        .clamp(0, u8::MAX as i32) as u8;
+        .copied()
+        .unwrap_or(models::TaskOutcome::failed("worker"));
+    let exit_code = outcome.exit_code;
+    if exit_code != 0 {
+        // A failed provider may already have written a partial answer.
+        let _ = fs::remove_file(&result_path);
+    }
 
     // Cleanup runs from the canonical checkout so removing the linked task
     // worktree never removes the finalizer's current directory.
@@ -10357,24 +10340,25 @@ fn command_task_worker(args: TaskWorkerArgs) -> Result<Output> {
         Some(&session),
         &session.session_id,
         Some(&result_path),
-        exit_code,
+        outcome,
     )?;
 
-    if let Err(error) = status {
-        return Err(RallyError::io("start bounded agent process")(error));
-    }
+    status?;
+    let message = match outcome.failure {
+        None => format!("complete result={}", result_path.display()),
+        Some(reason) => format!("failed reason={reason}"),
+    };
     Ok(Output::new(
         false,
         format!(
-            "managed task complete session={} exit_code={} result={}",
-            session.session_id,
-            exit_code,
-            result_path.display()
+            "managed task {message} session={} exit_code={exit_code}",
+            session.session_id
         ),
         json!({
             "session_id": session.session_id,
             "exit_code": exit_code,
-            "result": result_path,
+            "result": (exit_code == 0).then_some(result_path),
+            "model": session.model,
             "retained_worktree": finalization.retained_worktree,
         }),
     )
@@ -10391,14 +10375,15 @@ fn finalize_managed_task(
     session_hint: Option<&ManagedSession>,
     session_id: &str,
     result_hint: Option<&Path>,
-    exit_code: u8,
+    outcome: models::TaskOutcome,
 ) -> Result<ManagedTaskFinalization> {
+    let exit_code = outcome.exit_code;
     (|| {
         let room = RoomStore::open_at(repo.to_path_buf())?;
         let Some(active_fact) = room.active_session_fact(session_id)? else {
             return Ok(ManagedTaskFinalization::default());
         };
-        let session = active_fact.session.clone().ok_or_else(|| {
+        let mut session = active_fact.session.clone().ok_or_else(|| {
             RallyError::Message(format!(
                 "active session fact {} has no managed-session payload",
                 active_fact.event_id
@@ -10451,17 +10436,40 @@ fn finalize_managed_task(
                     .map(|warning| format!("cleanup_warning:{warning}")),
             );
         }
-        let summary = match retained_worktree.as_deref() {
-            Some(path) => format!(
-                "Captured from Codex --output-last-message; this is process output, not a target-authored Rally acknowledgement. Worktree retained for review at {}.",
-                path.display()
-            ),
-            None => "Captured from Codex --output-last-message; this is process output, not a target-authored Rally acknowledgement.".to_string(),
+        if let Some(hint) = session_hint {
+            session.model.clone_from(&hint.model);
+        }
+        let capture = match session.agent.as_str() {
+            "codex" => "codex-output-last-message",
+            "claude" => "claude-json-result",
+            "antigravity" => "agy-stream-result",
+            "ollama" => "ollama-local-chat",
+            _ => "unknown",
         };
-        let mut evidence = vec![
-            format!("process_exit_code:{exit_code}"),
-            "capture:codex-output-last-message".to_string(),
-        ];
+        let mut summary = format!(
+            "{} task {status}. Process outcome only. No Rally acknowledgement is implied.",
+            session.agent
+        );
+        if let Some(path) = &retained_worktree {
+            summary.push_str(&format!(
+                " Worktree retained for review at {}.",
+                path.display()
+            ));
+        }
+        let mut evidence = vec![format!("capture:{capture}")];
+        if let Some(code) = outcome.process_code {
+            evidence.push(format!("process_exit_code:{code}"));
+        }
+        if let Some(reason) = outcome.failure {
+            evidence.push(format!("failure:{reason}"));
+            evidence.push(format!("worker_exit_code:{exit_code}"));
+        }
+        if let Some(model) = &session.model {
+            evidence.extend(model.evidence());
+        }
+        if session.agent == "ollama" {
+            evidence.push("capability:generation-only".into());
+        }
         evidence.extend(cleanup_evidence);
         let result_fact = Fact {
             from_session_id: Some(session.session_id.clone()),
@@ -10487,7 +10495,7 @@ fn finalize_managed_task(
             ref_id: None,
             status: Some(status.to_string()),
             severity: None,
-            uri: Some(result_path.display().to_string()),
+            uri: (exit_code == 0).then(|| result_path.display().to_string()),
             session: None,
         };
         room.append_fact(&result_fact)?.into_fact_reporting();
@@ -10850,6 +10858,7 @@ fn reserve_numbered_session(
             agent: agent_spec.agent.to_string(),
             tool: identity.tool,
             backend: input.backend_name.to_string(),
+            model: models::ModelEvidence::launch(agent_spec, input.task_scoped),
             task_scoped: input.task_scoped,
             task_id: input.task_scoped.then(|| new_id("task")),
             cwd: input.cwd.to_path_buf(),
@@ -24607,7 +24616,7 @@ fn help_text() -> String {
         "  rally daemon serve|start|stop|status [--json]  # per-repo rallyd store daemon",
         "  rally claims-refresh --tool <tool> --lane <lane> --manifest <path> [--json]",
         "  rally self-exit-check --tool <tool> [--persistent] [--required-streak <n>] [--json]",
-        "  rally run <claude|codex|opencode|gemini|agy|antigravity> [--task <codex-prompt>] [--name <name>] [--backend <auto|tmux|cmux|ptyd|ptyd-strict>] [--dry-run] [--json]",
+        "  rally run <claude|codex|opencode|gemini|agy|antigravity|ollama> [--model <id>] [--task <prompt>] [--name <name>] [--backend <auto|tmux|cmux|ptyd|ptyd-strict>] [--dry-run] [--json]",
         "    managed run ids auto-number active agents, e.g. claude-01 / claude_code:01",
         "  rally task-worker --session-id <id>  # internal lifecycle wrapper started by run --task",
         "  rally setup [--component tmux|coordinator|ptyd] [--apply] [--json]\n  rally routes [--probe <tool> --tool <sender>] [--json]\n  rally sessions [--reap] [--json] [--tmux-bin <path>] [--cmux-bin <path>]",

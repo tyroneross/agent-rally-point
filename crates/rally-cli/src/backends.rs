@@ -50,41 +50,16 @@ pub(crate) struct AgentSpec {
     pub(crate) tool: String,
     command: String,
     command_override: Option<Vec<String>>,
+    pub(crate) model: Option<String>,
 }
 
 impl AgentSpec {
     pub(crate) fn from_name(agent: &str) -> Result<Self> {
-        match agent {
-            "claude" | "claude_code" | "claude-code" => Ok(Self {
-                agent: "claude".into(),
-                tool: "claude_code".into(),
-                command: "claude".into(),
-                command_override: None,
-            }),
-            "codex" => Ok(Self {
-                agent: "codex".into(),
-                tool: "codex".into(),
-                command: "codex".into(),
-                command_override: None,
-            }),
-            "opencode" | "ocode" | "oc" => Ok(Self {
-                agent: "opencode".into(),
-                tool: "opencode".into(),
-                command: "opencode".into(),
-                command_override: None,
-            }),
-            "gemini" => Ok(Self {
-                agent: "gemini".into(),
-                tool: "gemini".into(),
-                command: "gemini".into(),
-                command_override: None,
-            }),
-            "antigravity" | "agy" => Ok(Self {
-                agent: "antigravity".into(),
-                tool: "antigravity".into(),
-                command: "agy".into(),
-                command_override: None,
-            }),
+        let (agent, tool, command) = match agent {
+            "claude" | "claude_code" | "claude-code" => ("claude", "claude_code", "claude"),
+            "opencode" | "ocode" | "oc" => ("opencode", "opencode", "opencode"),
+            "antigravity" | "agy" => ("antigravity", "antigravity", "agy"),
+            "codex" | "gemini" | "ollama" => (agent, agent, agent),
             other
                 if !other.is_empty()
                     && other.len() <= 128
@@ -93,16 +68,77 @@ impl AgentSpec {
                         .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
                     && !other.starts_with('-') =>
             {
-                Ok(Self {
-                    agent: other.into(),
-                    tool: other.into(),
-                    command: other.into(),
-                    command_override: None,
-                })
+                (other, other, other)
             }
-            other => Err(RallyError::Usage(format!(
-                "invalid agent name {other}; use a host label and --command-json for an executable path"
-            ))),
+            other => {
+                return Err(RallyError::Usage(format!(
+                    "invalid agent name {other}; use a host label and --command-json for an executable path"
+                )));
+            }
+        };
+        Ok(Self {
+            agent: agent.into(),
+            tool: tool.into(),
+            command: command.into(),
+            command_override: None,
+            model: None,
+        })
+    }
+
+    pub(crate) fn with_model(mut self, model: Option<String>) -> Result<Self> {
+        if let Some(id) = &model {
+            if self.command_override.is_some() {
+                return Err(RallyError::Usage(
+                    "--model cannot be combined with --command-json".into(),
+                ));
+            }
+            if !matches!(
+                self.agent.as_str(),
+                "claude" | "codex" | "antigravity" | "ollama"
+            ) {
+                return Err(RallyError::Usage(format!(
+                    "--model is not supported for {}",
+                    self.agent
+                )));
+            }
+            crate::models::validate(&self.agent, id)?;
+        } else if self.agent == "ollama" && self.command_override.is_none() {
+            return Err(RallyError::Usage(
+                "ollama requires --model with an installed local model".into(),
+            ));
+        }
+        self.model = model;
+        Ok(self)
+    }
+
+    pub(crate) fn preflight(&self, task: bool) -> Result<()> {
+        if self.command_override.is_some()
+            || (self.model.is_none() && (!task || self.agent == "codex"))
+        {
+            return Ok(());
+        }
+        #[cfg(debug_assertions)]
+        if task && std::env::var_os("RALLY_TASK_AGENT_BIN").is_some_and(|v| !v.is_empty()) {
+            return Ok(());
+        }
+        if self.agent == "ollama" {
+            crate::models::check_local(self.model.as_deref().expect("validated model"))?;
+            if task {
+                return Ok(());
+            }
+        }
+        if resolve_executable(&self.command, std::env::var_os("PATH").as_deref()).is_none() {
+            return Err(RallyError::Command(format!(
+                "{} is unavailable on PATH",
+                self.command
+            )));
+        }
+        Ok(())
+    }
+
+    fn append_model(&self, argv: &mut Vec<String>) {
+        if let Some(id) = &self.model {
+            argv.extend(cmd!["--model", id]);
         }
     }
 
@@ -110,10 +146,21 @@ impl AgentSpec {
         if let Some(command) = &self.command_override {
             return command.clone();
         }
-        match self.agent.as_str() {
+        let mut argv = match self.agent.as_str() {
             "claude" => cmd![&self.command, "--name", name],
+            "ollama" => {
+                return cmd![
+                    "env",
+                    "OLLAMA_HOST=http://127.0.0.1:11434",
+                    "ollama",
+                    "run",
+                    self.model.as_deref().expect("validated model")
+                ];
+            }
             _ => cmd![&self.command],
-        }
+        };
+        self.append_model(&mut argv);
+        argv
     }
 
     pub(crate) fn with_command_json(mut self, input: Option<&str>) -> Result<Self> {
@@ -139,25 +186,42 @@ impl AgentSpec {
         Ok(self)
     }
 
-    /// Build the child command for one bounded task. The prompt is read from
-    /// stdin (`-`), so task text never appears in argv. `--` prevents `-`,
-    /// `review`, or `resume`-shaped prompts from being parsed as options or
-    /// subcommands. Codex writes its final response to `result_path` before it
-    /// exits and releases the synced conversation writer lease.
+    /// The prompt always travels over stdin. Only Codex writes its own result.
     pub(crate) fn task_command_line(&self, result_path: &Path) -> Result<Vec<String>> {
-        match self.agent.as_str() {
-            "codex" => Ok(cmd![
+        let mut argv = match self.agent.as_str() {
+            "codex" => cmd![
                 &self.command,
                 "exec",
                 "--output-last-message",
-                result_path.display(),
-                "--",
-                "-"
-            ]),
-            other => Err(RallyError::Usage(format!(
-                "--task is not supported for {other}; use codex or launch an interactive managed session"
-            ))),
+                result_path.display()
+            ],
+            "claude" => cmd![
+                &self.command,
+                "--print",
+                "--no-session-persistence",
+                "--output-format",
+                "json"
+            ],
+            "antigravity" => cmd![
+                &self.command,
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--disable-slash-commands"
+            ],
+            "ollama" => return Ok(crate::models::ollama_chat_command()),
+            other => {
+                return Err(RallyError::Usage(format!(
+                    "--task is not supported for {other}; use claude, codex, agy or ollama"
+                )));
+            }
+        };
+        self.append_model(&mut argv);
+        if self.agent == "codex" {
+            argv.extend(cmd!["--", "-"]);
         }
+        Ok(argv)
     }
 }
 
@@ -176,6 +240,8 @@ pub(crate) struct ManagedSession {
     pub(crate) agent: String,
     pub(crate) tool: String,
     pub(crate) backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) model: Option<crate::models::ModelEvidence>,
     /// True when this process owns one prompt and exits naturally when that
     /// prompt completes. Absent/false preserves legacy interactive sessions.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -2872,14 +2938,14 @@ mod tests {
         );
 
         let claude = super::AgentSpec::from_name("claude").unwrap();
-        assert!(claude.task_command_line(result).is_err());
+        assert!(claude.task_command_line(result).is_ok());
 
         for alias in ["agy", "antigravity"] {
             let agy = super::AgentSpec::from_name(alias).unwrap();
             assert_eq!(agy.agent, "antigravity");
             assert_eq!(agy.tool, "antigravity");
             assert_eq!(agy.command_line("worker"), vec!["agy"]);
-            assert!(agy.task_command_line(result).is_err());
+            assert!(agy.task_command_line(result).is_ok());
         }
     }
 
@@ -2896,6 +2962,7 @@ mod tests {
         }))
         .unwrap();
         assert!(!session.task_scoped);
+        assert!(session.model.is_none());
         assert!(
             serde_json::to_value(&session)
                 .unwrap()

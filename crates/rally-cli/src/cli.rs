@@ -22,7 +22,7 @@ pub(crate) enum CliCommand {
     Check(CheckArgs),
     Hook(HookArgs),
     Run(RunArgs),
-    /// Internal lifecycle wrapper used by `rally run codex --task`.
+    /// Internal lifecycle wrapper used by `rally run --task`.
     TaskWorker(TaskWorkerArgs),
     Sessions(SessionsArgs),
     Inject(InjectArgs),
@@ -501,9 +501,8 @@ pub(crate) struct RunArgs {
     pub(crate) backend_raw: String,
     pub(crate) session_id: Option<String>,
     pub(crate) tool: Option<String>,
-    /// A bounded prompt to run non-interactively. Currently supported by Codex.
-    /// Rally passes it over stdin, preserves the final response, and closes the
-    /// managed session when `codex exec` exits.
+    pub(crate) model: Option<String>,
+    /// One prompt passed over stdin. The worker closes the managed session on exit.
     pub(crate) task: Option<String>,
     /// Exclusive Rally resource scopes that must be acquired before the
     /// harness process starts. This is the host-neutral admission boundary
@@ -2126,7 +2125,7 @@ fn hook_parser() -> impl Parser<HookArgs> {
 
 fn run_parser() -> impl Parser<RunArgs> {
     let command_json = long("command-json")
-        .help("custom host executable and arguments as a JSON array; interactive lifecycle only")
+        .help("Interactive custom host argv as JSON.")
         .argument::<String>("ARGV_JSON")
         .optional();
     let json = json_flag();
@@ -2139,7 +2138,14 @@ fn run_parser() -> impl Parser<RunArgs> {
         .parse(|raw| Backend::parse(&raw).map(|backend| (backend, raw)));
     let session_id = optional_string_arg("session-id", "SESSION_ID");
     let tool = optional_string_arg("tool", "TOOL");
-    let task = optional_string_arg("task", "PROMPT");
+    let model = long("model")
+        .help("Model ID or alias. Required for Ollama.")
+        .argument::<String>("ID")
+        .optional();
+    let task = long("task")
+        .help("Run one prompt and exit.")
+        .argument::<String>("PROMPT")
+        .optional();
     let resources = many_string_arg("resource", "RESOURCE");
     let bins = backend_bins_parser();
     let agent = positional::<String>("AGENT");
@@ -2155,6 +2161,7 @@ fn run_parser() -> impl Parser<RunArgs> {
         backend,
         session_id,
         tool,
+        model,
         task,
         resources,
         bins,
@@ -2170,6 +2177,7 @@ fn run_parser() -> impl Parser<RunArgs> {
             (backend, backend_raw),
             session_id,
             tool,
+            model,
             task,
             resources,
             bins,
@@ -2187,6 +2195,7 @@ fn run_parser() -> impl Parser<RunArgs> {
                 backend_raw,
                 session_id,
                 tool,
+                model,
                 task,
                 resources,
                 bins,

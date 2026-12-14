@@ -121,7 +121,9 @@ rally run codex --name test-review --task "Review the parser tests and report ga
 rally sessions --json
 ```
 
-Bounded Codex tasks write their final response to `.rally/task-results/`. Rally closes the session and removes its clean worktree or reports the retained recovery path. Interactive sessions can receive later handoffs. `rally run claude` is one interactive entry point. Its `--backend <auto|tmux|cmux|ptyd|ptyd-strict>` option controls the terminal runtime. Use [setup and route tests](docs/SETUP-AND-ROUTING.md) to check whether a specific recipient can receive a live prompt. Use [handoff receipts](docs/HANDOFFS-AND-LAUNCHING-AGENTS.md) to verify what a recipient actually acknowledged.
+Use `rally run HOST --model ID` for Claude, Codex, Antigravity (`agy`) or local Ollama. Add `--task "prompt"` for one bounded response. [Model selection and verification](docs/HANDOFFS-AND-LAUNCHING-AGENTS.md#1-launching-a-managed-agent) covers provider requirements and the difference between a requested and an observed model.
+
+Successful bounded tasks write their final response to `.rally/task-results/`. Rally closes the session and removes its clean worktree or reports the retained recovery path. Interactive sessions can receive later handoffs. `rally run claude` is one interactive entry point. Its `--backend <auto|tmux|cmux|ptyd|ptyd-strict>` option controls the terminal runtime. Use [setup and route tests](docs/SETUP-AND-ROUTING.md) to check whether a specific recipient can receive a live prompt. Use [handoff receipts](docs/HANDOFFS-AND-LAUNCHING-AGENTS.md) to verify what a recipient actually acknowledged.
 
 ### Local agent messages
 

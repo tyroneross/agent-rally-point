@@ -38,6 +38,17 @@
                   "agent": { "type": "string" },
                   "tool": { "type": "string" },
                   "backend": { "type": "string" },
+                  "model": {
+                    "type": "object",
+                    "description": "Provider metadata for this launch. Interactive model switches are unverified.",
+                    "required": ["requested", "observed", "source", "status"],
+                    "properties": {
+                      "requested": { "type": ["string", "null"] },
+                      "observed": { "type": ["string", "null"] },
+                      "source": { "type": ["string", "null"] },
+                      "status": { "enum": ["unverified", "matched", "alias", "observed", "mismatch"] }
+                    }
+                  },
                   "task_scoped": {
                     "type": "boolean",
                     "description": "True for one-shot task processes; omitted for persistent interactive sessions."

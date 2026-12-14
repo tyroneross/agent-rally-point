@@ -55,9 +55,26 @@ prove queue consumption, but cannot establish which unobserved transport ran.
 
 ## 1. Launching a managed agent
 
-`rally run <claude|codex|opencode|gemini|agy> [--name <label>] [--task <prompt>] [--resource task:<work-context>] [--backend tmux|cmux] [--dry-run] [--json]`
+`rally run HOST [--model ID] [--name LABEL] [--task PROMPT] [--resource task:ID] [--backend auto|tmux|cmux|ptyd|ptyd-strict] [--dry-run] [--json]`
 
-Both `rally run agy` and `rally run antigravity` launch the interactive `agy` executable and register the host as `antigravity`. One-shot `--task` is supported by Codex.
+Use `--model` to select the provider model for this launch. Keep `--tool` for Rally identity and `--backend` for the terminal. Omit `--task` to stay interactive. Omit `--model` to use the provider default where available.
+
+| Host | Example | Evidence from a completed task |
+| --- | --- | --- |
+| Claude Code | `rally run claude --model opus` | A single model in Claude's usage report. Multiple entries leave the model unverified. |
+| Codex | `rally run codex --model gpt-5.4 --task "Summarize the tests"` | The model in the Codex exec startup header |
+| Antigravity | `rally run agy --model gemini-4-neon-high --task "Explain this project"` | The model in the [stream initialization event](https://antigravity.google/docs/cli/headless/) |
+| Ollama | `rally run ollama --model gpt-oss:20b --task "Explain recursion"` | The model in the local [chat response](https://docs.ollama.com/api/chat) |
+
+Use IDs available to your account. `agy` and `antigravity` both run `agy`. Check `agy models` for IDs and sign-in status. Gemini, OpenCode and custom hosts support interactive launches without these native options. A custom `--command-json` cannot be combined with `--model` or `--task`.
+
+Ollama requires an installed local chat model and the default loopback server on port 11434. Check `ollama list`. Leave the client’s `OLLAMA_HOST` unset or point it to localhost or 127.0.0.1 on port 11434. A server bind address such as `0.0.0.0` is rejected. Rally uses `curl` to check local metadata and send bounded requests. Interactive launches use `ollama run` after the same check. Remote endpoints and cloud models are rejected. Ollama generates text only and has no repository tools.
+
+**Check launch and completion separately.** A successful launch starts a managed session. `rally run --json` and `rally sessions --json` show the session's `model.requested`, `observed`, `source` and `status`. At launch the observed value is null and the status is `unverified`. Rally does not track interactive model switches.
+
+For a task, match the session's `task_id` to the `task-result-<task_id>` thread in `rally artifacts --json`. Check for `complete` or `failed` before using the result. Evidence records the request, observation and source when available. The status is `matched` for equal IDs, `alias` for a recognized expansion, `observed` for a reported default, or `unverified` when metadata is inconclusive. A conflicting ID (`mismatch`), provider error or missing answer fails the task. Only complete tasks publish an answer path. Rally removes partial answers on failure. The `failure` evidence field gives a category such as `auth`, `model_rejected`, `unreachable`, `model_mismatch` or `provider` when the cause is unclear.
+
+Bounded tasks keep the provider’s headless permission defaults. Their panes show the worker outcome and suppress provider traces to protect prompts and credentials. Structured responses over 16 MiB fail with `output_limit`. Provider metadata describes the CLI or API report and cannot attest to backend routing.
 
 - **Always `--dry-run --json` first** to see the exact `tmux new-session …` command and the resolved `session_id` / `target` / `tool` before spawning.
 - Pass `--resource task:<stable-work-context-id>` when only one harness may own
@@ -66,10 +83,9 @@ Both `rally run agy` and `rally run antigravity` launch the interactive `agy` ex
   boundary; the second harness never reaches its native "open elsewhere" Retry
   UI.
 - Run ids auto-number active agents: `claude-<label>-01`, `tool=claude_code:<label>-01`. The tmux target is `rally-<agent>-<label>-NN`.
-- Default backend is `tmux`; `cmux` launches into cmux instead. The legacy `herdr` backend (and its `--herdr-bin` / `--herdr-socket` flags) were removed in Plan F. For Easy Terminal / ptyd integration, use the `.rally` ledger directly: rally writes Directives and the `rally-termd` daemon subscribes.
+- The default `auto` uses the live Rally daemon when available and otherwise uses tmux. Select `cmux` explicitly to use cmux. The legacy `herdr` backend (and its `--herdr-bin` / `--herdr-socket` flags) were removed in Plan F. For Easy Terminal / ptyd integration, use the `.rally` ledger directly: rally writes Directives and the `rally-termd` daemon subscribes.
 - Self-relaunch guard: an agent hosted by an Easy Terminal socket must not launch a build/relaunch lane back into its own host. Start build/relaunch workers outside that ET instance, or detach first; `RALLY_ALLOW_SELF_HOSTED_ET_LAUNCH=1` is only for a consciously detached/non-relaunch launch.
-- `rally run codex --task "<prompt>"` is the bounded path. It starts
-  `codex exec` with the prompt on stdin, stores the last response under
+- The task worker sends the prompt over stdin, stores the final answer under
   `.rally/task-results/`, then releases exact-session claims, closes the managed
   session, and removes its worktree when clean. A dirty worktree remains at the
   reported recovery path. The prompt and result files use private permissions.
@@ -79,8 +95,7 @@ Both `rally run agy` and `rally run antigravity` launch the interactive `agy` ex
   the prompt from the long-lived child argv and run JSON; the invoking shell may
   still retain the `--task` command. A task-scoped session cannot accept a later
   `rally inject`; start a persistent session when steering is required.
-- Without `--task`, the agent starts at its normal prompt with **auto mode on**
-  (Claude Code) and remains persistent until you stop it.
+- Interactive launches preserve the host's permission settings and stay open until you stop them.
 
 ## 2. Injecting the instruction
 

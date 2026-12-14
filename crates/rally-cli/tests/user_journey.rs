@@ -7634,12 +7634,263 @@ cat >/dev/null
 }
 
 #[test]
+fn native_model_plans_are_private_and_side_effect_free() {
+    let _run_guard = serialize_rally_run();
+    let mut ws = Workspace::new("native-model-plan");
+    ws.suppress_worktree = false;
+    for (host, model) in [
+        ("claude-code", "opus"),
+        ("codex", "provider/gpt-5.4"),
+        ("agy", "gemini-4-neon-high"),
+        ("ollama", "qwen3.8:27b"),
+    ] {
+        for backend in ["tmux", "cmux", "ptyd", "ptyd-strict"] {
+            for task in [false, true] {
+                let mut args = vec![
+                    "run",
+                    host,
+                    "--model",
+                    model,
+                    "--backend",
+                    backend,
+                    "--dry-run",
+                    "--json",
+                    "--tool",
+                    "agent:observer",
+                ];
+                if task {
+                    args.extend(["--task", "private\n'$(exit 5)'"]);
+                }
+                let body = ws.json(&args);
+                let run = &body["data"]["run"];
+                let session = &run["session"];
+                assert_eq!(session["model"]["requested"], model);
+                assert_eq!(session["model"]["status"], "unverified");
+                assert_eq!(session["model"]["observed"], Value::Null);
+                assert_eq!(session["tool"], "agent:observer");
+                assert!(!body.to_string().contains("private\\n'"));
+                let start = run["commands"]["start"].to_string();
+                assert!(
+                    start.contains(if task { "task-worker" } else { model }),
+                    "{start}"
+                );
+                assert!(!ws.cwd.join(".rally").exists());
+            }
+        }
+    }
+}
+
+/// Reserve two sessions in one room and start the delayed workers in reverse.
+/// The fake transport never runs a real model or requires a tmux server.
+#[test]
+#[cfg(debug_assertions)]
+fn native_model_workers_keep_their_own_request_and_fail_closed() {
+    let _run_guard = serialize_rally_run();
+    let ws = Workspace::new("native-model-workers");
+    let fake = ws.cwd.join("provider");
+    write_executable(
+        &fake,
+        r#"#!/bin/sh
+set -eu
+model=
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = --model ]; then model=$2; shift; fi
+    shift
+done
+test "$(cat)" = 'sensitive task' || exit 8
+echo 'sensitive diagnostics' >&2
+case "$model" in
+  opus) model=claude-sonnet-4-6 ;;
+  error) echo "Please sign in" >&2; exit 17 ;;
+esac
+printf '{"type":"result","subtype":"success","is_error":false,"modelUsage":{"%s":{}},"result":"answer-%s"}\n' "$model" "$model"
+"#,
+    );
+    let mut runs = Vec::new();
+    for model in ["first", "second", "opus", "error", "stale"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_rally"))
+            .current_dir(&ws.cwd)
+            .env("HOME", &ws.home)
+            .env("RALLY_TASK_AGENT_BIN", &fake)
+            .env("RALLY_DAEMON_AUTOSTART", "0")
+            .args([
+                "run",
+                "claude",
+                "--model",
+                model,
+                "--task",
+                "sensitive task",
+                "--json",
+                "--shared",
+                "--backend",
+                "tmux",
+                "--tmux-bin",
+                "/usr/bin/true",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let session = &body["data"]["run"]["session"];
+        let sid = session["session_id"].as_str().unwrap().to_owned();
+        let tid = session["task_id"].as_str().unwrap().to_owned();
+        runs.push((model, sid, tid));
+    }
+    for (model, sid, tid) in runs.into_iter().rev() {
+        let result = ws.cwd.join(format!(".rally/task-results/{tid}.md"));
+        if model == "stale" {
+            fs::write(&result, "old response").unwrap();
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_rally"))
+            .current_dir(&ws.cwd)
+            .env("HOME", &ws.home)
+            .env("RALLY_TASK_AGENT_BIN", &fake)
+            .env("RALLY_DAEMON_AUTOSTART", "0")
+            .env("RALLY_SESSION_ID", &sid)
+            .args(["task-worker", "--session-id", &sid])
+            .output()
+            .unwrap();
+        let success = matches!(model, "first" | "second");
+        assert_eq!(
+            out.status.code(),
+            Some(match model {
+                "error" => 17,
+                "opus" | "stale" => 1,
+                _ => 0,
+            }),
+            "{out:?}"
+        );
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("sensitive"));
+        assert!(
+            !ws.cwd
+                .join(format!(".rally/task-input/{sid}.prompt"))
+                .exists()
+        );
+        let rows = canonical_fact_rows(&ws.cwd);
+        assert!(!serde_json::to_string(&rows).unwrap().contains("sensitive"));
+        let fact = &rows
+            .iter()
+            .find(|r| r["payload"]["thread_id"] == format!("task-result-{tid}"))
+            .unwrap()["payload"];
+        assert_eq!(fact["status"], if success { "complete" } else { "failed" });
+        assert_eq!(fact["uri"].is_string(), success);
+        assert_eq!(result.exists(), success);
+        let stopped = &rows
+            .iter()
+            .find(|r| {
+                r["payload"]["session"]["task_id"] == tid && r["payload"]["status"] == "stopped"
+            })
+            .unwrap()["payload"]["session"];
+        assert_eq!(stopped["model"]["requested"], model);
+        if success {
+            assert_eq!(
+                fs::read_to_string(&result).unwrap(),
+                format!("answer-{model}")
+            );
+            assert_eq!(stopped["model"]["observed"], model);
+            assert_eq!(
+                fs::metadata(&result).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        if model == "error" {
+            assert!(fact["evidence"].to_string().contains("failure:auth"));
+            assert!(
+                fact["evidence"]
+                    .to_string()
+                    .contains("process_exit_code:17")
+            );
+        }
+        if model == "opus" {
+            assert_eq!(stopped["model"]["status"], "mismatch");
+            assert_eq!(stopped["model"]["observed"], "claude-sonnet-4-6");
+            assert!(
+                fact["evidence"]
+                    .to_string()
+                    .contains("model_status:mismatch")
+            );
+        }
+    }
+}
+
+#[test]
+fn native_model_missing_provider_and_remote_ollama_leave_no_room() {
+    let ws = Workspace::new("native-model-unavailable");
+    for (host, word) in [("claude", "PATH"), ("ollama", "OLLAMA_HOST")] {
+        let out = Command::new(env!("CARGO_BIN_EXE_rally"))
+            .current_dir(&ws.cwd)
+            .env("HOME", &ws.home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("OLLAMA_HOST", "https://example.invalid")
+            .env("RALLY_DAEMON_AUTOSTART", "0")
+            .args([
+                "run",
+                host,
+                "--model",
+                "example",
+                "--backend",
+                "tmux",
+                "--tmux-bin",
+                "/usr/bin/true",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(word),
+            "{out:?}"
+        );
+        assert!(!ws.cwd.join(".rally").exists());
+    }
+}
+
+#[test]
+fn native_model_rejections_precede_reservation() {
+    let mut ws = Workspace::new("native-model-reject");
+    ws.suppress_worktree = false;
+    for args in [
+        vec!["claude", "--model", ""],
+        vec!["agy", "--model=-flag"],
+        vec!["codex", "--model", "bad\nvalue"],
+        vec!["codex", "--model", "$(id)"],
+        vec!["gemini", "--model", "other"],
+        vec!["opencode", "--model", "other"],
+        vec!["ollama"],
+        vec!["ollama", "--model", "name:cloud"],
+        vec!["ollama", "--model", "gpt-oss:20b-cloud"],
+        vec!["claude", "--model", "opus", "--command-json", r#"["echo"]"#],
+        vec!["custom", "--model", "x", "--command-json", r#"["echo"]"#],
+        vec![
+            "codex",
+            "--task",
+            "secret-task",
+            "--command-json",
+            r#"["echo"]"#,
+        ],
+    ] {
+        let mut cmd = vec![
+            "run",
+            "--json",
+            "--backend",
+            "tmux",
+            "--tmux-bin",
+            "/usr/bin/true",
+        ];
+        cmd.extend(&args);
+        let out = ws.output(&cmd);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("secret-task"));
+        assert!(!ws.cwd.join(".rally").exists(), "{args:?}");
+    }
+}
+
+#[test]
 fn rally_run_task_rejects_unsupported_agent_before_session_reservation() {
     let _run_guard = serialize_rally_run();
     let workspace = Workspace::new("rally-run-unsupported-task");
     let output = workspace.output(&[
         "run",
-        "claude",
+        "gemini",
         "--task",
         "bounded work",
         "--json",
@@ -7656,7 +7907,7 @@ fn rally_run_task_rejects_unsupported_agent_before_session_reservation() {
         &output.stdout
     });
     assert!(
-        body.contains("--task is not supported for claude"),
+        body.contains("--task is not supported for gemini"),
         "{body}"
     );
 
