@@ -21,10 +21,15 @@
 
 use std::io::IsTerminal;
 
-/// Environment variables an agent host sets for the commands it runs.
-/// `CLAUDE*` and `CODEX*` names are the ones the coordination hook already
-/// reads; `ANTIGRAVITY_CONVERSATION_ID` is read by the Antigravity adapter.
-pub const AGENT_MARKERS: [&str; 6] = [
+/// Environment variables that mean an agent, not a person, runs this process.
+/// The two `RALLY_*` names are exported by `rally run` into every session it
+/// launches, so an agent started through Rally is recognised whatever its
+/// host, model or terminal multiplexer. `CLAUDE*` and `CODEX*` names are the
+/// ones the coordination hook already reads; `ANTIGRAVITY_CONVERSATION_ID` is
+/// read by the Antigravity adapter.
+pub const AGENT_MARKERS: [&str; 8] = [
+    "RALLY_MANAGED_SESSION_MODE",
+    "RALLY_AGENT_ID",
     "CLAUDECODE",
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_SESSION_ID",
