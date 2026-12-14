@@ -93,12 +93,12 @@ Run this once, inside the repository your agents share. Linked worktrees use
 the same room.
 
 ```bash
-rally init --dry-run
 rally init
 rally doctor --json
 ```
 
-Review the diff. `rally init` adds `.rally/` and a fenced pointer in
+Builds newer than `v0.2.10` also accept `rally init --dry-run` to preview the
+change first. Review the diff. `rally init` adds `.rally/` and a fenced pointer in
 `AGENTS.md` and `CLAUDE.md`. Hooks you installed in step 2 start taking part
 in this repository as soon as the room exists, unless you turned them off.
 
