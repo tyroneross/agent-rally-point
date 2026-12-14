@@ -20,10 +20,7 @@ fn open(dir: &Path) -> Result<(Connection, std::fs::File)> {
         Ok(()) => (),
         Err(e)
             if e.kind() == std::io::ErrorKind::AlreadyExists
-                && dir.symlink_metadata()?.is_dir() =>
-        {
-            ()
-        }
+                && dir.symlink_metadata()?.is_dir() => {}
         Err(e) => return Err(e.into()),
     }
     let pulse = dir.join("wake");
