@@ -538,6 +538,7 @@ pub(crate) struct SessionsArgs {
 
 #[derive(Clone, Debug)]
 pub(crate) struct InjectArgs {
+    pub(crate) retry_wake: Option<String>,
     pub(crate) json: bool,
     pub(crate) dry_run: bool,
     pub(crate) target: String,
@@ -2296,6 +2297,7 @@ fn inject_parser() -> impl Parser<InjectArgs> {
     let urgent = long("urgent")
         .help("Plan F sync override: daemon writes the directive synchronously to the PTY. Only honored for Stop|Retraction; the daemon REJECTS urgent on Deliver+Addition/Revision to protect TUI integrity.")
         .switch();
+    let retry_wake = optional_string_arg("retry-wake", "WAKE_ID");
     let target = positional::<String>("TARGET");
     construct!(
         json,
@@ -2309,6 +2311,7 @@ fn inject_parser() -> impl Parser<InjectArgs> {
         intent,
         responsibility,
         urgent,
+        retry_wake,
         target
     )
     .map(
@@ -2324,6 +2327,7 @@ fn inject_parser() -> impl Parser<InjectArgs> {
             intent,
             responsibility,
             urgent,
+            retry_wake,
             target,
         )| {
             InjectArgs {
@@ -2339,6 +2343,7 @@ fn inject_parser() -> impl Parser<InjectArgs> {
                 intent,
                 responsibility,
                 urgent,
+                retry_wake,
             }
         },
     )

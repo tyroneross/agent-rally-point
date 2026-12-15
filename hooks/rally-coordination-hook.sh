@@ -2935,6 +2935,9 @@ function turnReceipts() {
       lines.push(excerpt ? incoming + " · “" + excerpt + "” · " + next.fact.event_id : item);
       state.incoming = state.incoming.concat(item).slice(-32);
     }
+    // One explicitly authorized target per host. The CLI checks the original
+    // lease, binding, authority and non-write evidence before any retry.
+    let retryAvailable = Boolean(process.env.RALLY_RETRY_TARGET && process.env.RALLY_SESSION_ID);
     for (const f of facts) {
       if (f.seq <= state.seq) continue;
       state.seq = f.seq;
@@ -2951,11 +2954,23 @@ function turnReceipts() {
       // An ACK written during this turn already has a receipt above.
       if (reply && lines.some(l => l.endsWith(" · " + id))) continue;
       const wake = f.kind === "handoff" && !reply && wakes.get(id);
-      const failed = wake && wake.target === f.target && wake.status === "failed";
+      let failed = wake && wake.target === f.target && wake.status === "failed";
+      if (failed && retryAvailable && f.target === process.env.RALLY_RETRY_TARGET
+          && /^wake_[a-zA-Z0-9_]{1,90}$/.test(wake.event_id)
+          && Array.isArray(wake.evidence) && wake.evidence.includes("transport_error:tmux_socket_denied")) {
+        retryAvailable = false;
+        try {
+          const result = require("child_process").execFileSync(process.env.RALLY_RECEIPT_BIN,
+            ["inject", f.target, "--tool", tool, "--handoff", id, "--retry-wake", wake.event_id, "--json"],
+            {encoding:"utf8", timeout:2500, killSignal:"SIGKILL", stdio:["ignore","pipe","ignore"]});
+          const retry = JSON.parse(result).data.inject;
+          failed = !["sent_unverified", "delivered"].includes(retry.wake_intent?.status);
+        } catch (_) { /* No positive transport evidence. Keep the failure visible. */ }
+      }
       lines.push((failed ? "Handoff saved, delivery failed" : reply || labels.get(f.kind)) + " · " + id);
     }
     // Only a canonical reply from the addressed actor upgrades a send.
-    // Check in one bounded read at turn end. Never wake, poll or retry delivery.
+    // Check in one bounded read at turn end. Missing ACKs never trigger a retry.
     if (state.pending.length) {
       try {
         const result = require("child_process").execFileSync(process.env.RALLY_RECEIPT_BIN,

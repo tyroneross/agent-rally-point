@@ -11364,6 +11364,122 @@ fn command_inject_probe(args: InjectArgs, challenge: String) -> Result<Output> {
     command_inject_inner(args, Some(challenge))
 }
 
+fn retry_input_idle(agent: &str, screen: &str) -> bool {
+    let mut lines = screen.trim_end().lines().rev().take(6);
+    match agent {
+        "codex" => {
+            lines
+                .find(|line| line.starts_with('›'))
+                .is_some_and(|line| line.trim_end() == "› Ask Codex to do anything")
+                && !screen
+                    .lines()
+                    .rev()
+                    .take(6)
+                    .any(|line| line.contains("esc to interrupt"))
+        }
+        "claude" | "claude_code" => {
+            lines
+                .find(|line| line.starts_with('❯'))
+                .is_some_and(|line| line.trim_end() == "❯" || line.starts_with("❯\u{a0}Try \""))
+                && !screen
+                    .lines()
+                    .rev()
+                    .take(6)
+                    .any(|line| line.contains("esc to interrupt"))
+        }
+        _ => false,
+    }
+}
+
+// A failed socket probe is a definite non-write. Never replay an ambiguous
+// paste, a transport-only success, or a message to a replacement pane.
+fn retry_binding(session: &ManagedSession) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let binding = session.tmux_binding.as_ref()?;
+    let key =
+        serde_json::to_vec(&(&session.session_id, &session.tool, &session.agent, binding)).ok()?;
+    Some(format!("retry_binding:{:x}", Sha256::digest(key)))
+}
+
+fn reserve_handoff_retry(
+    sender: &str,
+    session: &ManagedSession,
+    id: &str,
+    wake_id: &str,
+) -> Result<()> {
+    let refuse = || {
+        RallyError::Usage(
+            "retry requires an outstanding same-session handoff with one pre-write tmux failure"
+                .into(),
+        )
+    };
+    let valid =
+        |s: &str| s.len() <= 96 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !id.starts_with("fact_")
+        || !valid(id)
+        || !wake_id.starts_with("wake_")
+        || !valid(wake_id)
+        || session.backend != "tmux"
+        || session.daemon_registered
+        || session.task_scoped
+        || et_router_health::et_router_owns_delivery(&session.tool, et_router_health::now_ms())
+    {
+        return Err(refuse());
+    }
+    let binding = retry_binding(session).ok_or_else(refuse)?;
+    let room = RoomStore::open()?;
+    let facts = room.reply_facts(id)?;
+    let owner = current_protocol_session(Some(sender));
+    let matches = |f: &Fact| {
+        f.tool.as_deref() == Some(sender)
+            && f.target.as_deref() == Some(session.tool.as_str())
+            && f.from_session_id.as_deref() == Some(owner.from_session_id())
+    };
+    let original = facts
+        .iter()
+        .find(|f| {
+            f.event_id == id
+                && f.kind == FactKind::Handoff
+                && matches(f)
+                && !store::handoff_is_protocol_response(f)
+        })
+        .ok_or_else(refuse)?;
+    let mut wakes = facts
+        .iter()
+        .filter(|f| f.kind == FactKind::Wake && f.ref_id.as_deref() == Some(id));
+    let wake = wakes.next().ok_or_else(refuse)?;
+    if wakes.next().is_some()
+        || wake.event_id != wake_id
+        || !matches(wake)
+        || wake.seq <= original.seq
+        || wake.status.as_deref() != Some("failed")
+        || !wake
+            .evidence
+            .iter()
+            .any(|e| e == "delivery_reason:failed_backend_inject")
+        || !wake
+            .evidence
+            .iter()
+            .any(|e| e == "transport_error:tmux_socket_denied")
+        || !wake.evidence.contains(&binding)
+        || prior_receiver_ack(&facts, id, &session.tool).is_some()
+        || !room
+            .snapshot()?
+            .open_handoffs
+            .iter()
+            .any(|f| f.event_id == id)
+    {
+        return Err(refuse());
+    }
+    // Consume the attempt before transport. A crash after paste must never
+    // trigger a second automatic paste, even from concurrent Stop hooks.
+    let marker = repo_root()?
+        .join(".rally")
+        .join(format!("retry-{wake_id}.once"));
+    fs::File::create_new(marker).map_err(|_| refuse())?;
+    Ok(())
+}
+
 fn command_inject_inner(args: InjectArgs, transport_challenge: Option<String>) -> Result<Output> {
     let dry_run = args.dry_run;
     if args.require_ack
@@ -11439,6 +11555,24 @@ fn command_inject_inner(args: InjectArgs, transport_challenge: Option<String>) -
     if !dry_run && let Some(refusal) = authorization.refusal.clone() {
         return Err(RallyError::Usage(refusal));
     }
+    if let Some(wake) = args.retry_wake.as_deref() {
+        match (&inject_target, args.handoff.as_deref()) {
+            (InjectTarget::Managed(session), Some(id))
+                if !dry_run
+                    && !urgent
+                    && args.text.is_none()
+                    && target == session.tool
+                    && transport_challenge.is_none() =>
+            {
+                reserve_handoff_retry(&sender_tool, session, id, wake)?
+            }
+            _ => {
+                return Err(RallyError::Usage(
+                    "--retry-wake requires an exact managed --handoff".into(),
+                ));
+            }
+        }
+    }
     let message = MessageContext {
         intent,
         actor_kind: inject_actor_kind(&sender_tool),
@@ -11452,6 +11586,7 @@ fn command_inject_inner(args: InjectArgs, transport_challenge: Option<String>) -
 
     match inject_target {
         InjectTarget::Managed(session) => command_inject_managed(
+            args.retry_wake.is_some(),
             args.json,
             dry_run,
             urgent,
@@ -11895,6 +12030,7 @@ mod inject_authority_tests {
 /// into the ledger-only one.
 #[allow(clippy::too_many_arguments)]
 fn command_inject_managed(
+    retrying: bool,
     json: bool,
     dry_run: bool,
     urgent: bool,
@@ -12004,11 +12140,45 @@ fn command_inject_managed(
     );
     // Persist the directive even if the bound pane has disappeared. Target
     // validation gates transport below, never durable acceptance.
-    let live_target = if dry_run {
+    let mut live_target = if dry_run {
         Ok(session.target.clone())
     } else {
         backend_runner.live_target(&session)
     };
+    let mut preflight = Vec::new();
+    if !already_received
+        && !is_text_inject
+        && !urgent
+        && !session.daemon_registered
+        && transport_challenge.is_none()
+        && backend_parsed == Backend::Tmux
+        && let Some(binding) = retry_binding(&session)
+    {
+        // Only repeat a read-only identity probe. Permission failures require
+        // an independently authorized sender host, never more socket probes.
+        for ms in [80, 200] {
+            let Err(error) = &live_target else { break };
+            let reason = error.to_string();
+            if reason.contains("Operation not permitted")
+                || reason.contains("Permission denied")
+                || reason.contains("binding changed")
+                || reason.contains("binding failed")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(ms));
+            live_target = backend_runner.live_target(&session);
+        }
+        if let Err(error) = &live_target {
+            let reason = error.to_string();
+            if reason.contains("Operation not permitted") || reason.contains("Permission denied") {
+                preflight.push("transport_error:tmux_socket_denied".to_string());
+                preflight.push(binding);
+            } else {
+                preflight.push("transport_error:tmux_identity_unavailable".to_string());
+            }
+        }
+    }
     let cursor_handoff = !is_text_inject
         && session.agent == "cursor"
         && backend_parsed == Backend::Tmux
@@ -12033,7 +12203,7 @@ fn command_inject_managed(
         Option<u64>,
         Option<String>,
         &'static str,
-    ) = if dry_run || already_received {
+    ) = if dry_run || already_received || retrying {
         (None, None, "pending")
     } else {
         match inject_via_ledger(
@@ -12153,6 +12323,12 @@ fn command_inject_managed(
         false
     } else {
         match live_target.and_then(|target| {
+            if retrying && !cursor_handoff {
+                let screen = backend_runner.capture(&target, 0)?;
+                if !retry_input_idle(&session.agent, &screen) {
+                    return Err(RallyError::Command("Retry withheld: input not idle".into()));
+                }
+            }
             if cursor_handoff {
                 backend_runner.send_cursor_handoff(&session, &target, &wire_text)
             } else {
@@ -12255,6 +12431,7 @@ fn command_inject_managed(
             &commands,
             dry_run,
             disposition,
+            preflight,
         )?
     };
     let mut ack = if prior_ack.is_some() {
@@ -12481,6 +12658,7 @@ fn command_inject_ledger(
             &commands,
             dry_run,
             disposition,
+            Vec::new(),
         )?
     };
     // RCA 2026-07-09 follow-up: a LedgerAgent target by definition has no
@@ -14221,6 +14399,7 @@ fn inject_wake_intent_with_room(
     commands: &[Vec<String>],
     dry_run: bool,
     disposition: DeliveryDisposition,
+    mut diagnostics: Vec<String>,
 ) -> Result<Option<Fact>> {
     // The sender is the actor. Both `command_inject_managed` and
     // `command_inject_ledger` already hold a validated `sender_tool`; this
@@ -14259,7 +14438,8 @@ fn inject_wake_intent_with_room(
             disposition.guidance(target_tool)
         ),
     });
-    let evidence = commands.iter().map(|command| command.join(" ")).collect();
+    diagnostics.extend(commands.iter().map(|command| command.join(" ")));
+    let evidence = diagnostics;
     let fact = wake_fact(
         &actor,
         target_tool,
@@ -17957,6 +18137,7 @@ mod tests {
     #[test]
     fn urgent_non_controlling_message_is_refused_before_target_resolution() {
         let result = command_inject(InjectArgs {
+            retry_wake: None,
             json: true,
             dry_run: false,
             target: "target-does-not-need-to-exist".into(),
@@ -24938,6 +25119,7 @@ fn deliver_handoff(
         Err(error) => return record_only(format!("not injectable: {error}")),
     }
     let args = InjectArgs {
+        retry_wake: None,
         json: true,
         dry_run: false,
         target: target_tool.to_string(),
@@ -24954,6 +25136,19 @@ fn deliver_handoff(
     // Sender verification and lead/consent authorization run inside
     // `command_inject_inner`; a refusal lands here as record-only.
     match command_inject_inner(args, None) {
+        Ok(output) if output.body["data"]["inject"]["delivery_state"] == "failed" => {
+            let inject = &output.body["data"]["inject"];
+            let mut failed = record_only(
+                inject["delivery_reason"]
+                    .as_str()
+                    .unwrap_or("failed")
+                    .to_string(),
+            );
+            failed.wake_event_id = inject["wake_intent"]["event_id"]
+                .as_str()
+                .map(str::to_owned);
+            failed
+        }
         Ok(output) if output.exit_code == 0 => HandoffDelivery {
             mode: "inject".to_string(),
             status: "injected".to_string(),
@@ -25194,6 +25389,7 @@ fn wake_bound_pane(
         &evidence,
         false,
         DeliveryDisposition::QueuedAwaitingReceipt,
+        Vec::new(),
     )
     .ok()
     .flatten()

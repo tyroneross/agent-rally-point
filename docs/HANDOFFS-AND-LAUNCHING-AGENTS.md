@@ -16,6 +16,38 @@ rally capture <session> --lines 30          # snapshot what it's doing
 rally attach <session>                      # watch live  ·  rally stop <session> to halt
 ```
 
+## Automatic retries for managed tmux handoffs
+
+Use `rally say handoff` once. Rally records the handoff and calls the same injection
+path as `rally inject --handoff`. It retries transient pane identity reads after
+80 and 200 ms. A sandbox that cannot open the tmux socket needs a host with
+access to that socket. Running another command in the same sandbox cannot help.
+
+To authorize one receiver for recovery, set these variables in the trusted
+sender launcher **before** starting Codex. Use the actual receiver ID from
+`rally sessions --json`. The host hook and sender need the same room, sender
+tool, stable session ID, and tmux server. Keep these settings out of repo files.
+
+```sh
+export RALLY_SESSION_ID="$(uuidgen)"  # once for a new sender only
+export RALLY_TOOL_ID="codex:$RALLY_SESSION_ID"
+export RALLY_RETRY_TARGET="claude_code:reviewer-01"  # replace with the exact target
+codex
+```
+
+On Stop, the sender hook can retry one newly observed socket denial for that
+receiver. This opt-in lets the hook use its own tmux access. Unset
+`RALLY_RETRY_TARGET` to disable it. The hook reads the latest 24 events for
+the sender. It does not run a background queue. The CLI checks the sender
+lease, authority, original pane binding, open handoff, and reply history. It
+reserves one attempt per failed wake before touching the terminal. Unknown
+input layouts, drafts and missing host access can leave the handoff in the
+inbox. No automatic replay follows an uncertain write or a missing ACK.
+
+The original command reports its immediate result. `record_only` can precede
+a successful host retry. Check `rally replies --ref HANDOFF_ID --json` for
+receiver evidence. An acknowledgment confirms receipt only.
+
 ## Stable identity and transport are separate
 
 An ordinary parent shell exports `RALLY_SESSION_ID` once. Its child commands
