@@ -2570,6 +2570,16 @@ EOF
     [ "$host" = cursor ] && expected='{}'
     [ "$out" = "$expected" ] || { echo "$host: $out"; exit 1; }
     [ "$("$HOOK" after-write "$host" </dev/null)" = '{}' ] || exit 1
+    cat > "$ROWS" <<EOF
+{"data":{"recent":{"rows":[
+{"fact":{"kind":"wake","seq":9,"ref":"fact_dispatch","tool":"$host:mine","target":"codex:peer","status":"failed"}},
+{"fact":{"kind":"handoff","seq":8,"created_at":"$now","event_id":"fact_dispatch","tool":"$host:mine","target":"codex:peer"}}
+]}}}
+EOF
+    out=$("$HOOK" after-write "$host" </dev/null)
+    expected='{"systemMessage":"Handoff saved, delivery failed · fact_dispatch"}'
+    [ "$host" = cursor ] && expected='{}'
+    [ "$out" = "$expected" ] || { echo "$host: $out"; exit 1; }
   done
   exit 0
 )

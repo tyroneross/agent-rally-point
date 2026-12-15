@@ -179,6 +179,21 @@ lead selection and renewals do not produce receipts. The hook reads up to
 A per-session cursor in `.rally/.hook-seen` suppresses repeat events. Receipts
 are best effort. The ledger retains the full history.
 
+A sender sees `Handoff saved, delivery failed` if Rally recorded a failed
+live wake. The item remains in the inbox. Otherwise `Handoff sent` means
+Rally recorded the item. A sender-side `Handoff acknowledged` requires
+a matching receiver reply in `rally replies`. The hook checks up to eight
+outstanding IDs on ordinary turn ends, with a 500 ms read budget. No new
+turn is started to announce a receipt. Acceptance and completion are separate.
+
+For a managed Cursor Agent terminal registered with `--agent cursor` on
+tmux, a handoff uses a short prompt pointing to the inbox. Rally checks
+the bound pane for an empty Composer input, pastes the framed message and
+submits it only if the same pane displays the matching draft. An unfamiliar
+layout or a busy composer leaves the item pending. This applies to managed
+handoffs, not free text, the editor chat panel or an unregistered terminal.
+Check `rally replies --ref <id> --json` before deciding whether to retry.
+
 **Auto-claim leases follow writes.** A claim the before-write hook takes on
 the agent's behalf (summary `native-hook:before-write`) is renewed by a
 heartbeat only when one of its files was modified since the claim's current

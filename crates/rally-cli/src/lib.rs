@@ -12009,8 +12009,16 @@ fn command_inject_managed(
     } else {
         backend_runner.live_target(&session)
     };
-    let commands =
-        backend_runner.inject_commands(live_target.as_deref().unwrap_or(&session.target), &text);
+    let cursor_handoff = !is_text_inject
+        && session.agent == "cursor"
+        && backend_parsed == Backend::Tmux
+        && !session.daemon_registered;
+    let planned_target = live_target.as_deref().unwrap_or(&session.target);
+    let commands = if cursor_handoff {
+        backend_runner.cursor_handoff_commands(planned_target, &text)
+    } else {
+        backend_runner.inject_commands(planned_target, &text)
+    };
 
     // Plan F: ALWAYS write a typed Directive to the .rally ledger first.
     // This is the new canonical delivery contract — the daemon (rally-termd,
@@ -12144,12 +12152,20 @@ fn command_inject_managed(
         // Addition is delivered by NO backend.
         false
     } else {
-        match live_target.and_then(|target| backend_runner.inject_and_verify(&target, &wire_text)) {
+        match live_target.and_then(|target| {
+            if cursor_handoff {
+                backend_runner.send_cursor_handoff(&session, &target, &wire_text)
+            } else {
+                backend_runner.inject_and_verify(&target, &wire_text)
+            }
+        }) {
             Ok(true) => true,
             Ok(false) => {
                 legacy_sent_unverified = true;
                 false
             }
+            // The structured wake records failed_backend_inject. Keep the
+            // JSON stream parseable even on hosts that combine stdout/stderr.
             Err(_) => false,
         }
     };
@@ -14648,6 +14664,14 @@ fn backend_target(backend: Backend, session_id: &str) -> String {
 }
 
 fn handoff_prompt(session: &ManagedSession, handoff: &str) -> String {
+    // Cursor treats slashes in a long wake as composer commands. Keep the
+    // work description in the ledger and wake with the exact reference only.
+    if session.agent == "cursor" && session.backend == "tmux" {
+        return format!(
+            "Handoff {handoff}. Read rally inbox --tool {} --json. Acknowledge receipt with --handoff-state acked. Accept only authorized work. Completion requires an artifact with evidence.",
+            session.tool
+        );
+    }
     // Artifact-first completion: a bare `rally say resolve --ref <handoff>`
     // closes the handoff with free-text evidence only and projects as
     // resolved-unverified (see `store::RESOLVED_UNVERIFIED_STATUS`). The

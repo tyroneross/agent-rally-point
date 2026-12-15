@@ -2644,7 +2644,7 @@ fi
 strict="${RALLY_HOOK_STRICT:-0}"
 
 rally_root="$(find_rally_root 2>/dev/null || pwd)"
-printf '%s' "$rally_output" | RALLY_HOOK_STRICT="$strict" RALLY_HOOK_ROOT="$rally_root" RALLY_HOOK_SESSION="$session" RALLY_STATUS_JSON="${status_json:-}" RALLY_NEXT_JSON="${next_json:-}" node 3<<<"${receipts:-}" -e '
+printf '%s' "$rally_output" | RALLY_HOOK_STRICT="$strict" RALLY_HOOK_ROOT="$rally_root" RALLY_HOOK_SESSION="$session" RALLY_STATUS_JSON="${status_json:-}" RALLY_NEXT_JSON="${next_json:-}" RALLY_RECEIPT_BIN="$RALLY_BIN" node 3<<<"${receipts:-}" -e '
 const fs = require("fs");
 const raw = fs.readFileSync(0, "utf8");
 const phase = process.argv[1] || "idle";
@@ -2889,7 +2889,7 @@ function turnReceipts() {
     try { fs.mkdirSync(seen, {mode: 0o700}); } catch (_) {}
     if (!fs.lstatSync(seen).isDirectory()) return lines;
     // Establish a floor once, so enabling the hook never replays history.
-    const state = {since: Math.floor(Date.now()/1000)*1000, seq: 0, incoming: []};
+    const state = {since: Math.floor(Date.now()/1000)*1000, seq: 0, incoming: [], pending: []};
     let fresh = false;
     try {
       fs.writeFileSync(path, JSON.stringify(state), {flag:"wx", mode:0o600});
@@ -2897,12 +2897,13 @@ function turnReceipts() {
     } catch (e) {
       if (e.code !== "EEXIST" || phase !== "after-write") return lines;
       const st = fs.lstatSync(path);
-      if (!st.isFile() || st.size > 4096) return lines;
+      if (!st.isFile() || st.size > 8192) return lines;
       const prev = JSON.parse(fs.readFileSync(path, "utf8"));
       if (!Number.isSafeInteger(prev.since) || !Number.isSafeInteger(prev.seq)) return lines;
       state.since = prev.since;
       state.seq = prev.seq;
       if (Array.isArray(prev.incoming)) state.incoming = prev.incoming.slice(-32);
+      if (Array.isArray(prev.pending)) state.pending = prev.pending.slice(-8).filter(safeId);
     }
     if (phase !== "after-write") return lines;
     let rows = [];
@@ -2911,6 +2912,14 @@ function turnReceipts() {
       .filter(f => f?.tool === tool && safeId(f.event_id) && Number.isSafeInteger(f.seq)
         && f.seq > state.seq && Date.parse(f.created_at) >= state.since && labels.has(f.kind))
       .sort((a,b) => a.seq - b.seq);
+    // A durable handoff can survive a failed live write. Prefer the latest
+    // transport result for this exact event, never the state of a peer.
+    const wakes = new Map();
+    for (const row of (Array.isArray(rows) ? rows : [])) {
+      const f = row?.fact;
+      if (f?.kind === "wake" && f.tool === tool && safeId(f.ref)
+          && Number.isSafeInteger(f.seq) && f.seq > (wakes.get(f.ref)?.seq || 0)) wakes.set(f.ref, f);
+    }
     const incoming = next.actionable && safeId(next.fact?.event_id)
       ? (next.requires_human ? "Decision needed" : new Map([
           ["respond_to_handoff","Handoff received"], ["review_artifact","Review requested"]
@@ -2936,7 +2945,36 @@ function turnReceipts() {
         && replies.get(f.evidence.find(e => replies.has(e)));
       const id = (reply || f.kind === "release" || f.kind === "resolve") && safeId(f.ref)
         ? f.ref : f.event_id;
-      lines.push((reply || labels.get(f.kind)) + " · " + id);
+      if (f.kind === "handoff" && !reply && f.target && f.target !== tool) {
+        state.pending = state.pending.concat(id).slice(-8);
+      }
+      // An ACK written during this turn already has a receipt above.
+      if (reply && lines.some(l => l.endsWith(" · " + id))) continue;
+      const wake = f.kind === "handoff" && !reply && wakes.get(id);
+      const failed = wake && wake.target === f.target && wake.status === "failed";
+      lines.push((failed ? "Handoff saved, delivery failed" : reply || labels.get(f.kind)) + " · " + id);
+    }
+    // Only a canonical reply from the addressed actor upgrades a send.
+    // Check in one bounded read at turn end. Never wake, poll or retry delivery.
+    if (state.pending.length) {
+      try {
+        const result = require("child_process").execFileSync(process.env.RALLY_RECEIPT_BIN,
+          ["replies", ...state.pending.flatMap(id => ["--ref", id]), "--json"],
+          {encoding:"utf8", timeout:500, killSignal:"SIGKILL", stdio:["ignore","pipe","ignore"]});
+        for (const row of JSON.parse(result).data.replies.rows) {
+          const id = row?.event_id, answer = row?.reply, original = row?.fact;
+          if (!state.pending.includes(id) || original?.tool !== tool || original?.kind !== "handoff"
+              || original.event_id !== id || !original.target || answer?.receiver_answered !== true
+              || answer.by !== original.target || row.reply_fact?.ref !== id
+              || row.reply_fact.tool !== original.target || row.reply_fact.event_id !== answer.reply_event_id) continue;
+          const label = replies.get("protocol:event_kind=handoff." + answer.state);
+          if (!label) continue;
+          state.pending = state.pending.filter(value => value !== id);
+          const sent = lines.findIndex(l => l.endsWith(" · " + id));
+          if (sent >= 0) lines.splice(sent, 1);
+          lines.push(label + " · " + id);
+        }
+      } catch (_) { /* Keep unanswered IDs for the next ordinary turn. */ }
     }
     // Bound bursts. Keep a pending decision first and the latest outcome.
     if (!lines.length && !facts.length) return lines;

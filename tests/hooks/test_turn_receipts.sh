@@ -15,7 +15,7 @@ git init -q
 fire() { "$hook" "$1" codex <<<'{"session_id":"receipt-test"}'; }
 say() {
   "$RALLY_BIN" say "$@" --tool "$RALLY_TOOL_ID" --json |
-    python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["append_outcomes"][0]["fact"]["event_id"])'
+    python3 -c 'import json,sys; print(next(r["fact"]["event_id"] for r in json.load(sys.stdin)["data"]["append_outcomes"] if r["committed"] and r["fact"]["kind"] == sys.argv[1]))' "$1"
 }
 expect() {
   local actual
@@ -40,7 +40,10 @@ expect '{}'
   fire idle >/dev/null
   expect "{\"systemMessage\":\"Handoff received · “Review the login fix” · $handoff\"}"
   expect '{}'
+  say handoff --target codex:receipt-test --ref "$handoff" --handoff-state acked --subject Received --deliver local >/dev/null
 )
+expect "{\"systemMessage\":\"Handoff acknowledged · $handoff\"}"
+expect '{}'
 for i in {1..25}; do
   id=$(say artifact --subject "private body $i")
 done

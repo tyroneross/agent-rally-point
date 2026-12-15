@@ -1277,6 +1277,53 @@ impl BackendRunner {
         ]
     }
 
+    // Cursor consumes a trailing CR inside the paste burst. Unlike the
+    // Codex path, never erase a draft or send an unconditional second Enter.
+    pub(crate) fn cursor_handoff_commands(&self, target: &str, text: &str) -> Vec<Vec<String>> {
+        let mut paste = cmd![&self.tmux_bin, "send-keys", "-t", target, "-H"];
+        let mut bytes = frame_line_bytes(&self.deliverable(text));
+        bytes.pop(); // submit separately after checking the rendered input
+        paste.extend(hex_tokens(&bytes));
+        vec![
+            paste,
+            cmd![&self.tmux_bin, "send-keys", "-t", target, "Enter"],
+        ]
+    }
+
+    pub(crate) fn send_cursor_handoff(
+        &self,
+        session: &ManagedSession,
+        target: &str,
+        text: &str,
+    ) -> Result<bool> {
+        let payload = self.deliverable(text);
+        let check = || {
+            if session.tmux_binding.is_none() || self.live_target(session)? != target {
+                return Err(RallyError::Command(
+                    "Cursor pane binding unavailable".into(),
+                ));
+            }
+            self.capture(target, 0)
+        };
+        if payload.len() > 2048 || !cursor_input_matches(&check()?, None) {
+            return Err(RallyError::Command(
+                "Cursor input unavailable or busy; handoff remains in the inbox".into(),
+            ));
+        }
+        let commands = self.cursor_handoff_commands(target, text);
+        run_command_owned(&commands[0])?;
+        for delay in [180, 120, 200] {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            if cursor_input_matches(&check()?, Some(&payload)) {
+                run_command_owned(&commands[1])?;
+                return Ok(false); // transport only; the receiver must acknowledge
+            }
+        }
+        Err(RallyError::Command(
+            "Cursor input did not match the handoff; Enter withheld".into(),
+        ))
+    }
+
     pub(crate) fn inject(&self, target: &str, text: &str) -> Result<()> {
         // Recheck immediately before the tmux write. `live_target` validates
         // the registered pane generation earlier in the inject flow, but pane
@@ -2025,6 +2072,35 @@ fn frame_line_bytes(text: &str) -> Vec<u8> {
     out.extend_from_slice(PASTE_END);
     out.push(CR);
     out
+}
+
+// Match only the last Cursor composer, never a copy in the transcript.
+// The footer follows a blank line. Ignore wrapping but reject extra input.
+fn cursor_input_matches(screen: &str, expected: Option<&str>) -> bool {
+    let Some((_, tail)) = screen.rsplit_once("\n  → ") else {
+        return false;
+    };
+    let Some((input, footer)) = tail.split_once("\n\n") else {
+        return false;
+    };
+    // Fail closed on an unfamiliar layout. A shell prompt or a draft
+    // following a blank line must never count as a Cursor status bar.
+    let mut status = footer.trim().lines();
+    if !status
+        .next()
+        .is_some_and(|line| line.starts_with("Composer "))
+        || !status
+            .next()
+            .is_some_and(|line| line.trim().starts_with(['~', '/']))
+        || status.next().is_some()
+        || tail.contains("ctrl+c to stop")
+    {
+        return false;
+    }
+    match expected {
+        None => matches!(input, "Add a follow-up" | "Plan, search, build anything"),
+        Some(text) => input.split_whitespace().eq(text.split_whitespace()),
+    }
 }
 
 /// Encode raw bytes as the lowercase 2-hex-digit tokens `tmux send-keys -H`
@@ -3173,6 +3249,47 @@ mod tests {
             !iv_retry(&r, "rally-verify-token-ABC123 hello").unwrap(),
             "a successful tmux write remains sent-unverified without a receiver ACK"
         );
+    }
+
+    #[test]
+    fn cursor_handoff_only_submits_the_current_exact_input() {
+        use super::cursor_input_matches;
+        let screen =
+            |s: &str| format!("old\n  → Handoff fact_1\n\n  → {s}\n\n  Composer 2.5\n  ~/repo");
+        assert!(cursor_input_matches(&screen("Add a follow-up"), None));
+        assert!(!cursor_input_matches(
+            "old\n  → Handoff fact_1\n\n$ ",
+            Some("Handoff fact_1")
+        ));
+        assert!(!cursor_input_matches(
+            &screen("Handoff fact_1\n\n    draft"),
+            Some("Handoff fact_1")
+        ));
+        assert!(!cursor_input_matches(
+            &screen("Add a follow-up    ctrl+c to stop"),
+            None
+        ));
+        assert!(cursor_input_matches(
+            &format!("ctrl+c to stop\n{}", screen("Add a follow-up")),
+            None
+        ));
+        assert!(!cursor_input_matches(&screen("draft"), None));
+        assert!(cursor_input_matches(
+            &screen("Handoff\n    fact_1"),
+            Some("Handoff fact_1")
+        ));
+        for s in [
+            "new draft",
+            "Handoff fact_12",
+            "Handoff fact_1 extra",
+            "Add a follow-up",
+        ] {
+            assert!(!cursor_input_matches(&screen(s), Some("Handoff fact_1")));
+        }
+        assert!(!cursor_input_matches(
+            "shell $ Handoff fact_1",
+            Some("Handoff fact_1")
+        ));
     }
 
     #[test]
