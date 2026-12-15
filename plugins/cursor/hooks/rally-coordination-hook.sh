@@ -2863,7 +2863,7 @@ const judgment = hook?.judgment || parsed?.data?.judgment || {};
 const check = parsed?.data?.check || {};
 const next = parsed?.data?.next || {};
 // The Stop channel reaches a person. Only show a confirmed event or an
-// explicit request for a decision. Never render a peer subject or command.
+// explicit request for a decision. Quote a short single-line subject on receipt.
 function turnReceipts() {
   const labels = new Map([
     ["claim", "Claim acquired"], ["release", "Claim released"],
@@ -2917,7 +2917,13 @@ function turnReceipts() {
         ]).get(next.action)) : null;
     const item = incoming ? incoming + " · " + next.fact.event_id : "";
     if (item && !state.incoming.includes(item)) {
-      lines.push(item);
+      // The identifier stays whole. Peer text cannot escape its quotation
+      // or insert another line. Keep it out of the deduplication key.
+      const subject = [next.fact.subject, next.fact.summary]
+        .find(v => typeof v === "string" && v.trim()) || "";
+      const chars = Array.from(line(subject, 240).replace(/[“”«»]/g, "").trim());
+      const excerpt = chars.length > 40 ? chars.slice(0,39).join("").trimEnd() + "…" : chars.join("");
+      lines.push(excerpt ? incoming + " · “" + excerpt + "” · " + next.fact.event_id : item);
       state.incoming = state.incoming.concat(item).slice(-32);
     }
     for (const f of facts) {

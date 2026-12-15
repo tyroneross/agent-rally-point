@@ -31,9 +31,16 @@ claim=$(say claim --path hello.txt --subject test)
 expect "{\"systemMessage\":\"Claim acquired · $claim\"}"
 expect '{}'
 say release --ref "$claim" --subject done >/dev/null
-handoff=$(say handoff --to codex:other --subject pass)
+handoff=$(say handoff --to codex:other --subject "Review the login fix")
 expect "{\"systemMessage\":\"Claim released · $claim\\nHandoff sent · $handoff\"}"
 expect '{}'
+(
+  export RALLY_TOOL_ID=codex:other RALLY_SESSION_ID=other
+  fire start >/dev/null
+  fire idle >/dev/null
+  expect "{\"systemMessage\":\"Handoff received · “Review the login fix” · $handoff\"}"
+  expect '{}'
+)
 for i in {1..25}; do
   id=$(say artifact --subject "private body $i")
 done

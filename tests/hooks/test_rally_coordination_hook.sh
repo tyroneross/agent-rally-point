@@ -2616,7 +2616,7 @@ install_stub "$brief_stop_bin"
     if [ "$ph" = idle ]; then
       [[ "$out" == *"handed you a task"* ]] || exit 1
     else
-      [[ "$out" == '{"systemMessage":"Decision needed · fact_stop_18cc1f5f"}' ]] || exit 1
+      [[ "$out" == '{"systemMessage":"Decision needed · “needs a human call before anyone acts” · fact_stop_18cc1f5f"}' ]] || exit 1
     fi
     if printf '%s' "$out" | grep -q '"permissionDecision":"deny"'; then
       printf '%s: must never deny: %s\n' "$ph" "$out" >&2; exit 1

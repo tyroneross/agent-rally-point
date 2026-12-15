@@ -164,6 +164,9 @@ the corresponding adapter.
 ### Turn receipts
 
 A release names the original claim ID. A sent handoff names the new handoff ID.
+Incoming handoffs and review requests show a quoted, single-line description
+of up to 40 characters followed by the full ID. The receiving session reports
+the actionable item. This does not establish that a person read it.
 A reply identifies the original handoff and its recorded outcome. Check an ID
 with `rally recent --all --limit 100 --json`. An open claim alone stays silent.
 Use `rally check before-complete --tool <id> --strict --json` at actual task

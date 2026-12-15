@@ -720,8 +720,9 @@ src.forEach((raw, i) => {
     const value = m[2];
     if (value === "message") continue;                   // the sanitized variable
     // Human receipts have an independent, stricter boundary. Only fixed
-    // labels, counts and whole validated fact identifiers can cross it.
+    // labels, quoted single-line excerpts and validated IDs can cross it.
     if (t === "output(notices.length ? {systemMessage: notices.join(\"\\n\")} : {});"
+        && src.some(l => l.includes("Array.from(line(subject, 240)"))
         && src.some(l => l.includes("/^fact_[A-Za-z0-9_-]{1,72}$/.test(id)"))) continue;
     const entry = ALLOW.find(a => t === a.text);
     if (!entry) {
