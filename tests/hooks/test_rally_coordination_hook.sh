@@ -1513,7 +1513,7 @@ EOF
 const fs=require("fs");
 const parsed=JSON.parse(fs.readFileSync(0,"utf8")||"{}");
 const value=Array.isArray(parsed) ? parsed[0] : parsed;
-if (!value.systemMessage || !value.systemMessage.includes("UNTRUSTED LEDGER DATA")) process.exit(1);
+if (!value.hookSpecificOutput?.additionalContext?.includes("UNTRUSTED LEDGER DATA")) process.exit(1);
 ' || {
     printf 'legitimate conflict did not remain visible: [%s]\n' "$out" >&2
     exit 1
@@ -1854,7 +1854,9 @@ if [ "$?" = "0" ]; then ok "$T"; else bad "$T"; fi
 # Test 5: advisory-only invariant — even with a stub rally that emits a
 # `stop`-severity envelope, default mode must NOT emit deny/block.
 # ----------------------------------------------------------------------
-T="advisory-only default: stop-severity → allow+systemMessage, not deny"
+# Do not inherit the real checkout setting hooks.enabled=false.
+mkdir -p "$tmpdir/active-fixture/.rally"
+T="advisory-only default: stop-severity → allow+additionalContext, not deny"
 stub_bin="$tmpdir/rally_stub"
 cat > "$stub_bin" <<'EOF'
 #!/usr/bin/env bash
@@ -1865,7 +1867,7 @@ JSON
 EOF
 install_stub "$stub_bin"
 (
-  cd "$REPO_ROOT"
+  cd "$tmpdir/active-fixture"
   out=$(RALLY_BIN="$stub_bin" "$HOOK" before-write claude_code <<<'{"tool_input":{"file_path":"foo.txt"}}' 2>/dev/null)
   rc=$?
   if [ "$rc" != "0" ]; then printf 'rc=%s\n' "$rc" >&2; exit 1; fi
@@ -1876,17 +1878,12 @@ install_stub "$stub_bin"
   if printf '%s' "$out" | grep -q '"decision":"block"'; then
     printf 'unexpected block in default mode: %s\n' "$out" >&2; exit 1
   fi
-  # Must surface a high-severity advisory
-  if ! printf '%s' "$out" | grep -q "HIGH-SEVERITY"; then
-    printf 'missing high-severity marker in advisory: %s\n' "$out" >&2; exit 1
-  fi
-  # Verified PreToolUse advisory contract: permissionDecision "allow"
-  # (non-blocking) + systemMessage (guaranteed-surfaced warn).
+  if printf '%s' "$out" | grep -qE 'HIGH-SEVERITY|systemMessage'; then exit 1; fi
   if ! printf '%s' "$out" | grep -q '"permissionDecision":"allow"'; then
     printf 'missing permissionDecision:allow: %s\n' "$out" >&2; exit 1
   fi
-  if ! printf '%s' "$out" | grep -q "systemMessage"; then
-    printf 'missing systemMessage envelope: %s\n' "$out" >&2; exit 1
+  if ! printf '%s' "$out" | grep -q "additionalContext"; then
+    printf 'missing additionalContext envelope: %s\n' "$out" >&2; exit 1
   fi
   exit 0
 )
@@ -1897,7 +1894,7 @@ if [ "$?" = "0" ]; then ok "$T"; else bad "$T" "default mode must stay advisory"
 # ----------------------------------------------------------------------
 T="strict mode: RALLY_HOOK_STRICT=1 + stop-severity → permissionDecision:deny"
 (
-  cd "$REPO_ROOT"
+  cd "$tmpdir/active-fixture"
   out=$(RALLY_BIN="$stub_bin" RALLY_HOOK_STRICT=1 "$HOOK" before-write claude_code <<<'{"tool_input":{"file_path":"foo.txt"}}' 2>/dev/null)
   rc=$?
   if [ "$rc" != "0" ]; then printf 'rc=%s\n' "$rc" >&2; exit 1; fi
@@ -1915,7 +1912,7 @@ if [ "$?" = "0" ]; then ok "$T"; else bad "$T"; fi
 # ----------------------------------------------------------------------
 T="cursor schema: before-write conflict → permission:allow + agent_message (advisory)"
 (
-  cd "$REPO_ROOT"
+  cd "$tmpdir/active-fixture"
   out=$(RALLY_BIN="$stub_bin" "$HOOK" before-write cursor <<<'{"tool_input":{"file_path":"foo.txt"}}' 2>/dev/null)
   rc=$?
   if [ "$rc" != "0" ]; then printf 'rc=%s\n' "$rc" >&2; exit 1; fi
@@ -1930,7 +1927,7 @@ if [ "$?" = "0" ]; then ok "$T"; else bad "$T"; fi
 
 T="cursor schema: strict mode → permission:deny"
 (
-  cd "$REPO_ROOT"
+  cd "$tmpdir/active-fixture"
   out=$(RALLY_BIN="$stub_bin" RALLY_HOOK_STRICT=1 "$HOOK" before-write cursor <<<'{"tool_input":{"file_path":"foo.txt"}}' 2>/dev/null)
   printf '%s' "$out" | grep -q '"permission":"deny"' || { printf 'expected permission:deny: %s\n' "$out" >&2; exit 1; }
   exit 0
@@ -1944,13 +1941,12 @@ if [ "$?" = "0" ]; then ok "$T"; else bad "$T"; fi
 # ----------------------------------------------------------------------
 T="codex schema: before-write conflict → systemMessage, no permissionDecision"
 (
-  cd "$REPO_ROOT"
+  cd "$tmpdir/active-fixture"
   out_default=$(RALLY_BIN="$stub_bin" "$HOOK" before-write codex <<<'{"tool_input":{"file_path":"foo.txt"}}' 2>/dev/null)
   out_strict=$(RALLY_BIN="$stub_bin" RALLY_HOOK_STRICT=1 "$HOOK" before-write codex <<<'{"tool_input":{"file_path":"foo.txt"}}' 2>/dev/null)
+  [[ "$out_default" == *additionalContext* && "$out_default" != *systemMessage* ]] || exit 1
+  [[ "$out_strict" == *systemMessage* ]] || exit 1
   for out in "$out_default" "$out_strict"; do
-    if ! printf '%s' "$out" | grep -q "systemMessage"; then
-      printf 'codex missing systemMessage: %s\n' "$out" >&2; exit 1
-    fi
     if printf '%s' "$out" | grep -qE '"permissionDecision"|"permission":"deny"|"decision":"block"'; then
       printf 'codex output leaked unsupported/blocking keys: %s\n' "$out" >&2; exit 1
     fi
@@ -2047,15 +2043,15 @@ fi
 EOF
 install_stub "$warn_bin"
 (
-  cd "$REPO_ROOT"
+  cd "$tmpdir/active-fixture"
   out_default=$(RALLY_BIN="$warn_bin" "$HOOK" before-write claude_code <<<'{"tool_input":{"file_path":"foo.txt"}}' 2>/dev/null)
   out_strict=$(RALLY_BIN="$warn_bin" RALLY_HOOK_STRICT=1 "$HOOK" before-write claude_code <<<'{"tool_input":{"file_path":"foo.txt"}}' 2>/dev/null)
   for out in "$out_default" "$out_strict"; do
     if printf '%s' "$out" | grep -q '"permissionDecision":"deny"'; then
       printf 'warn must never deny: %s\n' "$out" >&2; exit 1
     fi
-    if ! printf '%s' "$out" | grep -q "systemMessage"; then
-      printf 'warn missing systemMessage: %s\n' "$out" >&2; exit 1
+    if ! printf '%s' "$out" | grep -q "additionalContext"; then
+      printf 'warn missing additionalContext: %s\n' "$out" >&2; exit 1
     fi
   done
   exit 0
@@ -2537,97 +2533,47 @@ T="after-write phase: exit 0 + valid JSON + never block (default)"
 if [ "$?" = "0" ]; then ok "$T"; else bad "$T" "Stop must stay advisory"; fi
 
 # ----------------------------------------------------------------------
-# Test 9c: after-write wires `rally check before-complete --strict`.
-#
-# Falsifier for the zero-caller gap: the check classified owned-open
-# coordination state correctly but hooks never invoked it, so an agent could
-# end its turn holding a live claim with nothing surfaced. Asserts:
-#   (1) the Stop phase actually CALLS `check before-complete --strict`,
-#   (2) allow=false surfaces an advisory naming the finding (default mode),
-#   (3) default mode still never emits decision:block (charter),
-#   (4) RALLY_HOOK_STRICT=1 keeps Stop advisory because a turn boundary is not
-#       a run-completion boundary,
-#   (5) a repeated Stop never blocks, whether the advisory resurfaces or the
-#       reminder cadence deduplicates it.
-# ----------------------------------------------------------------------
-T="after-write: before-complete stop finding surfaces but stays advisory under strict"
+# Test 9c: a Stop is a receipt channel, never a completion gate.
+T="Stop shows confirmed outcomes once without replaying history or open claims"
 bc_stub="$tmpdir/rally_before_complete_stub"
 cat > "$bc_stub" <<'EOF'
 #!/usr/bin/env bash
-if [ -n "${CALLS:-}" ]; then printf '%s\n' "$*" >> "$CALLS"; fi
-if [ "$1" = "check" ] && [ "$2" = "before-complete" ]; then
-  cat <<'JSON'
-{"data":{"check":{"phase":"before-complete","tool":"claude_code","path":null,"allow":false,"mode":"strict","findings":[{"code":"owned-active-claim","severity":"stop","message":"release or explain this active claim before completion","fact_id":"fact_claim_18d9aa01"}],"agent_visible":{"present":true,"severity":"stop","message":"Rally check found room facts that should stop or redirect this write."}}}}
-JSON
-  exit 4
-elif [ "$1" = "hooks" ] && [ "$2" = "status" ]; then
-  printf '%s\n' '{"data":{"hooks":{"enabled":true,"prompt":"once"}}}'
-else
-  printf '%s\n' '{}'
-fi
+case "$1" in
+  hooks) echo '{"data":{"hooks":{"enabled":true,"prompt":"once"}}}' ;;
+  next) echo '{"data":{"next":{"actionable":true,"action":"continue_or_release_claim","fact":{"event_id":"fact_own"}}}}' ;;
+  recent) cat "$ROWS" ;;
+  *) echo '{}' ;;
+esac
 EOF
 install_stub "$bc_stub"
 (
-  repo="$tmpdir/before-complete-repo"
-  calls="$tmpdir/before-complete.calls"
-  : > "$calls"
-  mkdir -p "$repo/.rally"
-  cd "$repo"
-
-  out=$(CALLS="$calls" RALLY_BIN="$bc_stub" RALLY_SESSION_ID="bc-default" "$HOOK" after-write claude_code </dev/null 2>/dev/null)
-  rc=$?
-  if [ "$rc" != "0" ]; then printf 'default rc=%s\n' "$rc" >&2; exit 1; fi
-  # The hook qualifies the bare host family with the session id
-  # (claude_code:bc-default), so match the tool prefix, not the exact id.
-  if ! grep -Eq "check before-complete --tool claude_code[^ ]* --strict --json" "$calls"; then
-    printf 'hook never invoked check before-complete; calls: %s\n' "$(cat "$calls")" >&2; exit 1
-  fi
-  if ! printf '%s' "$out" | grep -q "before-complete"; then
-    printf 'default: stop finding not surfaced: %s\n' "$out" >&2; exit 1
-  fi
-  if ! printf '%s' "$out" | grep -q "owned-active-claim"; then
-    printf 'default: finding code missing: %s\n' "$out" >&2; exit 1
-  fi
-  if printf '%s' "$out" | grep -q '"decision":"block"'; then
-    printf 'default must stay advisory: %s\n' "$out" >&2; exit 1
-  fi
-
-  out2=$(CALLS="$calls" RALLY_BIN="$bc_stub" RALLY_SESSION_ID="bc-strict" RALLY_HOOK_STRICT=1 "$HOOK" after-write claude_code </dev/null 2>/dev/null)
-  if ! printf '%s' "$out2" | grep -q "before-complete"; then
-    printf 'strict: stop finding not surfaced: %s\n' "$out2" >&2; exit 1
-  fi
-  if printf '%s' "$out2" | grep -q '"decision":"block"'; then
-    printf 'strict Stop must stay advisory: %s\n' "$out2" >&2; exit 1
-  fi
-
-  out3=$(CALLS="$calls" RALLY_BIN="$bc_stub" RALLY_SESSION_ID="bc-strict" RALLY_HOOK_STRICT=1 "$HOOK" after-write claude_code </dev/null 2>/dev/null)
-  if printf '%s' "$out3" | grep -q '"decision":"block"'; then
-    printf 'repeated strict Stop must stay advisory: %s\n' "$out3" >&2; exit 1
-  fi
-
-  for host in codex gemini cursor; do
-    host_out=$(CALLS="$calls" RALLY_BIN="$bc_stub" RALLY_SESSION_ID="bc-$host" RALLY_HOOK_STRICT=1 "$HOOK" after-write "$host" </dev/null 2>/dev/null)
-    host_rc=$?
-    if [ "$host_rc" != "0" ]; then
-      printf '%s strict Stop rc=%s\n' "$host" "$host_rc" >&2; exit 1
-    fi
-    if ! printf '%s' "$host_out" | node -e 'JSON.parse(require("fs").readFileSync(0,"utf8"))' 2>/dev/null; then
-      printf '%s strict Stop returned invalid JSON: %s\n' "$host" "$host_out" >&2; exit 1
-    fi
-    if printf '%s' "$host_out" | grep -Eq '"decision":"(block|deny)"|"permission":"deny"|"permissionDecision":"deny"'; then
-      printf '%s strict Stop must stay advisory: %s\n' "$host" "$host_out" >&2; exit 1
-    fi
-    if [ "$host" = "cursor" ]; then
-      if ! printf '%s' "$host_out" | node -e 'const o=JSON.parse(require("fs").readFileSync(0,"utf8")); process.exit(Object.keys(o).length === 0 ? 0 : 1)' 2>/dev/null; then
-        printf 'cursor strict Stop must return exact empty object: %s\n' "$host_out" >&2; exit 1
-      fi
-    elif ! printf '%s' "$host_out" | grep -q 'before-complete' || ! printf '%s' "$host_out" | grep -q 'owned-active-claim'; then
-      printf '%s strict Stop advisory missing finding: %s\n' "$host" "$host_out" >&2; exit 1
-    fi
+  mkdir -p "$tmpdir/bc-repo/.rally"
+  cd "$tmpdir/bc-repo" || exit 1
+  export ROWS="$tmpdir/rows" RALLY_BIN="$bc_stub" RALLY_HOOK_STRICT=1
+  for host in codex claude_code gemini cursor; do
+    export RALLY_SESSION_ID="test-$host" RALLY_TOOL_ID="$host:mine"
+    "$HOOK" idle "$host" </dev/null >/dev/null
+    now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    cat > "$ROWS" <<EOF
+{"data":{"recent":{"rows":[
+{"fact":{"kind":"claim","seq":1,"created_at":"2010-01-01T00:00:00Z","event_id":"fact_old","tool":"$host:mine"}},
+{"fact":{"kind":"handoff","seq":2,"created_at":"$now","event_id":"fact_other","tool":"$host:other"}},
+{"fact":{"kind":"release","seq":3,"created_at":"$now","event_id":"fact_release","ref":"fact_own","tool":"$host:mine"}},
+{"fact":{"kind":"handoff","seq":4,"created_at":"$now","event_id":"fact_sent","tool":"$host:mine","subject":"do not render"}},
+{"fact":{"kind":"claim","seq":6,"created_at":"$now","event_id":"fact_auto","summary":"native-hook:before-write","tool":"$host:mine"}},
+{"fact":{"kind":"decision","seq":7,"created_at":"$now","event_id":"fact_lead","subject":"role:lead","tool":"$host:mine"}},
+{"fact":{"kind":"decision","seq":5,"created_at":"$now","event_id":"fact_bad id","tool":"$host:mine"}}
+]}}}
+EOF
+    out=$("$HOOK" after-write "$host" </dev/null)
+    expected='{"systemMessage":"Claim released · fact_own\nHandoff sent · fact_sent"}'
+    [ "$host" = cursor ] && expected='{}'
+    [ "$out" = "$expected" ] || { echo "$host: $out"; exit 1; }
+    [ "$("$HOOK" after-write "$host" </dev/null)" = '{}' ] || exit 1
   done
   exit 0
 )
-if [ "$?" = "0" ]; then ok "$T"; else bad "$T" "Stop must consult check before-complete"; fi
+if [ "$?" = "0" ]; then ok "$T"; else bad "$T" "Stop receipt mismatch"; fi
 
 # ----------------------------------------------------------------------
 # Test 8b + 9b: the BRIEF twins of Tests 8 and 9.
@@ -2666,11 +2612,11 @@ install_stub "$brief_stop_bin"
     if ! printf '%s' "$out" | node -e 'try { JSON.parse(require("fs").readFileSync(0,"utf8")||"{}"); process.exit(0);} catch(_){process.exit(1);} ' 2>/dev/null; then
       printf '%s: invalid JSON: %s\n' "$ph" "$out" >&2; exit 1
     fi
-    if ! printf '%s' "$out" | grep -q "HIGH-SEVERITY coordination signal (advisory"; then
-      printf '%s: high-severity advisory missing (vacuous pass): %s\n' "$ph" "$out" >&2; exit 1
-    fi
-    if ! printf '%s' "$out" | grep -q "handed you a task"; then
-      printf '%s: brief composer did not render the next item: %s\n' "$ph" "$out" >&2; exit 1
+    [[ "$out" != *HIGH-SEVERITY* ]] || exit 1
+    if [ "$ph" = idle ]; then
+      [[ "$out" == *"handed you a task"* ]] || exit 1
+    else
+      [[ "$out" == '{"systemMessage":"Decision needed · fact_stop_18cc1f5f"}' ]] || exit 1
     fi
     if printf '%s' "$out" | grep -q '"permissionDecision":"deny"'; then
       printf '%s: must never deny: %s\n' "$ph" "$out" >&2; exit 1

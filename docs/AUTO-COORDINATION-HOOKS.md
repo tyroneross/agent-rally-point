@@ -159,7 +159,22 @@ the corresponding adapter.
 | `PreToolUse` — native transaction | When the installed binary reports `before-write` in `rally hook capabilities`, the wrapper execs `rally hook before-write` and that one process does the whole transaction: envelope parse, O33-A classification, hooks-status, working status, per-target check, unowned filter, auto-claim, dedupe and host-envelope render, under a single self-enforced deadline. The rows below describe the behaviour, which is identical on both paths; a binary without the subcommand falls back to the shell/Node pipeline they originally described. `RALLY_NATIVE_HOOK=off` forces the fallback; `RALLY_HOOK_TRACE=1` emits one stderr line of per-stage timings. The capability verdict is cached per binary in `.rally/.hook-seen/native-probe.*.seen`, keyed on the binary's size and fractional mtime. |
 | `PreToolUse` — named mutation | Extracts and canonicalizes every declared target against the validated event `cwd` and physical Rally root. It posts `state=working` once, checks every target before any claim, reads room ownership once, and then creates one aggregate repeated-path claim for the targets not already covered by that agent's claim. If any target denies, times out, errors, or escapes the root, the whole automatic claim is skipped; no prefix is claimed. Advisory `allow: true` warnings remain visible and do not turn into a denial. |
 | `PreToolUse` — unknown or malformed | Inside an enabled Rally repo, fails open with exact `{}`, one bounded rate-limited stderr diagnostic, and zero Rally status/check/claim calls. Outside a Rally repo or when hooks are disabled, it is silent. It never treats an arbitrary `path` field as write ownership. |
-| `Stop` | At turn end (hook phase `after-write`), posts `state=idle` with a next check-in, runs `rally next`, and surfaces any pending coordination obligation or peer status change as an advisory `systemMessage`. Parity with Codex's `Stop` hook; never blocks turn completion, including under strict mode. |
+| `Stop` | Posts the idle heartbeat and reads actionable work and recent events. Codex, Claude and Gemini display new outcomes with copyable IDs. Cursor returns an empty response. A turn ending never blocks completion. |
+
+### Turn receipts
+
+A release names the original claim ID. A sent handoff names the new handoff ID.
+A reply identifies the original handoff and its recorded outcome. Check an ID
+with `rally recent --all --limit 100 --json`. An open claim alone stays silent.
+Use `rally check before-complete --tool <id> --strict --json` at actual task
+closeout. The hook never releases a claim on its own.
+
+Routine pre-write guidance goes to the model on Codex and Claude. Strict
+decisions retain the host behavior described below. Automatic file claims,
+lead selection and renewals do not produce receipts. The hook reads up to
+24 recent rows for the current actor and groups bursts into three lines.
+A per-session cursor in `.rally/.hook-seen` suppresses repeat events. Receipts
+are best effort. The ledger retains the full history.
 
 **Auto-claim leases follow writes.** A claim the before-write hook takes on
 the agent's behalf (summary `native-hook:before-write`) is renewed by a

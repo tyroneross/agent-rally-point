@@ -719,6 +719,10 @@ src.forEach((raw, i) => {
   while ((m = SINK.exec(raw)) !== null) {
     const value = m[2];
     if (value === "message") continue;                   // the sanitized variable
+    // Human receipts have an independent, stricter boundary. Only fixed
+    // labels, counts and whole validated fact identifiers can cross it.
+    if (t === "output(notices.length ? {systemMessage: notices.join(\"\\n\")} : {});"
+        && src.some(l => l.includes("/^fact_[A-Za-z0-9_-]{1,72}$/.test(id)"))) continue;
     const entry = ALLOW.find(a => t === a.text);
     if (!entry) {
       problems.push("line " + (i + 1) + " writes " + m[1] + " from `" + value + "`, which is neither the sanitized `message` nor allowlisted: " + t.slice(0, 120));
@@ -772,7 +776,7 @@ const joined = src.join("\n");
   // human-only channel is outside the requirement rather than an exception to
   // it, and the per-span controls (the unforgeable "(untrusted)" stamp, the
   // guillemet exclusion in scrub, hook-authored headline) run on every path.
-  "const labelled = hasLedgerData && audience === \"model\";",
+  "const labelled = hasLedgerData && audience === \"model\" && !codexStrict;",
   // brief verbosity swaps the full preamble for SHORT_TAG after the first
   // showing. Both label strings start with PREAMBLE_MARK, which stripLabel()
   // removes from every peer string, so the label stays hook-authored.

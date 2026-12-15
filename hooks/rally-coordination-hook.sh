@@ -1969,7 +1969,7 @@ fi
 
 # --- One rally process per lifecycle hook (`rally hook batch`) -------------
 # start / idle / after-write used to spawn rally 6 / 4 / 5 times (hooks
-# status, enter, room, next, status read, check before-complete, and the idle
+# status, enter, room, next, status read and the idle
 # heartbeat). A binary that advertises `hook batch` runs that exact list, in
 # the same order, in ONE process: each op through the same command path and
 # render as a separate invocation, under its own budget, with stdout returned
@@ -2066,9 +2066,6 @@ if [ "$have_node" = "1" ] && [ "$_rally_batch_opt_out" = "0" ] && \
           _rb_add status 400 status read --json
         else
           _rb_add status 400 status read --json
-          if [ "$phase" = "after-write" ]; then
-            _rb_add before_complete 750 check before-complete --tool "$tool" --strict --json
-          fi
           _rb_add next 750 next --tool "$tool" --audit --json
         fi
         if [ -n "$_rb_wake" ]; then
@@ -2610,27 +2607,15 @@ elif [ "$phase" = "before-write" ]; then
   fi
 else
   status_json=""
-  before_complete_json=""
   if [ "$_rally_batched" = "1" ]; then
     status_json="$(_rb_value status || true)"
-  elif [ "$phase" = "after-write" ] || [ "$phase" = "idle" ]; then
+  elif [ "$phase" = "idle" ]; then
     status_json="$(rally_timeout_ms 400 status read --json 2>/dev/null || true)"
   fi
+  # A turn boundary is not task completion. Read confirmed outcomes, never
+  # infer a release from a claim disappearing or a check timing out.
   if [ "$phase" = "after-write" ]; then
-    # Stop-phase completion gate: `rally check before-complete --strict`
-    # classifies coordination state this session still owns (active claims,
-    # own blockers) but previously had zero hook callers — an agent could end
-    # its turn holding a live claim and nothing surfaced. The verdict rides a
-    # side channel (RALLY_BEFORE_COMPLETE_JSON) so the brief composer cannot
-    # swallow it. Fail-open on any CLI error/timeout, per the charter; the
-    # translator below always renders Stop as advisory. Strict mode is a
-    # mutation-boundary control; one conversation turn ending is not proof
-    # that the agent completed or abandoned the work behind an active claim.
-    if [ "$_rally_batched" = "1" ]; then
-      before_complete_json="$(_rb_value before_complete || true)"
-    else
-      before_complete_json="$(rally_timeout_ms 750 check before-complete --tool "$tool" --strict --json 2>/dev/null || true)"
-    fi
+    receipts="$(rally_timeout_ms 750 recent --tool "$tool" --limit 24 --json 2>/dev/null || true)"
   fi
   if [ "$_rally_batched" = "1" ]; then
     rally_output="$(_rb_value next || true)"
@@ -2659,7 +2644,7 @@ fi
 strict="${RALLY_HOOK_STRICT:-0}"
 
 rally_root="$(find_rally_root 2>/dev/null || pwd)"
-printf '%s' "$rally_output" | RALLY_HOOK_STRICT="$strict" RALLY_HOOK_ROOT="$rally_root" RALLY_HOOK_SESSION="$session" RALLY_STATUS_JSON="${status_json:-}" RALLY_NEXT_JSON="${next_json:-}" RALLY_BEFORE_COMPLETE_JSON="${before_complete_json:-}" node -e '
+printf '%s' "$rally_output" | RALLY_HOOK_STRICT="$strict" RALLY_HOOK_ROOT="$rally_root" RALLY_HOOK_SESSION="$session" RALLY_STATUS_JSON="${status_json:-}" RALLY_NEXT_JSON="${next_json:-}" node 3<<<"${receipts:-}" -e '
 const fs = require("fs");
 const raw = fs.readFileSync(0, "utf8");
 const phase = process.argv[1] || "idle";
@@ -2877,6 +2862,92 @@ const hook = parsed?.data?.hook || {};
 const judgment = hook?.judgment || parsed?.data?.judgment || {};
 const check = parsed?.data?.check || {};
 const next = parsed?.data?.next || {};
+// The Stop channel reaches a person. Only show a confirmed event or an
+// explicit request for a decision. Never render a peer subject or command.
+function turnReceipts() {
+  const labels = new Map([
+    ["claim", "Claim acquired"], ["release", "Claim released"],
+    ["handoff", "Handoff sent"], ["blocker", "Blocker raised"],
+    ["resolve", "Item resolved"], ["decision", "Decision recorded"],
+    ["artifact", "Artifact submitted"]
+  ]);
+  const replies = new Map([
+    ["protocol:event_kind=handoff.acked", "Handoff acknowledged"],
+    ["protocol:event_kind=handoff.accepted", "Handoff accepted"],
+    ["protocol:event_kind=handoff.rejected", "Handoff declined"]
+  ]);
+  const safeId = id => typeof id === "string" && /^fact_[A-Za-z0-9_-]{1,72}$/.test(id);
+  const lines = [];
+  const session = process.env.RALLY_HOOK_SESSION;
+  if (!session || tool.startsWith("cursor")) return lines;
+  const dir = process.env.RALLY_HOOK_ROOT + "/.rally";
+  const seen = dir + "/.hook-seen";
+  const key = require("crypto").createHash("sha256").update(JSON.stringify([tool, session])).digest("hex");
+  const path = seen + "/" + key + ".receipts";
+  try {
+    if (!fs.lstatSync(dir).isDirectory()) return lines;
+    try { fs.mkdirSync(seen, {mode: 0o700}); } catch (_) {}
+    if (!fs.lstatSync(seen).isDirectory()) return lines;
+    // Establish a floor once, so enabling the hook never replays history.
+    const state = {since: Math.floor(Date.now()/1000)*1000, seq: 0, incoming: []};
+    let fresh = false;
+    try {
+      fs.writeFileSync(path, JSON.stringify(state), {flag:"wx", mode:0o600});
+      fresh = true;
+    } catch (e) {
+      if (e.code !== "EEXIST" || phase !== "after-write") return lines;
+      const st = fs.lstatSync(path);
+      if (!st.isFile() || st.size > 4096) return lines;
+      const prev = JSON.parse(fs.readFileSync(path, "utf8"));
+      if (!Number.isSafeInteger(prev.since) || !Number.isSafeInteger(prev.seq)) return lines;
+      state.since = prev.since;
+      state.seq = prev.seq;
+      if (Array.isArray(prev.incoming)) state.incoming = prev.incoming.slice(-32);
+    }
+    if (phase !== "after-write") return lines;
+    let rows = [];
+    try { rows = JSON.parse(fs.readFileSync(3, "utf8")).data.recent.rows; } catch (_) {}
+    const facts = (!fresh && Array.isArray(rows) ? rows : []).map(r => r?.fact)
+      .filter(f => f?.tool === tool && safeId(f.event_id) && Number.isSafeInteger(f.seq)
+        && f.seq > state.seq && Date.parse(f.created_at) >= state.since && labels.has(f.kind))
+      .sort((a,b) => a.seq - b.seq);
+    const incoming = next.actionable && safeId(next.fact?.event_id)
+      ? (next.requires_human ? "Decision needed" : new Map([
+          ["respond_to_handoff","Handoff received"], ["review_artifact","Review requested"]
+        ]).get(next.action)) : null;
+    const item = incoming ? incoming + " · " + next.fact.event_id : "";
+    if (item && !state.incoming.includes(item)) {
+      lines.push(item);
+      state.incoming = state.incoming.concat(item).slice(-32);
+    }
+    for (const f of facts) {
+      if (f.seq <= state.seq) continue;
+      state.seq = f.seq;
+      if (f.kind === "claim" && (f.summary === "native-hook:before-write" ||
+          String(f.subject || "").startsWith("auto-claim "))) continue;
+      if (f.kind === "decision" && f.subject === "role:lead") continue;
+      const reply = f.kind === "handoff" && Array.isArray(f.evidence)
+        && replies.get(f.evidence.find(e => replies.has(e)));
+      const id = (reply || f.kind === "release" || f.kind === "resolve") && safeId(f.ref)
+        ? f.ref : f.event_id;
+      lines.push((reply || labels.get(f.kind)) + " · " + id);
+    }
+    // Bound bursts. Keep a pending decision first and the latest outcome.
+    if (!lines.length && !facts.length) return lines;
+    if (lines.length > 3) lines.splice(1, lines.length - 2, "More updates");
+    const tmp = path + "." + process.pid;
+    fs.writeFileSync(tmp, JSON.stringify(state), {flag:"wx", mode:0o600});
+    fs.renameSync(tmp, path);
+  } catch (_) { /* Receipt tracking is best effort. */ }
+  return lines;
+}
+if (phase !== "before-write") {
+  const notices = turnReceipts();
+  if (phase === "after-write") {
+    output(notices.length ? {systemMessage: notices.join("\n")} : {});
+    process.exit(0);
+  }
+}
 let visible = hook?.agent_visible || judgment?.agent_visible || check?.agent_visible || parsed?.agent_visible || next?.agent_visible || {};
 // An agent_visible built by the rally binary is itself derived from ledger
 // facts, so anything arriving on that path counts as untrusted and earns the
@@ -3789,37 +3860,6 @@ if (!briefMode && (!visible || !visible.present) && promptMode === "always" && p
   };
 }
 
-// ---- before-complete gate (Stop phase / after-write) --------------------
-// `rally check before-complete --strict` classifies coordination state this
-// session still owns (active claims, own blockers). Its verdict arrives on a
-// side channel so neither the brief composer nor the next-envelope fallbacks
-// above can swallow it: allow=false OVERRIDES whatever they rendered, because
-// an unreleased claim outranks any notification. Stop stays advisory in every
-// mode: it marks a turn boundary, not a run-completion boundary.
-// Finding codes are rally-authored constants; fact ids are ledger data and go
-// through ident() like every other identifier.
-if (phase === "after-write") {
-  let bcParsed = {};
-  try { bcParsed = JSON.parse(process.env.RALLY_BEFORE_COMPLETE_JSON || "{}"); } catch (_) {}
-  const bcCheck = (bcParsed && bcParsed.data && bcParsed.data.check) || {};
-  if (bcCheck.allow === false) {
-    const bcFindings = Array.isArray(bcCheck.findings) ? bcCheck.findings : [];
-    const bcDetail = bcFindings
-      .filter(f => f && f.severity === "stop")
-      .slice(0, 3)
-      .map(f => ident(String(f.code || "finding"), 40) + " " + ident(String(f.fact_id || "?"), 60))
-      .join("; ");
-    visible = {
-      present: true,
-      severity: "stop",
-      message: "Rally before-complete: this session still owns open coordination state — release or explain it before finishing"
-        + (bcDetail ? ": " + bcDetail : "")
-        + " · details: rally check before-complete --tool " + BRIEF_SELF + " --strict --json"
-    };
-    hasLedgerData = true;
-  }
-}
-
 if (!visible.present) { output({}); process.exit(0); }
 
 const event = nativeEvent(tool, phase);
@@ -3842,11 +3882,11 @@ const highSeverity = severity === "stop" || allow === false;
 // boundary. A Stop callback fires after every ordinary turn, when holding a
 // claim is expected and must not trap the agent in a completion loop.
 const stop = strict && highSeverity && phase === "before-write";
-const decorated = highSeverity
-  ? (stop
-      ? `⚠️ HIGH-SEVERITY coordination signal (STRICT MODE — BLOCKING): ${rawMessage}`
-      : `⚠️ HIGH-SEVERITY coordination signal (advisory — not blocking at this lifecycle boundary): ${rawMessage}`)
-  : rawMessage;
+const codexStrict = stop && (tool === "codex" || tool.startsWith("codex:"));
+const conflictId = codexStrict && (visible.fact_id || (Array.isArray(check.findings)
+  && check.findings.find(f => f?.severity === "stop")?.fact_id));
+const decorated = !stop ? rawMessage : !codexStrict ? "Edit blocked. " + rawMessage
+  : conflictId ? "Rally conflict · " + ident(conflictId, 80) : "Rally conflict. " + rawMessage;
 // SEC-004: this is the ONLY place the trust label is added, and the decision
 // reads `hasLedgerData` — provenance — never the message text. Every untrusted
 // string reaching `decorated` has already been through stripLabel(), so the
@@ -3885,7 +3925,7 @@ function preambleAlreadyShown() {
     return st.isFile() && !st.isSymbolicLink();
   } catch (_) { return false; }
 }
-const labelled = hasLedgerData && audience === "model";
+const labelled = hasLedgerData && audience === "model" && !codexStrict;
 const useShortTag = labelled && briefNotices && preambleAlreadyShown();
 const message = labelled ? (useShortTag ? SHORT_TAG : UNTRUSTED_PREAMBLE) + decorated : decorated;
 function markPreambleShown() {
@@ -3917,7 +3957,7 @@ function markPreambleShown() {
 // Strict-mode blocks occur only on before-write, which is intentionally outside
 // this per-turn dedupe. Stop reminders use the same bounded cadence in every
 // mode so a claim-holding agent is informed without being trapped each turn.
-if ((phase === "idle" || phase === "after-write") && !stop) {
+if (phase === "idle" && !stop) {
   try {
     const root = process.env.RALLY_HOOK_ROOT || process.cwd();
     const sess = (process.env.RALLY_HOOK_SESSION || "anon").replace(/[^A-Za-z0-9_.:-]/g, "_");
@@ -4076,14 +4116,14 @@ if (tool === "gemini" || tool.startsWith("gemini")) {
     // suppresses it after that semantic error, so the model gets nothing;
     // adding "allow" here would silently re-break the fix. Async handlers are
     // the exception and do preserve it. The rally hook is synchronous.
-    // STRICT IS DELIBERATELY UNCHANGED. Codex does support deny +
+    // Strict mode keeps its existing UI-only envelope. Codex does support deny +
     // permissionDecisionReason, but "codex schema: before-write conflict"
     // pins one key and no permissionDecision in BOTH modes, and widening
     // strict is a blocking-semantics change this fix has no mandate for.
     // Recorded as a separate question, not smuggled in here.
     output(stop
       ? {systemMessage: message}
-      : {hookSpecificOutput: {hookEventName: event, additionalContext: message}, systemMessage: message});
+      : {hookSpecificOutput: {hookEventName: event, additionalContext: message}});
   } else if (event === "Stop") {
     output({systemMessage: message});
   } else {
@@ -4111,10 +4151,10 @@ if (tool === "gemini" || tool.startsWith("gemini")) {
     // permissionDecision "allow" is kept: it suppresses the permission prompt
     // and is accepted here (unlike Codex, which errors on a bare allow).
     // permissionDecisionReason is dropped from the allow path — it is dead
-    // weight the model never receives; systemMessage already serves the human.
+    // weight the model never receives. Routine advisories stay model-only.
     output(stop
       ? {hookSpecificOutput: {hookEventName: event, permissionDecision: "deny", permissionDecisionReason: message}}
-      : {hookSpecificOutput: {hookEventName: event, permissionDecision: "allow", additionalContext: message}, systemMessage: message});
+      : {hookSpecificOutput: {hookEventName: event, permissionDecision: "allow", additionalContext: message}});
   } else if (event === "Stop") {
     output(stop ? {decision: "block", reason: message} : {systemMessage: message});
   } else {

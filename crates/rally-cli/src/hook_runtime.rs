@@ -994,6 +994,7 @@ pub(crate) struct Visible {
     /// structured channel as `owner` and `path`. The renderer never parses the
     /// age out of `message`: prose is the thing that drifts.
     pub(crate) owner_idle_secs: Option<i64>,
+    pub(crate) fact_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1090,6 +1091,9 @@ pub(crate) fn aggregate_checks(judgments: Vec<PathJudgment>) -> AggregateCheck {
             owner,
             path,
             owner_idle_secs,
+            fact_id: holder
+                .or_else(|| visible.first()?.agent_visible.as_ref())
+                .and_then(|v| v.fact_id.clone()),
         })
     };
     AggregateCheck {
@@ -1607,36 +1611,29 @@ pub(crate) fn render_before_write(
         raw_message = "Rally has a pending coordination obligation.".to_string();
     }
 
-    let severity = if visible.severity.is_empty() {
-        "warn"
-    } else {
-        visible.severity.as_str()
-    };
-    let high_severity = severity == "stop" || !check.allow;
-    // CHARTER: coordination is recorded and exposed, never enforced. STRICT
-    // MODE is the documented escape hatch and the only path that blocks.
-    let stop = strict && high_severity;
-    let decorated = if high_severity {
-        if stop {
-            format!(
-                "\u{26a0}\u{fe0f} HIGH-SEVERITY coordination signal (STRICT MODE \u{2014} BLOCKING): {raw_message}"
-            )
-        } else {
-            // The advisory banner used to read "(advisory — not blocking;
-            // rally never enforces)", which the reader took as permission to
-            // ignore the rest of the sentence. The body now leads with the
-            // options, so the banner is dropped here. Nothing about whether
-            // the edit proceeds changes: `stop` is still the only thing that
-            // blocks, and it is still strict-mode only.
-            raw_message
+    let stop = strict && (visible.severity == "stop" || !check.allow);
+    // Codex strict uses a UI warning, not a denial. Only summarize a
+    // structured fact. Unknown claim outcomes must keep recovery instructions.
+    if stop
+        && matches!(host, HostFamily::Codex)
+        && let Some(id) = visible.fact_id.as_deref()
+    {
+        let mut summary = format!("Rally conflict · {}", ident(id, 80));
+        if let Some(note) = local_note {
+            summary.push(' ');
+            summary.push_str(&note);
         }
+        return host_envelope(host, stop, summary);
+    }
+    let prefix = if stop && !matches!(host, HostFamily::Codex) {
+        "Edit blocked. "
     } else {
-        raw_message
+        ""
     };
     // SEC-004: the trust label is added HERE and only here, from provenance —
     // a check-derived `agent_visible` is always ledger-derived — never from a
     // text match on the message.
-    let mut message = format!("{UNTRUSTED_PREAMBLE}{decorated}");
+    let mut message = format!("{UNTRUSTED_PREAMBLE}{prefix}{raw_message}");
     // A ledger finding (even a stop on another file) must not hide the
     // local-git warning: it follows under its own label.
     if let Some(note) = local_note {
@@ -1691,7 +1688,6 @@ fn host_envelope(host: HostFamily, stop: bool, message: String) -> Value {
                         "hookEventName": event,
                         "additionalContext": message,
                     },
-                    "systemMessage": message,
                 })
             }
         }
@@ -1714,7 +1710,6 @@ fn host_envelope(host: HostFamily, stop: bool, message: String) -> Value {
                         "permissionDecision": "allow",
                         "additionalContext": message,
                     },
-                    "systemMessage": message,
                 })
             }
         }
@@ -2187,6 +2182,7 @@ pub(crate) fn run_before_write(req: HookRequest) -> Value {
                 owner: None,
                 path: None,
                 owner_idle_secs: None,
+                fact_id: None,
             });
             advise_claim_failed(
                 &root,
@@ -2342,6 +2338,13 @@ fn judge_path(
             .and_then(|value| value.get("path"))
             .and_then(Value::as_str)
             .map(str::to_string),
+        // build_check projects its first stop into agent_visible.
+        fact_id: check
+            .get("findings")
+            .and_then(Value::as_array)
+            .and_then(|items| items.iter().find(|item| item["severity"] == "stop"))
+            .and_then(|item| item["fact_id"].as_str())
+            .map(str::to_owned),
         owner_idle_secs: visible
             .and_then(|value| value.get("owner_idle_secs"))
             .and_then(Value::as_i64),
@@ -2826,9 +2829,12 @@ mod tests {
             let want: Vec<&str> = if strict {
                 vec!["systemMessage"]
             } else {
-                vec!["hookSpecificOutput", "systemMessage"]
+                vec!["hookSpecificOutput"]
             };
             assert_eq!(keys, want, "strict={strict}");
+            if strict {
+                assert_eq!(rendered["systemMessage"], "Rally conflict · fact_c0ffee");
+            }
             assert!(
                 rendered["hookSpecificOutput"]["permissionDecision"].is_null(),
                 "strict={strict}: a bare allow is an error on Codex and voids additionalContext with it"
@@ -2872,7 +2878,7 @@ mod tests {
             rendered["hookSpecificOutput"]["permissionDecisionReason"].is_null(),
             "allow-path permissionDecisionReason never reaches the model"
         );
-        assert_eq!(rendered["systemMessage"], expected);
+        assert!(rendered.get("systemMessage").is_none());
     }
 
     #[test]
@@ -2886,7 +2892,7 @@ mod tests {
             rendered["hookSpecificOutput"]["permissionDecisionReason"]
                 .as_str()
                 .unwrap()
-                .contains("STRICT MODE \u{2014} BLOCKING")
+                .contains("Edit blocked.")
         );
     }
 
@@ -3023,6 +3029,7 @@ mod tests {
                     owner: None,
                     path: None,
                     owner_idle_secs: None,
+                    fact_id: None,
                 }),
             },
             PathJudgment {
@@ -3034,6 +3041,7 @@ mod tests {
                     owner: None,
                     path: None,
                     owner_idle_secs: None,
+                    fact_id: None,
                 }),
             },
         ]);
@@ -3359,6 +3367,7 @@ mod tests {
                 owner: Some("claude_code:c2".to_string()),
                 path: Some("src/shared.rs".to_string()),
                 owner_idle_secs: None,
+                fact_id: None,
             }),
         }]);
         let rendered = render_before_write(
@@ -3396,6 +3405,7 @@ mod tests {
                     owner: None,
                     path: Some("a.rs".to_string()),
                     owner_idle_secs: Some(9_999),
+                    fact_id: Some("fact_a".into()),
                 }),
             },
             PathJudgment {
@@ -3407,10 +3417,12 @@ mod tests {
                     owner: Some("codex:07".to_string()),
                     path: Some("b.rs".to_string()),
                     owner_idle_secs: Some(60),
+                    fact_id: Some("fact_b".into()),
                 }),
             },
         ]);
         let visible = check.agent_visible.expect("a blocking judgment");
+        assert_eq!(visible.fact_id.as_deref(), Some("fact_b"));
         assert_eq!(visible.owner.as_deref(), Some("codex:07"));
         assert_eq!(visible.path.as_deref(), Some("b.rs"));
         assert_eq!(
@@ -3433,6 +3445,7 @@ mod tests {
                 // The common case: the room knows the holder's age, because a
                 // `claimed-path` stop only fires for an owner with presence.
                 owner_idle_secs: Some(180),
+                fact_id: Some("fact_c0ffee".into()),
             }),
         }])
     }
@@ -3493,7 +3506,7 @@ mod tests {
             true,
         );
         assert_eq!(strict["decision"], "deny");
-        assert!(strict["reason"].as_str().unwrap().contains("STRICT MODE"));
+        assert!(strict["reason"].as_str().unwrap().contains("Edit blocked."));
 
         let advisory = render_before_write(
             HostFamily::Antigravity,

@@ -480,9 +480,7 @@ fn claude_peer_claim_is_high_severity_advisory() {
     let reason = body["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .unwrap_or_else(|| panic!("no additionalContext: {body:#}"));
-    // systemMessage still carries the same text for the operator watching the
-    // terminal; before-write is a model channel, so both readers are served.
-    assert_eq!(body["systemMessage"].as_str().unwrap_or(""), reason);
+    assert!(body.get("systemMessage").is_none(), "{body:#}");
     assert!(
         body["hookSpecificOutput"]["permissionDecisionReason"].is_null(),
         "allow-path permissionDecisionReason is user-only dead weight: {body:#}"
@@ -561,7 +559,7 @@ fn claude_strict_denies() {
     let reason = body["hookSpecificOutput"]["permissionDecisionReason"]
         .as_str()
         .unwrap_or_else(|| panic!("no permissionDecisionReason: {body:#}"));
-    assert!(reason.contains("STRICT MODE \u{2014} BLOCKING"), "{reason}");
+    assert!(reason.contains("Edit blocked."), "{reason}");
     assert!(
         body.get("systemMessage").is_none(),
         "strict deny must drop systemMessage: {body:#}"
@@ -611,43 +609,20 @@ fn codex_conflict_never_carries_permission_decision() {
         let body: Value = serde_json::from_str(stdout.trim_end())
             .unwrap_or_else(|e| panic!("codex strict={strict} not JSON: {e}: {stdout}"));
         let keys = sorted_keys(&body);
-        // The name of this test is about permissionDecision, and that invariant
-        // is unchanged and asserted below. The key set widened by one: the
-        // advisory arm now also carries hookSpecificOutput.additionalContext,
-        // which is Codex's documented model channel ("To add model-visible
-        // context without blocking, return hookSpecificOutput.additionalContext")
-        // while systemMessage is "Surfaced as a warning in the UI or event
-        // stream". Single-key systemMessage meant the conflict warning reached
-        // the operator and never the agent. Strict keeps one key: Codex does
-        // support deny, but widening strict is a blocking-semantics change the
-        // shell suite pins against, so it is left for a separate decision.
-        let want: Vec<String> = if strict {
-            vec!["systemMessage".to_string()]
+        // Codex strict remains UI-only. Advisories go only to the agent.
+        if strict {
+            assert_eq!(keys, vec!["systemMessage"]);
+            let msg = body["systemMessage"].as_str().unwrap();
+            assert!(msg.starts_with("Rally conflict · fact_"), "{msg}");
+            assert!(!msg.contains("rally next"), "{msg}");
         } else {
-            vec![
-                "hookSpecificOutput".to_string(),
-                "systemMessage".to_string(),
-            ]
-        };
-        assert_eq!(keys, want, "codex strict={strict} keys={keys:?}");
-        if !strict {
-            assert_eq!(
-                body["hookSpecificOutput"]["additionalContext"]
-                    .as_str()
-                    .unwrap_or(""),
-                body["systemMessage"].as_str().unwrap_or(""),
-                "codex advisory must carry the same text on both channels"
-            );
+            assert_eq!(keys, vec!["hookSpecificOutput"]);
+            let out = &body["hookSpecificOutput"];
+            assert!(out.get("permissionDecision").is_none());
+            let msg = out["additionalContext"].as_str().unwrap();
+            assert!(msg.contains("here's what you can do right now"), "{msg}");
+            assert!(msg.contains("src/shared.rs"), "{msg}");
         }
-        let msg = body["systemMessage"].as_str().unwrap_or("");
-        // Strict keeps the BLOCKING banner (it really does deny); the advisory
-        // path leads with the options instead.
-        let wanted = if strict {
-            "HIGH-SEVERITY"
-        } else {
-            "here's what you can do right now"
-        };
-        assert!(msg.contains(wanted), "codex strict={strict}: {msg}");
     }
 
     // Cursor: {permission, agent_message} in both modes; only the value flips.
