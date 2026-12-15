@@ -28,7 +28,9 @@ use rally_protocol::adapter::AgentAdapterDescriptorV1;
 use rally_protocol::delivery::{AdapterKind, DeliveryAttemptOutcome};
 use serde::{Deserialize, Serialize};
 
-pub use coordinator::{DeliveryReport, Directive, DirectiveLedger, LedgerError, deliver_committed};
+pub use coordinator::{
+    DeliveryReport, Directive, DirectiveLedger, LedgerError, WriteRefusal, deliver_committed,
+};
 pub use frame::{
     FRAME_MARKER, FrameError, FramedInput, InputOrigin, MAX_INPUT_BYTES, MAX_LABEL_BYTES,
     NEUTRALISED_MARKER,
@@ -111,6 +113,15 @@ pub enum AdapterError {
     TransportFailed(String),
     /// The deadline passed.
     Timeout,
+    /// The person at the pane typed more recently than
+    /// [`WriteConditions::owner_idle`] allows. Nothing was written.
+    OwnerActive,
+    /// The pane's output position no longer equals
+    /// [`WriteConditions::if_output_offset`]. Nothing was written.
+    OutputMoved {
+        /// The pane's output position when the adapter checked.
+        current: u64,
+    },
 }
 
 impl fmt::Display for AdapterError {
@@ -122,11 +133,44 @@ impl fmt::Display for AdapterError {
             Self::Refused(detail) => write!(f, "terminal refused the call: {detail}"),
             Self::TransportFailed(detail) => write!(f, "terminal transport failed: {detail}"),
             Self::Timeout => write!(f, "deadline passed"),
+            Self::OwnerActive => write!(
+                f,
+                "the person at the pane is typing, so nothing was written"
+            ),
+            Self::OutputMoved { current } => write!(
+                f,
+                "the pane's output moved to position {current} since the sender looked, so nothing was written"
+            ),
         }
     }
 }
 
 impl std::error::Error for AdapterError {}
+
+/// What must hold at the pane for an injected write to go ahead.
+///
+/// A terminal host checks these at the moment it writes, so injected text
+/// never lands in the middle of what a person is typing or under a screen the
+/// sender has not seen. The default asks for nothing. An adapter that cannot
+/// check conditions says so through
+/// [`TerminalAdapter::supports_write_conditions`]; it never ignores them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WriteConditions {
+    /// Write only if the person at the pane has not typed for at least this
+    /// long. A failed check is [`AdapterError::OwnerActive`].
+    pub owner_idle: Option<Duration>,
+    /// Write only if the pane's output position still equals this value, the
+    /// position the sender last read the screen at. A failed check is
+    /// [`AdapterError::OutputMoved`].
+    pub if_output_offset: Option<u64>,
+}
+
+impl WriteConditions {
+    /// Whether no condition is set, so any adapter can carry the write.
+    pub fn is_unconditional(&self) -> bool {
+        self.owner_idle.is_none() && self.if_output_offset.is_none()
+    }
+}
 
 /// Why [`TerminalAdapter::deliver`] failed, split by whether a retry is safe.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -239,13 +283,27 @@ pub trait TerminalAdapter: Send + Sync {
     /// `seq` is the ledger sequence of the directive that was committed before
     /// this call. Check the pane's binding before writing, and return
     /// [`WriteError::NotWritten`] only when nothing reached the pane.
+    ///
+    /// Check every set field of `conditions` in the same step as the write.
+    /// When one fails, write nothing and return [`WriteError::NotWritten`]
+    /// with [`AdapterError::OwnerActive`] or [`AdapterError::OutputMoved`].
+    /// [`deliver_committed`] passes set conditions only to an adapter whose
+    /// [`supports_write_conditions`](Self::supports_write_conditions) is true.
     fn deliver(
         &self,
         pane: &PaneRef,
         seq: u64,
         input: &FramedInput,
+        conditions: &WriteConditions,
         deadline: Duration,
     ) -> Result<WriteEvidence, WriteError>;
+
+    /// Whether [`deliver`](Self::deliver) checks [`WriteConditions`] in the
+    /// same step as the write. Defaults to false; return true only when the
+    /// terminal program enforces both conditions itself.
+    fn supports_write_conditions(&self) -> bool {
+        false
+    }
 
     /// Read the last `lines` lines of the pane's output.
     fn capture(
@@ -345,5 +403,46 @@ mod tests {
             AdapterError::IdentityMismatch("pid changed".to_string()).to_string(),
             "pane identity mismatch: pid changed"
         );
+    }
+
+    #[test]
+    fn condition_refusals_say_nothing_was_written() {
+        assert_eq!(
+            AdapterError::OwnerActive.to_string(),
+            "the person at the pane is typing, so nothing was written"
+        );
+        assert_eq!(
+            AdapterError::OutputMoved { current: 42 }.to_string(),
+            "the pane's output moved to position 42 since the sender looked, so nothing was written"
+        );
+    }
+
+    #[test]
+    fn default_conditions_ask_for_nothing() {
+        let none = WriteConditions::default();
+        assert!(none.is_unconditional());
+        assert_eq!(none.owner_idle, None);
+        assert_eq!(none.if_output_offset, None);
+        for set in [
+            WriteConditions {
+                owner_idle: Some(Duration::from_millis(1500)),
+                ..Default::default()
+            },
+            WriteConditions {
+                if_output_offset: Some(0),
+                ..Default::default()
+            },
+        ] {
+            assert!(!set.is_unconditional());
+        }
+    }
+
+    #[test]
+    fn adapters_do_not_claim_write_conditions_by_default() {
+        let boxed: Box<dyn TerminalAdapter> = Box::new(RecordingAdapter::new("tmux"));
+        assert!(!boxed.supports_write_conditions());
+        let able: Box<dyn TerminalAdapter> =
+            Box::new(RecordingAdapter::new("ptyd").support_write_conditions());
+        assert!(able.supports_write_conditions());
     }
 }

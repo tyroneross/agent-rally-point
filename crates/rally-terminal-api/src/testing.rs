@@ -15,8 +15,8 @@ use rally_protocol::delivery::{AdapterKind, DeliveryAttemptOutcome};
 
 use crate::{
     AdapterError, Availability, Directive, DirectiveLedger, FramedInput, LedgerError, Operation,
-    PaneLiveness, PaneRef, PaneStatus, PlanStep, StartSpec, TerminalAdapter, WriteError,
-    WriteEvidence,
+    PaneLiveness, PaneRef, PaneStatus, PlanStep, StartSpec, TerminalAdapter, WriteConditions,
+    WriteError, WriteEvidence,
 };
 
 /// Call log shared by a [`RecordingAdapter`] and a [`RecordingLedger`].
@@ -38,6 +38,8 @@ pub struct RecordingAdapter {
     log: EventLog,
     deliveries: Mutex<VecDeque<Result<WriteEvidence, WriteError>>>,
     written: Mutex<Vec<(u64, String)>>,
+    conditions: Mutex<Vec<WriteConditions>>,
+    supports_write_conditions: bool,
 }
 
 impl RecordingAdapter {
@@ -63,7 +65,16 @@ impl RecordingAdapter {
             log,
             deliveries: Mutex::new(VecDeque::new()),
             written: Mutex::new(Vec::new()),
+            conditions: Mutex::new(Vec::new()),
+            supports_write_conditions: false,
         }
+    }
+
+    /// Make `supports_write_conditions` return true. It returns false until
+    /// this is called.
+    pub fn support_write_conditions(mut self) -> Self {
+        self.supports_write_conditions = true;
+        self
     }
 
     /// Queue the result of the next unscripted `deliver` call. With nothing
@@ -84,6 +95,11 @@ impl RecordingAdapter {
     /// Every `(seq, framed text)` passed to `deliver`, in call order.
     pub fn written(&self) -> Vec<(u64, String)> {
         self.written.lock().expect("written lock").clone()
+    }
+
+    /// The conditions passed to each `deliver` call, in call order.
+    pub fn conditions_seen(&self) -> Vec<WriteConditions> {
+        self.conditions.lock().expect("conditions lock").clone()
     }
 
     fn pane(&self, target: &str) -> PaneRef {
@@ -120,6 +136,7 @@ impl TerminalAdapter for RecordingAdapter {
         pane: &PaneRef,
         seq: u64,
         input: &FramedInput,
+        conditions: &WriteConditions,
         _deadline: Duration,
     ) -> Result<WriteEvidence, WriteError> {
         push(
@@ -130,6 +147,10 @@ impl TerminalAdapter for RecordingAdapter {
             .lock()
             .expect("written lock")
             .push((seq, input.as_str().to_string()));
+        self.conditions
+            .lock()
+            .expect("conditions lock")
+            .push(conditions.clone());
         self.deliveries
             .lock()
             .expect("script lock")
@@ -140,6 +161,11 @@ impl TerminalAdapter for RecordingAdapter {
                     detail: "recorded".to_string(),
                 })
             })
+    }
+
+    fn supports_write_conditions(&self) -> bool {
+        push(&self.log, "adapter.supports_write_conditions".to_string());
+        self.supports_write_conditions
     }
 
     fn capture(
