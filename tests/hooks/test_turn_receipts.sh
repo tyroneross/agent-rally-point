@@ -56,3 +56,19 @@ assert "private" not in str(lines)
 ' "$id"
 expect '{}'
 echo "PASS real claim, release, handoff, burst, deduplication"
+# A mixed burst must not consume ACKs that did not fit on the first turn.
+for i in 1 2 3 4; do
+  id=$(say handoff --to codex:other --subject "review $i" --deliver local)
+  expect "{\"systemMessage\":\"Handoff sent · $id\"}"
+  echo "Handoff acknowledged · $id" >>expected
+done
+while read -r id; do
+  RALLY_TOOL_ID=codex:other RALLY_SESSION_ID=other say handoff --target codex:receipt-test --ref "$id" --handoff-state acked --subject Received --deliver local >/dev/null
+done < <(awk '{print $NF}' expected)
+say artifact --subject noise >/dev/null
+for i in 1 2; do
+  fire after-write | python3 -c 'import json,sys; lines=json.load(sys.stdin)["systemMessage"].splitlines(); assert len(lines)<=3;print(*lines,sep="\n")' >>actual
+done
+diff -u <(sort expected) <(sort actual)
+expect '{}'
+echo "PASS four ACKs across two turns without replay"

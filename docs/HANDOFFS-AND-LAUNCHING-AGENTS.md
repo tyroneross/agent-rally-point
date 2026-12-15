@@ -23,6 +23,38 @@ path as `rally inject --handoff`. It retries transient pane identity reads after
 80 and 200 ms. A sandbox that cannot open the tmux socket needs a host with
 access to that socket. Running another command in the same sandbox cannot help.
 
+### Several receivers or a busy receiver
+
+Run a foreground watcher on the authorized host in the same repository and
+tmux server. Give it the sender's exact tool and stable session ID. List only
+receivers you authorize, using the IDs from `rally sessions --json`. For
+example, in a second terminal with the same sender environment:
+
+```sh
+rally watch --json --tool "$RALLY_TOOL_ID" \
+  --retry-target codex:reviewer-01 --retry-target claude_code:builder-01 \
+  --retry-target cursor:reviewer --duration-hours 1
+```
+
+Wait for `retry_ready` before sending. Use the same sender session for
+`rally say handoff` in the sandbox. Leave `RALLY_RETRY_TARGET` unset for this
+workflow so the one-shot hook cannot consume a retry while a pane is busy.
+Stop the watcher with Ctrl-C or a duration. Restart it to authorize new panes.
+It ignores pre-start work, checks open handoffs independently of the last 24
+events and waits up to 120 seconds from a denied socket probe for idle input.
+A previous unacknowledged send during the watch holds later retries to that
+target. A failed or uncertain paste is never replayed. Each retry uses the
+original ID and the launch-time pane binding. Watcher events are transport
+reports. Only an addressed receiver's response proves receipt.
+
+Rally starts persistent Claude tmux sessions with `--prompt-suggestions false`
+because a suggestion resembles a draft. Custom commands and existing sessions
+keep their own settings. Use a Claude CLI that supports the flag. When adopting
+an existing session, leave the prompt clear. Rally cannot safely distinguish a
+suggestion from your work.
+
+### One receiver at the end of a turn
+
 To authorize one receiver for recovery, set these variables in the trusted
 sender launcher **before** starting Codex. Use the actual receiver ID from
 `rally sessions --json`. The host hook and sender need the same room, sender

@@ -66,3 +66,40 @@ touch transient
 [[ ! -e transient && $(grep -c send writes) == 2 ]]
 python3 -c 'import json; assert json.load(open("sent"))["data"]["delivery"]["status"]=="injected"'
 echo 'PASS transient probe, prior ACK, denied socket, target opt-in, draft, sender lease, one retry, no duplicate directive'
+
+# A long-lived watch must release direct room ownership between ticks. Leave
+# an existing failed handoff behind the startup floor and hold new work behind
+# a draft until the original failure has left the recent-events window.
+unset RALLY_RETRY_TARGET
+send
+old=$id
+"$RALLY_BIN" watch --tool "$RALLY_TOOL_ID" --retry-target codex:receiver --json --duration-hours .02 >watch.log &
+watch_pid=$!
+trap 'kill "$watch_pid" 2>/dev/null || true; rm -rf "$tmp"' EXIT
+wait_for_event() {
+  for _ in {1..100}; do
+    grep -q "$1" watch.log && return 0
+    kill -0 "$watch_pid" || return 1
+    sleep .1
+  done
+  cat watch.log >&2
+  return 1
+}
+wait_for_event retry_ready
+touch draft
+send
+for i in {1..25}; do
+  "$RALLY_BIN" say artifact --tool "$RALLY_TOOL_ID" --subject "fixture $i" --json >/dev/null
+done
+sleep 2
+[[ $(grep -c send writes) == 2 ]]
+rm draft
+wait_for_event "$id"
+grep "$id" watch.log | grep -q sent_unverified
+if grep -q "$old" watch.log; then exit 1; fi
+[[ $(grep -c send writes) == 3 ]]
+"$RALLY_BIN" replies --ref "$id" --json >/dev/null
+kill "$watch_pid"
+wait "$watch_pid" || true
+trap 'rm -rf "$tmp"' EXIT
+echo 'PASS watcher releases lock, ignores old work and waits for idle beyond 24 events'

@@ -2971,6 +2971,7 @@ function turnReceipts() {
     }
     // Only a canonical reply from the addressed actor upgrades a send.
     // Check in one bounded read at turn end. Missing ACKs never trigger a retry.
+    const confirmed = new Map();
     if (state.pending.length) {
       try {
         const result = require("child_process").execFileSync(process.env.RALLY_RECEIPT_BIN,
@@ -2984,16 +2985,25 @@ function turnReceipts() {
               || row.reply_fact.tool !== original.target || row.reply_fact.event_id !== answer.reply_event_id) continue;
           const label = replies.get("protocol:event_kind=handoff." + answer.state);
           if (!label) continue;
-          state.pending = state.pending.filter(value => value !== id);
+          confirmed.set(label + " · " + id, id);
           const sent = lines.findIndex(l => l.endsWith(" · " + id));
           if (sent >= 0) lines.splice(sent, 1);
           lines.push(label + " · " + id);
         }
       } catch (_) { /* Keep unanswered IDs for the next ordinary turn. */ }
     }
-    // Bound bursts. Keep a pending decision first and the latest outcome.
+    // Never let routine artifacts crowd three receiver outcomes off screen.
+    // Keep the existing three-line cap and prefer human decisions first.
     if (!lines.length && !facts.length) return lines;
-    if (lines.length > 3) lines.splice(1, lines.length - 2, "More updates");
+    if (lines.length > 3) {
+      const important = lines.filter(l => /^(Decision needed|Handoff (acknowledged|accepted|declined|saved, delivery failed)) · /.test(l));
+      if (important.length >= 3) lines.splice(0, lines.length, important[0], ...important.slice(-2));
+      else if (important.length) lines.splice(0, lines.length, ...important, "More updates");
+      else lines.splice(1, lines.length - 2, "More updates");
+    }
+    // Keep confirmed replies that did not fit for the next ordinary turn.
+    const shown = new Set(lines.map(line => confirmed.get(line)));
+    state.pending = state.pending.filter(id => !shown.has(id));
     const tmp = path + "." + process.pid;
     fs.writeFileSync(tmp, JSON.stringify(state), {flag:"wx", mode:0o600});
     fs.renameSync(tmp, path);

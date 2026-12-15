@@ -156,6 +156,7 @@ mod et_router_health {
     }
 }
 mod event_envelope;
+mod handoff_watch;
 mod hook_runtime;
 mod hooks_config;
 mod init;
@@ -8524,6 +8525,7 @@ fn watch_inbox(tool: &str, seq: i64) -> Result<()> {
 }
 
 fn command_watch(args: WatchArgs) -> Result<Output> {
+    let mut retries = handoff_watch::HandoffWatch::start(&args)?;
     let inbox_tool = if args.inbox {
         if !args.json
             || args.once
@@ -8693,7 +8695,11 @@ fn command_watch(args: WatchArgs) -> Result<Output> {
         // the legacy sleep path (the event backend is bypassed entirely,
         // even when one is available on this platform).
         let wait_started = Instant::now();
-        let ceiling = Duration::from_secs(current_interval);
+        let ceiling = if retries.is_some() {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(current_interval)
+        };
         let budget = deadline.map_or_else(
             || delivery.wait(ceiling),
             |end| {
@@ -8737,6 +8743,11 @@ fn command_watch(args: WatchArgs) -> Result<Output> {
         // cheap; a real change that is only visible on the next tick is the
         // whole defect this loop exists to avoid.
         let new_seq = watch_read_max_seq(&log_dir);
+        if let Some(retries) = &mut retries
+            && deadline.is_none_or(|d| Instant::now() < d)
+        {
+            retries.tick(new_seq)?;
+        }
 
         if let Some(tool) = inbox_tool
             && (new_seq > last_seq || mode != "event")
@@ -8766,7 +8777,7 @@ fn command_watch(args: WatchArgs) -> Result<Output> {
             last_seq = new_seq;
             // Reset interval on activity.
             current_interval = args.interval;
-        } else if budget == ceiling {
+        } else if budget == ceiling && retries.is_none() {
             // Idle: emit heartbeat under --json, then back off.
             if args.json {
                 watch_emit_heartbeat(
@@ -9295,7 +9306,7 @@ fn managed_agent_command(agent: &AgentSpec, session: &ManagedSession) -> Result<
         ]
     } else {
         backends::with_codex_identity(
-            agent.command_line(&session.name),
+            agent.persistent_argv(session),
             &[
                 ("RALLY_SESSION_ID", session.session_id.as_str()),
                 ("RALLY_AGENT_ID", session.session_id.as_str()),
@@ -11367,6 +11378,7 @@ fn command_inject_probe(args: InjectArgs, challenge: String) -> Result<Output> {
 fn retry_input_idle(agent: &str, screen: &str) -> bool {
     let mut lines = screen.trim_end().lines().rev().take(6);
     match agent {
+        "cursor" => backends::cursor_input_matches(screen, None),
         "codex" => {
             lines
                 .find(|line| line.starts_with('›'))
@@ -25027,6 +25039,29 @@ struct HandoffDeliveryRoute<'a> {
     prebound: Option<PaneWakeBinding>,
 }
 
+fn handoff_inject_args(
+    sender_tool: &str,
+    target_tool: &str,
+    handoff_id: &str,
+    bins: BackendBins,
+) -> InjectArgs {
+    InjectArgs {
+        retry_wake: None,
+        json: true,
+        dry_run: false,
+        target: target_tool.to_string(),
+        text: None,
+        handoff: Some(handoff_id.to_string()),
+        require_ack: false,
+        timeout_seconds: 10,
+        bins,
+        tool: sender_tool.to_string(),
+        intent: MessageIntent::Directive,
+        responsibility: rally_protocol::WorkResponsibility::Unspecified,
+        urgent: false,
+    }
+}
+
 fn deliver_handoff(
     route: HandoffDeliveryRoute<'_>,
     mode: HandoffDeliveryMode,
@@ -25118,21 +25153,7 @@ fn deliver_handoff(
         }
         Err(error) => return record_only(format!("not injectable: {error}")),
     }
-    let args = InjectArgs {
-        retry_wake: None,
-        json: true,
-        dry_run: false,
-        target: target_tool.to_string(),
-        text: None,
-        handoff: Some(handoff_id.to_string()),
-        require_ack: false,
-        timeout_seconds: 10,
-        bins,
-        tool: sender_tool.to_string(),
-        intent: MessageIntent::Directive,
-        responsibility: rally_protocol::WorkResponsibility::Unspecified,
-        urgent: false,
-    };
+    let args = handoff_inject_args(sender_tool, target_tool, handoff_id, bins);
     // Sender verification and lead/consent authorization run inside
     // `command_inject_inner`; a refusal lands here as record-only.
     match command_inject_inner(args, None) {

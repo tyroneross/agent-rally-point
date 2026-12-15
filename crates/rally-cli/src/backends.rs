@@ -142,6 +142,16 @@ impl AgentSpec {
         }
     }
 
+    // Claude renders suggestions as input in tmux captures. Disable those
+    // in managed tmux panes so an actual draft always blocks a retry.
+    pub(crate) fn persistent_argv(&self, session: &ManagedSession) -> Vec<String> {
+        let mut argv = self.command_line(&session.name);
+        if session.backend == "tmux" && self.agent == "claude" && self.command_override.is_none() {
+            argv.extend(cmd!["--prompt-suggestions", "false"]);
+        }
+        argv
+    }
+
     pub(crate) fn command_line(&self, name: &str) -> Vec<String> {
         if let Some(command) = &self.command_override {
             return command.clone();
@@ -2076,7 +2086,7 @@ fn frame_line_bytes(text: &str) -> Vec<u8> {
 
 // Match only the last Cursor composer, never a copy in the transcript.
 // The footer follows a blank line. Ignore wrapping but reject extra input.
-fn cursor_input_matches(screen: &str, expected: Option<&str>) -> bool {
+pub(crate) fn cursor_input_matches(screen: &str, expected: Option<&str>) -> bool {
     let Some((_, tail)) = screen.rsplit_once("\n  → ") else {
         return false;
     };
@@ -3015,6 +3025,23 @@ mod tests {
 
         let claude = super::AgentSpec::from_name("claude").unwrap();
         assert!(claude.task_command_line(result).is_ok());
+        let session = super::ManagedSession {
+            name: "worker".into(),
+            backend: "tmux".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            claude.persistent_argv(&session),
+            [
+                "claude",
+                "--name",
+                "worker",
+                "--prompt-suggestions",
+                "false"
+            ]
+        );
+        let custom = claude.with_command_json(Some(r#"["custom"]"#)).unwrap();
+        assert_eq!(custom.persistent_argv(&session), ["custom"]);
 
         for alias in ["agy", "antigravity"] {
             let agy = super::AgentSpec::from_name(alias).unwrap();

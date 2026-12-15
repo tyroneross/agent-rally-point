@@ -676,6 +676,7 @@ pub(crate) struct StatusReadArgs {
 
 #[derive(Clone, Debug)]
 pub(crate) struct WatchArgs {
+    pub(crate) retry_targets: Vec<String>,
     pub(crate) inbox: bool,
     /// Optional tool label — used only to annotate heartbeat output, not to
     /// impersonate the engaged agent.
@@ -2452,6 +2453,7 @@ fn session_action_parser(action: SessionAction) -> impl Parser<SessionActionArgs
 }
 
 fn watch_parser() -> impl Parser<WatchArgs> {
+    let retry_targets = string_arg("retry-target", "TOOL").many();
     let tool = optional_string_arg("tool", "TOOL");
     let interval = string_arg("interval", "SECS")
         .parse(|v| parse_i64_arg("interval", v))
@@ -2501,6 +2503,7 @@ fn watch_parser() -> impl Parser<WatchArgs> {
         print_systemd,
         poll,
         inbox,
+        retry_targets,
         ack_file
     )
     .map(
@@ -2516,6 +2519,7 @@ fn watch_parser() -> impl Parser<WatchArgs> {
             print_systemd,
             poll,
             inbox,
+            retry_targets,
             ack_file,
         )| WatchArgs {
             tool,
@@ -2529,6 +2533,7 @@ fn watch_parser() -> impl Parser<WatchArgs> {
             print_systemd,
             poll,
             inbox,
+            retry_targets,
             ack_file,
         },
     )
