@@ -2935,6 +2935,9 @@ function turnReceipts() {
       lines.push(excerpt ? incoming + " · “" + excerpt + "” · " + next.fact.event_id : item);
       state.incoming = state.incoming.concat(item).slice(-32);
     }
+    // One explicitly authorized target per host. The CLI checks the original
+    // lease, binding, authority and non-write evidence before any retry.
+    let retryAvailable = Boolean(process.env.RALLY_RETRY_TARGET && process.env.RALLY_SESSION_ID);
     for (const f of facts) {
       if (f.seq <= state.seq) continue;
       state.seq = f.seq;
@@ -2951,11 +2954,24 @@ function turnReceipts() {
       // An ACK written during this turn already has a receipt above.
       if (reply && lines.some(l => l.endsWith(" · " + id))) continue;
       const wake = f.kind === "handoff" && !reply && wakes.get(id);
-      const failed = wake && wake.target === f.target && wake.status === "failed";
+      let failed = wake && wake.target === f.target && wake.status === "failed";
+      if (failed && retryAvailable && f.target === process.env.RALLY_RETRY_TARGET
+          && /^wake_[a-zA-Z0-9_]{1,90}$/.test(wake.event_id)
+          && Array.isArray(wake.evidence) && wake.evidence.includes("transport_error:tmux_socket_denied")) {
+        retryAvailable = false;
+        try {
+          const result = require("child_process").execFileSync(process.env.RALLY_RECEIPT_BIN,
+            ["inject", f.target, "--tool", tool, "--handoff", id, "--retry-wake", wake.event_id, "--json"],
+            {encoding:"utf8", timeout:2500, killSignal:"SIGKILL", stdio:["ignore","pipe","ignore"]});
+          const retry = JSON.parse(result).data.inject;
+          failed = !["sent_unverified", "delivered"].includes(retry.wake_intent?.status);
+        } catch (_) { /* No positive transport evidence. Keep the failure visible. */ }
+      }
       lines.push((failed ? "Handoff saved, delivery failed" : reply || labels.get(f.kind)) + " · " + id);
     }
     // Only a canonical reply from the addressed actor upgrades a send.
-    // Check in one bounded read at turn end. Never wake, poll or retry delivery.
+    // Check in one bounded read at turn end. Missing ACKs never trigger a retry.
+    const confirmed = new Map();
     if (state.pending.length) {
       try {
         const result = require("child_process").execFileSync(process.env.RALLY_RECEIPT_BIN,
@@ -2969,16 +2985,25 @@ function turnReceipts() {
               || row.reply_fact.tool !== original.target || row.reply_fact.event_id !== answer.reply_event_id) continue;
           const label = replies.get("protocol:event_kind=handoff." + answer.state);
           if (!label) continue;
-          state.pending = state.pending.filter(value => value !== id);
+          confirmed.set(label + " · " + id, id);
           const sent = lines.findIndex(l => l.endsWith(" · " + id));
           if (sent >= 0) lines.splice(sent, 1);
           lines.push(label + " · " + id);
         }
       } catch (_) { /* Keep unanswered IDs for the next ordinary turn. */ }
     }
-    // Bound bursts. Keep a pending decision first and the latest outcome.
+    // Never let routine artifacts crowd three receiver outcomes off screen.
+    // Keep the existing three-line cap and prefer human decisions first.
     if (!lines.length && !facts.length) return lines;
-    if (lines.length > 3) lines.splice(1, lines.length - 2, "More updates");
+    if (lines.length > 3) {
+      const important = lines.filter(l => /^(Decision needed|Handoff (acknowledged|accepted|declined|saved, delivery failed)) · /.test(l));
+      if (important.length >= 3) lines.splice(0, lines.length, important[0], ...important.slice(-2));
+      else if (important.length) lines.splice(0, lines.length, ...important, "More updates");
+      else lines.splice(1, lines.length - 2, "More updates");
+    }
+    // Keep confirmed replies that did not fit for the next ordinary turn.
+    const shown = new Set(lines.map(line => confirmed.get(line)));
+    state.pending = state.pending.filter(id => !shown.has(id));
     const tmp = path + "." + process.pid;
     fs.writeFileSync(tmp, JSON.stringify(state), {flag:"wx", mode:0o600});
     fs.renameSync(tmp, path);
