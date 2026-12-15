@@ -16,7 +16,73 @@ rally capture <session> --lines 30          # snapshot what it's doing
 rally attach <session>                      # watch live  ·  rally stop <session> to halt
 ```
 
-## Automatic retries for managed tmux handoffs
+## Automatic delivery on macOS
+
+Enroll each trusted checkout once as the signed-in user. The LaunchAgent starts
+at login and restarts after a crash. Ordinary sends still use
+`rally say handoff --tool "$RALLY_TOOL_ID" --target <exact-tool> --subject "..." --json`.
+No terminal needs to keep `rally watch` running.
+
+For one Mac, run this in the initialized room.
+
+```sh
+python3 scripts/rally-delivery-service.py install --repo "$PWD" --local laptop
+```
+
+For two Macs, choose the paired installation **instead**. Use globally distinct
+tool IDs. Replace the example paths, labels and SSH alias below. The laptop
+must already be able to run noninteractive SSH to the Studio with a verified
+host key. Both machines need the same Rally build, tmux and an active GUI login.
+
+```sh
+# Studio, in the receiving checkout
+python3 scripts/rally-delivery-service.py install --repo "$PWD" --local studio \
+  --remote laptop --passive --peer-root /Users/laptop/project
+
+# Laptop, in the other checkout
+python3 scripts/rally-delivery-service.py install --repo "$PWD" --local laptop \
+  --remote studio --peer studio-ssh --peer-root /Users/studio/project \
+  --peer-bin /Users/studio/.local/bin/rally
+```
+
+Use `status --repo "$PWD"` or `uninstall --repo "$PWD"` with the same script.
+Status reports the local PID, log and configuration path. Beside that file,
+`offer.json` and `remote.json` list registered endpoints, pending messages and
+receipts. Verify the target appears before the first send. Reinstalling the
+same pairing preserves the queue. Uninstall archives its private state.
+Only enroll accounts and repositories you trust with the selected handoffs.
+The two operating-system accounts and their SSH connection form the trust
+boundary. Tool names are self-reported. Repository checkout alone never
+enrolls a machine. The service exchanges the subject, summary, scope, identities
+and receipt references of addressed handoffs. It does not copy a room database,
+files, arbitrary shell commands, or the complete evidence list.
+
+**Routing.** Each service discovers live persistent Rally tmux sessions for
+Codex, Claude Code and Cursor. A registered managed sender can target a unique
+peer receiver. Both session generations are pinned when the request is written.
+An offline link can resume with those same sessions. An unknown destination,
+a replacement pane or a new login with a reused tool name requires a fresh
+route. Explicit `--deliver local` and `--deliver record` stay off the peer route.
+The receiving room's existing lead and consent rules govern terminal writes.
+For a peer who lacks standing, the receiver can first issue a local handoff
+addressed to that sender with `--deliver local`. The service never grants
+execution authority.
+
+**Recovery.** The room log holds the original request. The paired room imports
+it once with a local ID and `delivery:source=<original-id>`. A receiver replies
+to that local ID. The service correlates the verified reply back to the original
+ID with `delivery:ack=<reply-id>`. A queued send or a terminal write alone
+cannot generate a receipt. An acknowledgment denotes receipt only. Acceptance,
+results, file synchronization and merge decisions remain separate.
+
+Local recovery allows one retry within 120 seconds for a proven pre-write
+socket denial or occupied input. A pre-write reservation prevents an ambiguous
+paste from being replayed after restart. If a write is uncertain, inspect the
+inbox and receiver before taking further action. The peer exchange backs off
+to 60 seconds on connection errors. Only registered rooms participate. The
+service does not launch models or sign in to providers.
+
+## Foreground retries for managed tmux handoffs
 
 Use `rally say handoff` once. Rally records the handoff and calls the same injection
 path as `rally inject --handoff`. It retries transient pane identity reads after

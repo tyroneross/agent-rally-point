@@ -1234,7 +1234,7 @@ impl BackendRunner {
         // backend can deliver a payload whose sender is unstated.
         let text = self.deliverable(text);
         match self.backend {
-            Backend::Tmux if text.len() > 8192 => vec![self.bulk_tmux_command(target)],
+            Backend::Tmux if text.len() > TMUX_HEX_LIMIT => vec![self.bulk_tmux_command(target)],
             Backend::Tmux => tmux_inject_commands(&self.tmux_bin, target, &text),
             // cmux kept as the separate-submit sequence: its `send` subcommand
             // accepts literal text only (and `send-key <name>` named keys) —
@@ -1293,7 +1293,11 @@ impl BackendRunner {
         let mut paste = cmd![&self.tmux_bin, "send-keys", "-t", target, "-H"];
         let mut bytes = frame_line_bytes(&self.deliverable(text));
         bytes.pop(); // submit separately after checking the rendered input
-        paste.extend(hex_tokens(&bytes));
+        if bytes.len() > TMUX_HEX_LIMIT {
+            paste = self.bulk_tmux_command(target);
+        } else {
+            paste.extend(hex_tokens(&bytes));
+        }
         vec![
             paste,
             cmd![&self.tmux_bin, "send-keys", "-t", target, "Enter"],
@@ -1321,7 +1325,13 @@ impl BackendRunner {
             ));
         }
         let commands = self.cursor_handoff_commands(target, text);
-        run_command_owned(&commands[0])?;
+        let mut frame = frame_line_bytes(&payload);
+        frame.pop();
+        if frame.len() > TMUX_HEX_LIMIT {
+            self.bulk_paste(target, &frame)?;
+        } else {
+            run_command_owned(&commands[0])?;
+        }
         for delay in [180, 120, 200] {
             std::thread::sleep(std::time::Duration::from_millis(delay));
             if cursor_input_matches(&check()?, Some(&payload)) {
@@ -1344,44 +1354,48 @@ impl BackendRunner {
             self.tmux_identity(target)?;
         }
         let payload = self.deliverable(text);
-        if self.backend == Backend::Tmux && payload.len() > 8192 {
-            // Large frames exceed OS argv limits with one hex argument per
-            // byte. Stock tmux loads stdin, then pastes raw bytes in the same
-            // command queue. Unique buffers prevent cross-writer replacement.
-            use std::io::Write;
-            use std::process::Stdio;
-            let command = self.bulk_tmux_command(target);
-            let mut child = Command::new(&command[0])
-                .args(&command[1..])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| RallyError::Command(format!("tmux bulk spawn: {e}")))?;
+        if self.backend == Backend::Tmux && payload.len() > TMUX_HEX_LIMIT {
             let mut frame = vec![0x15];
             frame.extend(frame_line_bytes(&payload));
-            let sent = child.stdin.take().expect("piped stdin").write_all(&frame);
-            if let Err(e) = sent {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(RallyError::Command(format!("tmux bulk stdin: {e}")));
-            }
-            let output = child
-                .wait_with_output()
-                .map_err(|e| RallyError::Command(format!("tmux bulk wait: {e}")))?;
-            if !output.status.success() {
-                // Failure may follow load but precede paste; remove only our
-                // unique buffer, never the user's clipboard or other buffers.
-                let cleanup = cmd![&self.tmux_bin, "delete-buffer", "-b", &self.bulk_buffer];
-                let _ = run_command_output(&cleanup);
-                return Err(RallyError::Command(format!(
-                    "tmux bulk delivery: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                )));
-            }
-            return Ok(());
+            return self.bulk_paste(target, &frame);
         }
         run_commands(&self.inject_commands(target, text))
+    }
+
+    fn bulk_paste(&self, target: &str, frame: &[u8]) -> Result<()> {
+        // Large frames exceed OS argv limits with one hex argument per
+        // byte. Stock tmux loads stdin, then pastes raw bytes in the same
+        // command queue. Unique buffers prevent cross-writer replacement.
+        use std::io::Write;
+        use std::process::Stdio;
+        let command = self.bulk_tmux_command(target);
+        let mut child = Command::new(&command[0])
+            .args(&command[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| RallyError::Command(format!("tmux bulk spawn: {e}")))?;
+        let sent = child.stdin.take().expect("piped stdin").write_all(frame);
+        if let Err(e) = sent {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(RallyError::Command(format!("tmux bulk stdin: {e}")));
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|e| RallyError::Command(format!("tmux bulk wait: {e}")))?;
+        if !output.status.success() {
+            // Failure may follow load but precede paste; remove only our
+            // unique buffer, never the user's clipboard or other buffers.
+            let cleanup = cmd![&self.tmux_bin, "delete-buffer", "-b", &self.bulk_buffer];
+            let _ = run_command_output(&cleanup);
+            return Err(RallyError::Command(format!(
+                "tmux bulk delivery: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        Ok(())
     }
 
     /// Legacy tmux/cmux inject with conservative transport truth.
@@ -2112,6 +2126,10 @@ pub(crate) fn cursor_input_matches(screen: &str, expected: Option<&str>) -> bool
         Some(text) => input.split_whitespace().eq(text.split_whitespace()),
     }
 }
+
+// tmux 3.8 rejects send-keys -H at 997 byte arguments. Leave space for
+// framing, clearing the prompt and the command flags.
+const TMUX_HEX_LIMIT: usize = 900;
 
 /// Encode raw bytes as the lowercase 2-hex-digit tokens `tmux send-keys -H`
 /// expects (one token per byte). `send-keys -H 1b 5b 32 30 30 7e …` writes the

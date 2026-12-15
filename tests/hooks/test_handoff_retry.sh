@@ -19,6 +19,7 @@ case "$1" in
     if test -e deny; then echo 'error connecting to tmux (Operation not permitted)' >&2; exit 1; fi
     printf '%%1\t101\t202\t/tmp/test.sock\t0\t0\t0\t0\n' ;;
   capture-pane) if test -e draft; then echo '› my draft'; else echo '› Ask Codex to do anything'; fi ;;
+  load-buffer) cat >/dev/null; echo send >>writes ;;
   send-keys) echo send >>writes ;;
 esac
 exit 0

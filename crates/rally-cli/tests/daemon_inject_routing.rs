@@ -398,10 +398,17 @@ impl Sandbox {
         value
     }
 
-    fn tmux_send_keys_count(&self) -> usize {
+    fn tmux_write_count(&self) -> usize {
         match fs::read_to_string(&self.tmux_log) {
-            Ok(s) => s.lines().filter(|l| l.contains("send-keys")).count(),
-            Err(_) => 0, // no log written = the spy was never called at all
+            Ok(s) => s
+                .lines()
+                .filter(|line| {
+                    line.split_whitespace()
+                        .any(|arg| matches!(arg, "send-keys" | "load-buffer" | "paste-buffer"))
+                })
+                .count(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => panic!("cannot inspect tmux spy log: {e}"),
         }
     }
 
@@ -492,12 +499,26 @@ fn daemon_registered_session_injects_ledger_only_zero_send_keys() {
         data["directive_seq"].is_u64(),
         "daemon inject must still write the ledger Directive; got {data}"
     );
-    // Criterion 1c (THE anti-dormancy assertion): ZERO send-keys fired.
+    // A long message would switch a tmux fallback to load-buffer + paste-buffer.
+    // Require two actual daemon sends and forbid both forms of tmux writes.
+    let large = "x".repeat(1300);
+    let bulk = sb.rally(&[
+        "inject",
+        &target,
+        "--json",
+        "--text",
+        &large,
+        "--tool",
+        "claude_code:01",
+        "--tmux-bin",
+        sb.tmux_spy.to_str().unwrap(),
+    ]);
+    assert_eq!(bulk["data"]["inject"]["delivery_path"], "daemon");
+    assert_eq!(count_method(&sb.log, "agent.send"), 2);
     assert_eq!(
-        sb.tmux_send_keys_count(),
+        sb.tmux_write_count(),
         0,
-        "a daemon-routed inject MUST fire zero tmux send-keys; log had {} send-keys",
-        sb.tmux_send_keys_count()
+        "daemon inject must not write through tmux"
     );
 }
 
@@ -564,7 +585,7 @@ fn urgent_addition_skips_daemon_send_and_reports_policy_rejection() {
         "SEC-009 must prevent the daemon RPC from being attempted"
     );
     assert_eq!(
-        sb.tmux_send_keys_count(),
+        sb.tmux_write_count(),
         0,
         "daemon ownership plus SEC-009 must prevent every transport send"
     );
@@ -827,7 +848,7 @@ fn inject_to_ptyd_session_is_daemon_only_sanitized_with_receipt() {
         "guidance must state the evidence ceiling; {data}"
     );
     // ZERO tmux send-keys — the pane is daemon-owned.
-    assert_eq!(sb.tmux_send_keys_count(), 0);
+    assert_eq!(sb.tmux_write_count(), 0);
 
     // The double received the SANITIZED text: no \r, no \x1b, no paste-end.
     let send = sb
@@ -1159,7 +1180,7 @@ fn inject_receipt_pane_mismatch_is_hard_failure() {
         "the F4 mismatch must be surfaced explicitly; {data}"
     );
     // NO fallback delivery: zero tmux send-keys.
-    assert_eq!(sb.tmux_send_keys_count(), 0);
+    assert_eq!(sb.tmux_write_count(), 0);
 }
 
 /// (e) `--backend auto` with no live rally socket → tmux (existing behavior

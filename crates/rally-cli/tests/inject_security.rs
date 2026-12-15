@@ -124,7 +124,7 @@ fn recording_tmux_stub(
     let bin = sandbox.root().join("tmux-sec009-spy.sh");
     let log = sandbox.root().join("tmux-sec009-spy.log");
     let body = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1\" in\n  list-panes) printf '%s\\n%s\\n%s\\n' 'rally-claude-{managed_name}' '@1' '%1' ;;\n  display-message) printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' '%1' '101' '202' '/tmp/rally-test.sock' '0' '0' '0' '0' ;;\n  capture-pane) printf '%s\\n' 'unrelated pane content' ;;\nesac\nexit 0\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1\" in\n  list-panes) printf '%s\\n%s\\n%s\\n' 'rally-claude-{managed_name}' '@1' '%1' ;;\n  display-message) printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' '%1' '101' '202' '/tmp/rally-test.sock' '0' '0' '0' '0' ;;\n  load-buffer) cat > \"$0.frame\" ;;\n  capture-pane) printf '%s\\n' 'unrelated pane content' ;;\nesac\nexit 0\n",
         log.display()
     );
     fs::write(&bin, body).expect("write SEC-009 tmux spy");
@@ -390,7 +390,9 @@ fn sec009_urgent_addition_is_not_delivered_by_any_backend() {
 
     let tmux_calls = fs::read_to_string(&tmux_log).unwrap_or_default();
     assert!(
-        !tmux_calls.lines().any(|line| line.contains("send-keys")),
+        !tmux_calls
+            .split_whitespace()
+            .any(|arg| matches!(arg, "send-keys" | "load-buffer" | "paste-buffer")),
         "SEC-009 must skip the backend operation, not attempt and fail it: {tmux_calls}"
     );
 
@@ -421,6 +423,54 @@ fn sec009_urgent_addition_is_not_delivered_by_any_backend() {
 // ---------------------------------------------------------------------------
 // RC-041 gap 3A — injected text lands as a USER TURN with no provenance
 // ---------------------------------------------------------------------------
+
+#[test]
+fn bulk_tmux_stdin_preserves_the_same_sanitized_frame_and_sender() {
+    let sandbox = ChannelSandbox::spawn();
+    let target = sandbox.add_tmux_session(&unique_name("bulk"));
+    let (spy, log) = recording_tmux_stub(&sandbox, &target);
+    let sender = "claude_code:bulk";
+    let short = "review\u{202e} request";
+    let reference = plan_delivery(&sandbox, &target, sender, short);
+    assert!(!reference.contains('\u{202e}'));
+    let suffix = " a".repeat(600);
+    let payload = format!("{short}{suffix}");
+    let sent = sandbox.rally_json(&[
+        "inject",
+        &target,
+        "--json",
+        "--text",
+        &payload,
+        "--tool",
+        sender,
+        "--tmux-bin",
+        spy.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        sent["data"]["inject"]["delivery_path"],
+        "tmux_framed_fallback"
+    );
+    let calls = fs::read_to_string(log).unwrap();
+    for token in ["load-buffer", "paste-buffer"] {
+        assert_eq!(
+            calls.split_whitespace().filter(|arg| *arg == token).count(),
+            1,
+            "{calls}"
+        );
+    }
+    assert!(!calls.contains("send-keys"), "{calls}");
+    let frame = fs::read(spy.with_extension("sh.frame")).unwrap();
+    let expected = [
+        b"\x15",
+        PASTE_START,
+        reference.as_bytes(),
+        suffix.as_bytes(),
+        PASTE_END,
+        b"\r",
+    ]
+    .concat();
+    assert_eq!(frame, expected);
+}
 
 #[test]
 fn rc041_3a_delivered_payload_names_its_claimed_sender() {

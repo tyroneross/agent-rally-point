@@ -46,17 +46,7 @@ impl HandoffWatch {
                     "retry target must be a managed tmux receiver".into(),
                 ));
             };
-            if target == sender
-                || target != &session.tool
-                || session.task_scoped
-                || session.daemon_registered
-                || session.backend != "tmux"
-                || session.tmux_binding.is_none()
-                || !matches!(
-                    session.agent.as_str(),
-                    "codex" | "cursor" | "claude" | "claude_code"
-                )
-            {
+            if target == sender || target != &session.tool || !delivery_local::eligible(&session) {
                 return Err(RallyError::Usage(
                     "retry target requires an exact persistent tmux receiver ID".into(),
                 ));
@@ -129,16 +119,7 @@ impl HandoffWatch {
                 occupied.insert(target.to_owned());
                 continue;
             }
-            if wakes.len() != 1
-                || wake.status.as_deref() != Some("failed")
-                || !wake
-                    .evidence
-                    .iter()
-                    .any(|e| e == "transport_error:tmux_socket_denied")
-                || !retry_binding(session).is_some_and(|b| wake.evidence.contains(&b))
-                || !chrono::DateTime::parse_from_rfc3339(&wake.created_at)
-                    .is_ok_and(|t| (0..120).contains(&(Utc::now().timestamp() - t.timestamp())))
-            {
+            if wakes.len() != 1 || !delivery_local::retryable(wake, session) {
                 continue;
             }
             occupied.insert(target.to_owned());

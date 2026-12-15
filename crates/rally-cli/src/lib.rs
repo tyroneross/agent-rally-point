@@ -155,6 +155,8 @@ mod et_router_health {
         false
     }
 }
+mod delivery;
+mod delivery_local;
 mod event_envelope;
 mod handoff_watch;
 mod hook_runtime;
@@ -1035,6 +1037,15 @@ mod local_stream;
 
 pub fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "delivery") {
+        return match delivery::run(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("rally delivery: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.first().is_some_and(|a| a == "local-stream") {
         return match local_stream::run(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
@@ -4151,12 +4162,29 @@ fn command_say(args: SayArgs) -> Result<Output> {
         )));
     }
     let kind = args.kind;
-    let handoff_delivery_mode = parse_handoff_delivery_flags(
+    let mut handoff_delivery_mode = parse_handoff_delivery_flags(
         &kind,
         args.target.is_some() || args.ref_id.is_some(),
         args.deliver.as_deref(),
         args.ack_within.as_deref(),
     )?;
+    let peer = if matches!(
+        handoff_delivery_mode,
+        Some((HandoffDeliveryMode::Inject, _))
+    ) && args.ref_id.is_none()
+        && args.ref_standby.is_none()
+    {
+        args.target
+            .as_deref()
+            .and_then(|target| delivery::route(&args.tool, target))
+    } else {
+        None
+    };
+    if peer.is_some()
+        && let Some((mode, _)) = handoff_delivery_mode.as_mut()
+    {
+        *mode = HandoffDeliveryMode::Local;
+    }
     let say_bins = args.bins.clone();
     let subject = args
         .subject
@@ -4214,6 +4242,14 @@ fn command_say(args: SayArgs) -> Result<Output> {
 
     // B13: encode --produces / --depends as markers in evidence (self-describing claim).
     let mut evidence = args.evidence;
+    if evidence.iter().any(|s| s.starts_with("delivery:")) {
+        return Err(RallyError::Usage(
+            "delivery: evidence is reserved for Rally".into(),
+        ));
+    }
+    if let Some(pin) = &peer {
+        evidence.push(format!("delivery:peer={pin}"));
+    }
     if evidence
         .iter()
         .any(|entry| entry.starts_with(ACK_BY_MARKER))
@@ -4834,6 +4870,14 @@ fn command_say(args: SayArgs) -> Result<Output> {
     // delivery failure degrades to record-only and says why — never an error,
     // because the handoff already landed and the receiver can still pull it.
     let delivery = match (handoff_delivery_mode, fact.target.as_deref()) {
+        _ if peer.is_some() => Some(HandoffDelivery {
+            mode: "peer".into(),
+            status: "queued".into(),
+            detail: "Queued for the paired Mac. Awaiting receiver acknowledgment.".into(),
+            ack_by: ack_by.clone(),
+            pane_message_id: None,
+            wake_event_id: None,
+        }),
         (Some((mode, _)), Some(target_tool)) => Some(deliver_handoff(
             HandoffDeliveryRoute {
                 room: &room,
@@ -11469,10 +11513,12 @@ fn reserve_handoff_retry(
             .evidence
             .iter()
             .any(|e| e == "delivery_reason:failed_backend_inject")
-        || !wake
-            .evidence
-            .iter()
-            .any(|e| e == "transport_error:tmux_socket_denied")
+        || !wake.evidence.iter().any(|e| {
+            matches!(
+                e.as_str(),
+                "transport_error:tmux_socket_denied" | "transport_error:tmux_input_busy"
+            )
+        })
         || !wake.evidence.contains(&binding)
         || prior_receiver_ack(&facts, id, &session.tool).is_some()
         || !room
@@ -12335,6 +12381,22 @@ fn command_inject_managed(
         false
     } else {
         match live_target.and_then(|target| {
+            if !retrying
+                && !is_text_inject
+                && !urgent
+                && transport_challenge.is_none()
+                && delivery::enabled()
+                && delivery_local::eligible(&session)
+                && !delivery_local::idle(&backend_runner, &session, &target)
+            {
+                preflight.push("transport_error:tmux_input_busy".into());
+                if let Some(binding) = retry_binding(&session) {
+                    preflight.push(binding);
+                }
+                return Err(RallyError::Command(
+                    "Handoff withheld: input not idle".into(),
+                ));
+            }
             if retrying && !cursor_handoff {
                 let screen = backend_runner.capture(&target, 0)?;
                 if !retry_input_idle(&session.agent, &screen) {
@@ -14856,9 +14918,9 @@ fn backend_target(backend: Backend, session_id: &str) -> String {
 }
 
 fn handoff_prompt(session: &ManagedSession, handoff: &str) -> String {
-    // Cursor treats slashes in a long wake as composer commands. Keep the
+    // Cursor parses slash commands and Codex may retain long pastes. Keep the
     // work description in the ledger and wake with the exact reference only.
-    if session.agent == "cursor" && session.backend == "tmux" {
+    if matches!(session.agent.as_str(), "cursor" | "codex") && session.backend == "tmux" {
         return format!(
             "Handoff {handoff}. Read rally inbox --tool {} --json. Acknowledge receipt with --handoff-state acked. Accept only authorized work. Completion requires an artifact with evidence.",
             session.tool
@@ -24881,6 +24943,7 @@ fn help_text() -> String {
         "    register an already-running agent (tmux or cmux target) without relaunching it; flips strays into injectable managed sessions",
         "",
         "  rally status --global [--json]",
+        "  rally delivery --json  # Run automatic delivery in an enrolled room",
         "  rally watch [--tool <id>] [--interval <secs=5>] [--max-interval <secs=300>] [--on-activity <cmd>]",
         "              [--once] [--duration-hours <h>] [--json] [--print-launchd] [--print-systemd]",
         "              [--poll] [--ack-file <path>]",
