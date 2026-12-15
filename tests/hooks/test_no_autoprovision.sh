@@ -46,7 +46,13 @@ TMPDIR_ROOT="$(mktemp -d "${scratch_parent%/}/rally-noprov.XXXXXX")"
 trap 'rm -rf "$TMPDIR_ROOT" 2>/dev/null || true' EXIT
 
 NODE_DIR=""
-if command -v node >/dev/null 2>&1; then NODE_DIR="$(dirname "$(command -v node)")"; fi
+# Node can share its bin directory with an installed rally. Expose only Node
+# so the missing-binary cases cannot run a host CLI or its capability probe.
+unset RALLY_BIN
+if command -v node >/dev/null 2>&1; then
+  NODE_DIR="$TMPDIR_ROOT/node-bin"
+  mkdir -p "$NODE_DIR" && ln -s "$(command -v node)" "$NODE_DIR/node" || exit 1
+fi
 
 DANGEROUS="curl cargo chmod gh cp mv install wget"
 
