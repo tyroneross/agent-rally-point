@@ -226,7 +226,7 @@ fn failed_launch_rolls_back_only_the_new_admission_claim() {
             "--subject",
             "keep this independent claim",
             "--resource",
-            "device:keep",
+            "service:keep",
         ],
     );
     let existing_id = existing["data"]["say"]["fact"]["event_id"]
