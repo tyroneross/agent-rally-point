@@ -36,8 +36,9 @@ def main():
     require(advertised == set(inventory), f"help/inventory mismatch {sorted(advertised ^ set(inventory))}")
     require(all(n == 1 for n in inventory.values()), "duplicate inventory entry")
     print(f"PASS {len(advertised)} top-level commands mapped to public files", flush=True)
+    # A host build may not cache dependencies for other target platforms.
     meta = json.loads(subprocess.check_output(
-        ["cargo", "metadata", "--format-version=1", "--locked", "--offline"], cwd=ROOT))
+        ["cargo", "metadata", "--format-version=1", "--locked"], cwd=ROOT))
     local = [p for p in meta["packages"] if p["source"] is None]
     for package in local:
         require(ROOT in Path(package["manifest_path"]).resolve().parents,

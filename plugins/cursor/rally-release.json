@@ -1,7 +1,7 @@
 {
   "schema": "agent-rally.release-identity.v1",
-  "version": "0.2.11",
+  "version": "0.2.12",
   "canonical_provider": "agent-rally-point@agent-rally-point",
   "source": "https://github.com/tyroneross/agent-rally-point.git",
-  "generated_surface_digest": "sha256:aafb35a91990bd24ad56162203400c1c6f0437f44fa6d247f3b6919a28ea0352"
+  "generated_surface_digest": "sha256:8857ef35404174d41be0c5cd9e234156ae42d48f5910c063b90c007a4ddf33f2"
 }

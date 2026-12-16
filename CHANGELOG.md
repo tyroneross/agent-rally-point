@@ -7,7 +7,11 @@ All notable changes to Agent Rally Point are documented here.
 
 ## Unreleased
 
-## 0.2.11 — 2026-12-16
+## 0.2.12 — 2026-12-16
+
+Includes the changes from the unpublished 0.2.11 candidate. Release checks now verify SQLite recovery under a held write lock and resolve the locked dependencies on fresh runners.
+
+## 0.2.11 — 2026-12-16 (unpublished candidate)
 
 ### Coordinate work across sessions
 

@@ -18881,57 +18881,50 @@ mod ledger_tests {
         assert!(inactive_err.to_string().contains("no active"));
     }
 
-    /// The process-level contention controls acquire the database lock before
-    /// the command starts, so they necessarily exercise pool-open retries
-    /// first. This control opens and warms the pool BEFORE contention, then
-    /// proves the append loop itself retries after SQLite's first busy wait
-    /// expires. Removing the append retry loop makes this fail.
+    /// Hold a real write lock through the first append. The ledger commits
+    /// before SQLite projection, so elapsed time cannot prove recovery.
     #[test]
-    fn warm_append_retries_after_pool_open_when_holder_releases() {
+    fn warm_append_repairs_once_after_database_lock_releases() {
         let (root, _guard) = unique_root("warm-append-retry");
-        let _deadline = crate::install_watchdog_deadline(Instant::now() + Duration::from_secs(3));
         let mut store = DirectRoomStore::open_direct_at_with_engagement(
-            root.clone(),
+            root,
             Some("append-retry-control".to_string()),
         )
         .unwrap();
         store.install_warm_fact_store().unwrap();
-
-        let db = root.join(".rally/facts.db");
-        let (ready_tx, ready_rx) = mpsc::channel();
-        let holder = std::thread::spawn(move || {
-            let conn = Connection::open(db).expect("holder opens facts.db");
-            conn.pragma_update(None, "journal_mode", "WAL").ok();
-            conn.execute_batch("BEGIN EXCLUSIVE")
-                .expect("holder takes EXCLUSIVE");
-            ready_tx.send(()).ok();
-            // The warm pool was opened with <375ms busy_timeout. Holding for
-            // 700ms guarantees the first append returns SQLITE_BUSY, while the
-            // retry budget still has time to land the second attempt.
-            std::thread::sleep(Duration::from_millis(700));
-            conn.execute_batch("ROLLBACK").ok();
-        });
-        ready_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("holder acquired lock before append");
-
-        let started = Instant::now();
-        let appended = store
-            .append_fact(&make_fact(
-                "append-retry",
-                FactKind::Artifact,
-                "retry-control",
-                "land after holder release",
-            ))
-            .expect("append retry must land after the holder releases");
-        assert_eq!(appended.fact.subject, "subject-append-retry");
-        assert!(
-            started.elapsed() >= Duration::from_millis(375),
-            "append completed before the first busy wait; control was vacuous"
+        let candidate = make_fact(
+            "append-retry",
+            FactKind::Artifact,
+            "retry-control",
+            "land after holder release",
         );
+        let holder = Connection::open(&store.facts_db_path).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let first = store.append_fact(&candidate).unwrap();
+        assert!(first.committed && !first.projection_complete);
+        assert!(
+            first
+                .warnings
+                .iter()
+                .any(|w| w.code == ProjectionWarningCode::FactsDb)
+        );
+        holder.execute_batch("ROLLBACK").unwrap();
 
-        holder.join().expect("holder thread joins");
-        drop(store);
+        let repaired = store.append_fact(&candidate).unwrap();
+        assert!(repaired.projection_complete, "{:?}", repaired.warnings);
+        assert_eq!(repaired.fact.seq, first.fact.seq);
+        let db = store.fact_store_handle(true).unwrap();
+        for rows in [
+            facts_from_segments(&store.log_dir, &store.archive_dir).unwrap(),
+            facts_from_store(&db).unwrap(),
+        ] {
+            assert_eq!(
+                rows.iter()
+                    .filter(|f| f.event_id == candidate.event_id)
+                    .count(),
+                1
+            );
+        }
     }
 
     fn claim_fact(event_id: &str, tool: &str, scope: &str, lease_expires_at: &str) -> Fact {
