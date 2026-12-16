@@ -1949,3 +1949,128 @@ fn behind_upstream_warning_reaches_claude_through_the_hook_and_never_denies() {
         fx.cleanup();
     }
 }
+
+// ---------------------------------------------------------------------------
+// Hook-created claims share the CLI's session identity
+// ---------------------------------------------------------------------------
+
+/// 2026-12-07 regression: a Claude Code session's before-write hook named its
+/// claims `claude_code:<host-session>` from the envelope but stamped
+/// `from_session_id` from env-only signals (the observer pid's
+/// `sess:proc:...#live`). The same agent's CLI, with
+/// `RALLY_SESSION_ID=<host-session>` exported, resolves
+/// `sess:parent:<host-session>#live`, so its `say release` was refused with
+/// "belongs to another claude_code:<host-session> session" -- naming its own
+/// label. Both the native binary path and the legacy shell path must stamp the
+/// envelope's session as the parent lease; a different session presenting the
+/// same tool label must still be refused.
+#[test]
+fn hook_claims_are_releasable_by_the_same_session_and_refused_to_another() {
+    warm_up();
+    const HOST_SESSION: &str = "3f1c2a9e-5b7d-4e21-9c0a-7d6e5f4a3b21";
+    const OTHER_SESSION: &str = "8a9b0c1d-2e3f-4a5b-8c7d-6e5f4a3b2c1d";
+    let tool = format!("claude_code:{HOST_SESSION}");
+
+    // `RALLY_NATIVE_HOOK=off` pins the shell's own `say claim` path.
+    for (label, native) in [("native", true), ("shell", false)] {
+        let fx = Fixture::new(&format!("hook-claim-identity-{label}"));
+        let take_claim = |file: &str| -> String {
+            let stdin = json!({
+                "session_id": HOST_SESSION,
+                "hook_event_name": "PreToolUse",
+                "cwd": fx.repo.display().to_string(),
+                "tool_name": "Write",
+                "tool_input": {"file_path": fx.repo.join(file).display().to_string()},
+            })
+            .to_string();
+            let mut envs = vec![("RALLY_BIN", BIN), ("RALLY_HOOK_MS_BUDGET_SCALE", "4")];
+            if !native {
+                envs.push(("RALLY_NATIVE_HOOK", "off"));
+            }
+            let out = fx.run_shell("before-write", "claude_code", &stdin, &envs);
+            assert!(
+                out.status.success(),
+                "[{label}] hook failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let claims = fx.active_claims();
+            let claim = claims
+                .iter()
+                .find(|c| {
+                    c["tool"] == tool.as_str()
+                        && c["scope"]
+                            .as_array()
+                            .is_some_and(|s| s.iter().any(|v| v == &json!(format!("file:{file}"))))
+                })
+                .unwrap_or_else(|| panic!("[{label}] no hook claim for {file} in {claims:#?}"));
+            assert_eq!(
+                claim["from_session_id"],
+                json!(format!("sess:parent:{HOST_SESSION}#live")),
+                "[{label}] hook claim must carry the host session's parent lease: {claim:#}"
+            );
+            claim["event_id"]
+                .as_str()
+                .expect("claim event_id")
+                .to_string()
+        };
+        let release = |claim_id: &str, session: &str| {
+            fx.run_bin_stdin(
+                &[
+                    "say",
+                    "release",
+                    "--tool",
+                    &tool,
+                    "--ref",
+                    claim_id,
+                    "--subject",
+                    "done",
+                    "--json",
+                ],
+                "",
+                &[("RALLY_SESSION_ID", session)],
+            )
+        };
+
+        // Different session, same tool label: refused, and the refusal names
+        // both leases so the caller can see what did not match.
+        let foreign = take_claim("src/foreign.rs");
+        let refused = release(&foreign, OTHER_SESSION);
+        assert!(
+            !refused.status.success(),
+            "[{label}] a different session must not release the claim"
+        );
+        // `--json` errors are reported on stdout; read both channels.
+        let stderr = format!(
+            "{}{}",
+            String::from_utf8_lossy(&refused.stdout),
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        assert!(
+            stderr.contains("belongs to another")
+                && stderr.contains(&format!("sess:parent:{HOST_SESSION}#live"))
+                && stderr.contains(&format!("sess:parent:{OTHER_SESSION}#live")),
+            "[{label}] refusal must name owner and caller leases: {stderr}"
+        );
+        assert!(
+            fx.active_claims()
+                .iter()
+                .any(|c| c["event_id"] == foreign.as_str()),
+            "[{label}] refused claim must stay active"
+        );
+
+        // Same session (the agent exports its own host session id): allowed.
+        let released = release(&foreign, HOST_SESSION);
+        assert!(
+            released.status.success(),
+            "[{label}] same-session release of a hook claim failed: {}",
+            String::from_utf8_lossy(&released.stderr)
+        );
+        assert!(
+            !fx.active_claims()
+                .iter()
+                .any(|c| c["event_id"] == foreign.as_str()),
+            "[{label}] released claim must leave the active set"
+        );
+        fx.cleanup();
+    }
+}

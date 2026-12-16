@@ -554,8 +554,13 @@ fn authorize_claim_removal(
         && claim_authority::same_nonblank_tool(claim.tool.as_deref(), fact.tool.as_deref())
     {
         let actor = fact.tool.as_deref().unwrap_or("<unknown>");
+        let owner_session = claim.from_session_id.as_deref().unwrap_or("<none>");
+        let caller_session = fact.from_session_id.as_deref().unwrap_or("<none>");
         return Err(RallyError::Usage(format!(
-            "{action} failed: claim {claim_id} belongs to another {actor} session; shared tool labels do not confer claim authority. Ask the owning session to release it."
+            "{action} failed: claim {claim_id} belongs to another {actor} session; shared tool labels do not confer claim authority. \
+             Claim from_session_id={owner_session}; caller from_session_id={caller_session}. \
+             {remedy}",
+            remedy = same_label_release_remedy(owner_session, caller_session)
         )));
     }
     if takeover_eligible {
@@ -580,6 +585,35 @@ fn authorize_claim_removal(
          Ask {owner} to release it, wait out the reclaim window, or run the reaper/operator \
          cleanup path."
     )))
+}
+
+/// How to release a claim refused only because the session lease differs.
+///
+/// A parent lease (`sess:parent:<id>#live`) comes from `RALLY_SESSION_ID=<id>`
+/// in the CLI and from the host envelope's session id in the hooks, so naming
+/// the export is enough for the owner to reproduce it. Any other lease shape
+/// (process, terminal, tmux, managed) cannot be recreated by an export; that
+/// owner must release it or the lease must run out.
+fn same_label_release_remedy(owner_session: &str, caller_session: &str) -> String {
+    let parent_id = owner_session
+        .strip_prefix("sess:parent:")
+        .and_then(|rest| rest.strip_suffix("#live"))
+        .filter(|id| !id.is_empty());
+    match parent_id {
+        Some(id) => format!(
+            "If you are the owning session, rerun with RALLY_SESSION_ID={id} exported \
+             (hooks use the host session id, e.g. the id after `claude_code:`). \
+             Otherwise ask the owning session to release it."
+        ),
+        None if caller_session.starts_with("sess:proc:") => "Your call has no stable \
+             session identity (a per-process lease); export RALLY_SESSION_ID in the parent \
+             shell. The claim's lease cannot be reproduced by an export: ask the owning \
+             session to release it, or release it after its lease expires."
+            .to_string(),
+        None => "The claim's lease cannot be reproduced by an export: ask the owning session \
+             to release it, or release it after its lease expires."
+            .to_string(),
+    }
 }
 
 fn reaper_marker<'a>(fact: &'a Fact, key: &str) -> Option<&'a str> {
