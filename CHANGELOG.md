@@ -7,6 +7,13 @@ All notable changes to Agent Rally Point are documented here.
 
 ## Unreleased
 
+## 0.2.13 — 2026-12-16
+
+Rally now keeps Claude Code prompts clear for handoffs and prevents duplicate notifications when a managed agent repeats a send.
+
+- **Claude Code** — Rally turns off prompt suggestions for new managed tmux sessions that use its default launch command. Personal settings stay unchanged. A draft still blocks delivery.
+- **Repeat sends** — Within 60 seconds, the same managed sender can repeat an identical direct handoff without an explicit thread and get the original ID with status `deduplicated`. Use a fresh `--thread-id` to send the same request again intentionally. Only a receiver acknowledgment confirms receipt.
+
 ## 0.2.12 — 2026-12-16
 
 Includes the changes from the unpublished 0.2.11 candidate. Release checks now verify SQLite recovery under a held write lock and resolve the locked dependencies on fresh runners.

@@ -18,14 +18,14 @@ You need Git. A verified release also needs GitHub CLI (`gh`). A source build
 needs Rust 1.89 or later.
 
 ```bash
-git clone --branch v0.2.12 https://github.com/tyroneross/agent-rally-point.git
+git clone --branch v0.2.13 https://github.com/tyroneross/agent-rally-point.git
 cd agent-rally-point
 ./scripts/install-rally.sh --dry-run
 ./scripts/install-rally.sh
 ```
 
 The installer checks the SHA-256 and the GitHub build attestation before it
-makes the download executable. Replace `v0.2.12` with the tag you chose from
+makes the download executable. Replace `v0.2.13` with the tag you chose from
 [GitHub Releases](https://github.com/tyroneross/agent-rally-point/releases).
 
 To run code that is newer than every release, build a checkout you trust:
