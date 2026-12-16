@@ -12,6 +12,9 @@ fn run(s: &ChannelSandbox, actor: &str, args: &[&str]) -> Value {
         .env("HOME", s.home())
         .env_remove("PWD")
         .env("RALLY_DAEMON_AUTOSTART", "0")
+        // The workflow run ID outranks local leases and is shared by both actors.
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("GITHUB_RUN_ID")
         .env("RALLY_SESSION_ID", actor)
         .env_remove("RALLY_MANAGED_SESSION_MODE")
         .args(args)
