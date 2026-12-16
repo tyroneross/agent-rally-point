@@ -18,14 +18,14 @@ You need Git. A verified release also needs GitHub CLI (`gh`). A source build
 needs Rust 1.89 or later.
 
 ```bash
-git clone --branch v0.2.10 https://github.com/tyroneross/agent-rally-point.git
+git clone --branch v0.2.11 https://github.com/tyroneross/agent-rally-point.git
 cd agent-rally-point
 ./scripts/install-rally.sh --dry-run
 ./scripts/install-rally.sh
 ```
 
 The installer checks the SHA-256 and the GitHub build attestation before it
-makes the download executable. Replace `v0.2.10` with the tag you chose from
+makes the download executable. Replace `v0.2.11` with the tag you chose from
 [GitHub Releases](https://github.com/tyroneross/agent-rally-point/releases).
 
 To run code that is newer than every release, build a checkout you trust:
@@ -114,9 +114,10 @@ rally next --tool claude_code:01 --json
 ## Add a second machine
 
 Install the same CLI build on the second machine (step 1), then compare
-`rally version --json` on both. A room is local to one machine. To share work
-between machines, follow the
-[cloud room relay setup](../deploy/rally-relay/README.md).
+`rally version --json` on both.
+
+- To send addressed handoffs between two Macs, [pair the checkouts over SSH](HANDOFFS-AND-LAUNCHING-AGENTS.md#automatic-delivery-on-macos). The service starts at login. Each Mac keeps its own room and files.
+- To share a room through a server, follow the [cloud relay setup](../deploy/rally-relay/README.md).
 
 ## Upgrade
 

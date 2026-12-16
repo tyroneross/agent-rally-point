@@ -1,19 +1,17 @@
 # Agent Rally Point
 
-**Coordinate coding agents working in the same Git repository.** Rally gives agents in separate terminals and harnesses a shared record of who owns each change, what needs a response, and what evidence is available for review.
+**Coordinate coding agents in one Git repository or across its worktrees.** Rally records who owns each change, who acknowledged a handoff, and what evidence is ready for review. The local CLI works without a server.
 
-For example, Claude Code can claim a parser change while Codex reviews the tests. Both read the same room. The reviewer can acknowledge an exact handoff and post findings against it. The lead can see which work is open and inspect the result before accepting or integrating it.
+Suppose Claude Code claims `src/parser.rs` while Codex reviews the tests. Codex can still read the parser. If it checks for permission to edit the same file, a strict check exits with code **4** until Claude releases the claim. Both agents can look up the claim by ID.
 
-## What Rally does
+[Install Rally](docs/INSTALL.md) · [Download a release](https://github.com/tyroneross/agent-rally-point/releases/latest) · [See what changed](CHANGELOG.md)
 
-- **Share the current state of work.** Agents join a repository room with a distinct session identity and see its lead, assignments, claims, decisions, blockers, and results. Git worktrees share the room through their common Git directory.
-- **Prevent conflicting claims.** Agents can share context and read in parallel. Rally refuses overlapping exclusive claims in the same scope. Configured edit checks advise by default and can block on supported paths when strict enforcement is enabled. Managed launches use isolated worktrees by default.
-- **Track handoffs through review.** Rally records the request, any delivery attempt, the recipient’s acknowledgement or acceptance, and evidence of completion as distinct steps. A managed route can send a live prompt when the target and backend support it. Agents without a live route can pick up work through the CLI.
-- **Launch and coordinate on demand.** An explicit `rally run` starts a supported agent harness. [Rally Flow](dynamic-workflows/README.md) validates workstream plans and derives which tasks are ready. The lead or host chooses what to dispatch, evaluates the results, and owns integration.
+## Choose how to coordinate
 
-See the [latest GitHub release](https://github.com/tyroneross/agent-rally-point/releases/latest) for downloadable builds and the [changelog](CHANGELOG.md) for changes by version.
-
-For agents on separate Macs or an always-on worker, see the [cloud room relay setup and acceptance test](deploy/rally-relay/README.md).
+- **Share a repository.** Agents use one [room](RALLY.md) across Git worktrees. Rally refuses overlapping exclusive claims. Optional [edit hooks](docs/AUTO-COORDINATION-HOOKS.md) advise by default and can enforce checks on supported paths.
+- **Send a handoff.** Target a session and track delivery, acknowledgement and completion separately. A receipt tells you who responded. Review the result before integrating the work.
+- **Work across Macs.** [Enroll each trusted checkout once](docs/HANDOFFS-AND-LAUNCHING-AGENTS.md#automatic-delivery-on-macos) to route handoffs between managed Codex, Claude Code and Cursor sessions in tmux. The service starts at login and restarts after a crash. For a shared cloud room, see the [relay guide](deploy/rally-relay/README.md).
+- **Run a plan.** [Rally Flow](dynamic-workflows/README.md) identifies ready tasks. The lead chooses what to launch with `rally run` and reviews the results.
 
 ## Install with a coding agent (recommended)
 
@@ -35,11 +33,11 @@ with a unique --tool ID.
 ### Install manually
 
 Choose a tag from [GitHub Releases](https://github.com/tyroneross/agent-rally-point/releases).
-The installer uses the version declared by your checkout. Replace `v0.2.10`
+The installer uses the version declared by your checkout. Replace `v0.2.11`
 below if you chose a different tag.
 
 ```bash
-git clone --branch v0.2.10 https://github.com/tyroneross/agent-rally-point.git
+git clone --branch v0.2.11 https://github.com/tyroneross/agent-rally-point.git
 cd agent-rally-point
 ./scripts/install-rally.sh --dry-run
 ./scripts/install-rally.sh
@@ -56,6 +54,24 @@ rally doctor --json
 ```
 
 `rally init` creates repo-local Rally files and adds a fenced onboarding pointer to `AGENTS.md` and `CLAUDE.md`. Review the resulting diff. Hook activation is a separate host setup step.
+
+### Verify a first result
+
+Run this in a fresh disposable Git repo with the CLI on your PATH. The two pilot identities simulate a writer and a reviewer. No model or terminal backend is needed.
+
+```bash
+git init
+rally init
+export RALLY_SESSION_ID="pilot-writer-$(date +%s)-$$"
+rally say claim --tool pilot:writer --path README.md --subject "Edit the README" --json
+
+RALLY_SESSION_ID="pilot-reviewer-$(date +%s)-$$" \
+  rally check before-write --tool pilot:reviewer --path README.md --strict --json
+```
+
+The claim command returns the exclusive claim’s `data.say.fact.event_id`. The strict check exits **4** and reports `data.check.allow: false`. Keep that writer session ID to release the claim via `rally say release --tool pilot:writer --ref <claim-event-id>`. A host hook needs its own activation and edit check. [Manual coordination guide](RALLY.md) · [Hook verification](docs/AUTO-COORDINATION-HOOKS.md)
+
+Use `--path` for a file or `--scope` for a supported resource type. A missing resource or unknown scope type exits with code **2** before Rally writes a claim.
 
 ### Try the source build without changing your project
 
@@ -79,24 +95,6 @@ rally init --save-undo "$backup_dir/setup.json"
 ```
 
 Keep the undo file private. It contains the previous and generated file contents. Use a new absolute path outside the checkout and main repository. To undo, preview with `rally init --dry-run --undo "$backup_dir/setup.json"`, then run `rally init --undo "$backup_dir/setup.json"`. Only use your own trusted record. Rally refuses a different checkout or conflicting edits. Writes are atomic per file. A retry skips restored files. Undo preserves later work, ledger history and unrelated settings. A room with remaining data can still activate installed hooks.
-
-### Verify a first result
-
-Run this in a fresh disposable Git repo with the CLI on your PATH. The two pilot identities simulate a writer and a reviewer. No model or terminal backend is needed.
-
-```bash
-git init
-rally init
-export RALLY_SESSION_ID="pilot-writer-$(date +%s)-$$"
-rally say claim --tool pilot:writer --path README.md --subject "Edit the README" --json
-
-RALLY_SESSION_ID="pilot-reviewer-$(date +%s)-$$" \
-  rally check before-write --tool pilot:reviewer --path README.md --strict --json
-```
-
-The claim command returns the exclusive claim’s `data.say.fact.event_id`. The strict check exits **4** and reports `data.check.allow: false`. Keep that writer session ID to release the claim via `rally say release --tool pilot:writer --ref <claim-event-id>`. A host hook needs its own activation and edit check. [Manual coordination guide](RALLY.md) · [Hook verification](docs/AUTO-COORDINATION-HOOKS.md)
-
-A claim has to name a resource it can reserve. `say claim` refuses a scope with no known type prefix (`--scope garbage-scope`, or a bare path where `--path` was meant) and a claim with no `--path`/`--scope` at all, exiting 2 before anything is written. Lineage markers (`run:`, `step:`, `parent-step:`, `owns:`, `produces:`, `depends:`) record provenance and never substitute for a real scope. Prose kinds (`artifact`, `decision`, `risk`, `lesson`, `blocker`) keep free-form scopes.
 
 ## Host integrations
 
