@@ -147,7 +147,7 @@ impl AgentSpec {
     pub(crate) fn persistent_argv(&self, session: &ManagedSession) -> Vec<String> {
         let mut argv = self.command_line(&session.name);
         if session.backend == "tmux" && self.agent == "claude" && self.command_override.is_none() {
-            argv.extend(cmd!["--prompt-suggestions", "false"]);
+            argv.extend(cmd!["--settings", r#"{"promptSuggestionEnabled":false}"#]);
         }
         argv
     }
@@ -3054,8 +3054,8 @@ mod tests {
                 "claude",
                 "--name",
                 "worker",
-                "--prompt-suggestions",
-                "false"
+                "--settings",
+                r#"{"promptSuggestionEnabled":false}"#
             ]
         );
         let custom = claude.with_command_json(Some(r#"["custom"]"#)).unwrap();

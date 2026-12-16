@@ -107,3 +107,34 @@ stop_worker
 [[ $(wc -l <writes) -eq 1 ]]
 [[ $(wc -l <.rally/inbox/codex:receiver.jsonl) -eq 1 ]]
 echo "PASS draft held, recovered on restart, one write and one directive after two restarts ($id)"
+
+# A managed sender re-executing the same command after successful recovery
+# gets the original receipt, even when the draft no longer blocks injection.
+send_again() {
+  RALLY_SESSION_ID="$sender" RALLY_MANAGED_SESSION_MODE=persistent \
+    "$bin" say handoff --tool codex:sender --target codex:receiver --subject review --json "$@"
+}
+send_again >retry
+python3 - <<'PY'
+import json
+original = json.load(open("sent"))["data"]["say"]["fact"]
+retry = json.load(open("retry"))["data"]
+assert retry["say"]["fact"] == original
+assert retry["delivery"]["status"] == "deduplicated"
+PY
+[[ $(wc -l <writes) -eq 1 ]]
+[[ $(wc -l <.rally/inbox/codex:receiver.jsonl) -eq 1 ]]
+send_again --deliver local >local
+send_again --deliver local --summary "Separate task" >changed
+send_again --deliver local --thread-id intentional >explicit
+send_again --deliver local --ack-within 30s >deadline
+sleep 1
+send_again --deliver local --ack-within 30s >same_deadline
+python3 - <<'PY'
+import json
+def event(path):
+    return json.load(open(path))["data"]["say"]["fact"]["event_id"]
+assert len({event(p) for p in ["sent","local","changed","explicit","deadline"]}) == 5
+assert event("deadline") == event("same_deadline")
+PY
+echo "PASS repeated managed request reuses ID without reinjection, new intent stays separate"

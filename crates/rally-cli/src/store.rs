@@ -1299,6 +1299,42 @@ fn validate_handoff_protocol_namespace(fact: &Fact) -> Result<()> {
     Ok(())
 }
 
+// Generated thread IDs and absolute ACK deadlines change across CLI retries.
+// The marker preserves delivery mode and requested timeout. Compare everything
+// else, including the sender lease and any pinned remote endpoint.
+fn recent_request<'a>(facts: &'a [Fact], request: &Fact) -> Option<&'a Fact> {
+    if request.ref_id.is_some()
+        || !request
+            .evidence
+            .iter()
+            .any(|e| e.starts_with("delivery:retry-v1="))
+    {
+        return None;
+    }
+    let now = rally_time::parse(&request.created_at)
+        .ok()?
+        .unix_timestamp();
+    facts.iter().rev().find(|old| {
+        if old.kind != FactKind::Handoff
+            || old.ref_id.is_some()
+            || old.subject != request.subject
+            || old.target != request.target
+            || !rally_time::parse(&old.created_at)
+                .is_ok_and(|ts| (0..60).contains(&(now - ts.unix_timestamp())))
+        {
+            return false;
+        }
+        let normalize = |f: &Fact| {
+            let mut copy = f.clone();
+            copy.thread_id.clear();
+            copy.evidence
+                .retain(|e| !e.starts_with(crate::ACK_BY_MARKER));
+            copy
+        };
+        same_handoff_semantics(&normalize(old), &normalize(request))
+    })
+}
+
 fn same_handoff_semantics(existing: &Fact, proposed: &Fact) -> bool {
     existing.schema == proposed.schema
         && existing.kind == proposed.kind
@@ -6870,6 +6906,13 @@ impl DirectRoomStore {
         if fact.kind == FactKind::Handoff {
             let facts = facts_from_segments(&self.log_dir, &self.archive_dir)?;
             validate_referenced_handoff(&fact, &facts)?;
+            // Decide under the writer lock so simultaneous processes cannot both send.
+            if let Some(existing) = recent_request(&facts, &fact) {
+                let mut outcome = AppendOutcome::committed(existing.clone(), Vec::new());
+                outcome.warnings = self.project_canonical_fact(existing);
+                outcome.projection_complete = outcome.warnings.is_empty();
+                return Ok(outcome);
+            }
             if let Some(key) = protocol_marker(&fact, "idempotency_key")
                 && let Some(existing) = facts.iter().find(|candidate| {
                     is_fact_v1_handoff_bridge(candidate)

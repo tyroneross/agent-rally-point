@@ -4669,6 +4669,22 @@ fn command_say(args: SayArgs) -> Result<Output> {
         uri: args.uri,
         session: None,
     };
+    // Only auto-threaded, directed requests from managed agents opt into
+    // short retry coalescing. A fresh explicit thread expresses new intent.
+    let mut fact = fact;
+    if fact.kind == FactKind::Handoff
+        && fact.ref_id.is_none()
+        && args.thread_id.is_none()
+        && fact.target.as_deref().is_some_and(|t| t != "all")
+        && fact
+            .from_session_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("sess:managed:"))
+        && let Some((mode, timeout)) = handoff_delivery_mode
+    {
+        fact.evidence
+            .push(format!("delivery:retry-v1={mode:?}/{timeout:?}"));
+    }
     // R9-readback: state-transition facts (release/resolve) go through the
     // stricter verified path that also asserts the projection flipped.
     // All other mutating facts go through append_fact_verified (segment readback
@@ -4678,6 +4694,9 @@ fn command_say(args: SayArgs) -> Result<Output> {
         _ => room.append_fact_verified(&fact),
     })?;
     record_append_outcome(&append_outcome);
+    let reused_request = fact.kind == FactKind::Handoff
+        && fact.ref_id.is_none()
+        && append_outcome.fact.event_id != fact.event_id;
     let fact = append_outcome.fact.clone();
 
     // B18: append ONE durable risk fact for each external-intake detection so
@@ -4927,6 +4946,17 @@ fn command_say(args: SayArgs) -> Result<Output> {
     // delivery failure degrades to record-only and says why — never an error,
     // because the handoff already landed and the receiver can still pull it.
     let delivery = match (handoff_delivery_mode, fact.target.as_deref()) {
+        _ if reused_request => Some(HandoffDelivery {
+            mode: "retry".into(),
+            status: "deduplicated".into(),
+            detail: "Reused the original handoff. No second notification sent.".into(),
+            ack_by: fact
+                .evidence
+                .iter()
+                .find_map(|e| e.strip_prefix(ACK_BY_MARKER).map(str::to_owned)),
+            pane_message_id: None,
+            wake_event_id: None,
+        }),
         _ if peer.is_some() => Some(HandoffDelivery {
             mode: "peer".into(),
             status: "queued".into(),

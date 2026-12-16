@@ -113,11 +113,16 @@ target. A failed or uncertain paste is never replayed. Each retry uses the
 original ID and the launch-time pane binding. Watcher events are transport
 reports. Only an addressed receiver's response proves receipt.
 
-Rally starts persistent Claude tmux sessions with `--prompt-suggestions false`
-because a suggestion resembles a draft. Custom commands and existing sessions
-keep their own settings. Use a Claude CLI that supports the flag. When adopting
-an existing session, leave the prompt clear. Rally cannot safely distinguish a
-suggestion from your work.
+Rally turns off prompt suggestions for each Claude tmux session it starts
+with the default command. It passes `--settings '{"promptSuggestionEnabled":false}'`
+to that process. Your Claude settings, custom commands and existing sessions
+stay unchanged. Rally holds delivery while a draft occupies the input field.
+
+If a managed sender repeats an identical direct handoff within 60 seconds,
+Rally returns the first event ID with status `deduplicated` and skips a second
+notification. This status says nothing about whether the receiver has read it.
+Use a new explicit `--thread-id` for an intentional repeat. Replies using
+`--ref` keep their existing retry rules.
 
 ### One receiver at the end of a turn
 
