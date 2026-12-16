@@ -194,6 +194,9 @@ fn envelope_say() {
         "test-agent",
         "--subject",
         "test claim",
+        // A claim must reserve a real resource; `say` refuses a scope-less one.
+        "--path",
+        "src/lib.rs",
     ]);
     assert_envelope_contract("say", &body);
     ws.cleanup();
@@ -711,6 +714,9 @@ fn envelope_say_data_fields() {
         "agent-a",
         "--subject",
         "test claim for envelope",
+        // A claim must reserve a real resource; `say` refuses a scope-less one.
+        "--path",
+        "src/lib.rs",
     ]);
     let say = &body["data"]["say"];
     assert!(say.is_object(), "data.say must be an object; got: {body:#}");

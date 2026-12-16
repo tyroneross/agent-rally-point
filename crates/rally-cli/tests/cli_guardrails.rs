@@ -413,6 +413,8 @@ fn status_global_aggregates_two_repos_without_writing_facts() {
         "tool_a",
         "--subject",
         "work alpha-1",
+        "--path",
+        "src/alpha_one.rs",
         "--json",
     ]);
     repo_a.json(&[
@@ -422,6 +424,8 @@ fn status_global_aggregates_two_repos_without_writing_facts() {
         "tool_a",
         "--subject",
         "work alpha-2",
+        "--path",
+        "src/alpha_two.rs",
         "--json",
     ]);
 
@@ -442,6 +446,8 @@ fn status_global_aggregates_two_repos_without_writing_facts() {
         "tool_b",
         "--subject",
         "work beta-1",
+        "--path",
+        "src/beta_one.rs",
         "--json",
     ]);
 

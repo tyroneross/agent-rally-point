@@ -4210,6 +4210,25 @@ fn command_say(args: SayArgs) -> Result<Output> {
         scope.push("external-intake".to_string());
     }
 
+    // F4: refuse a claim that reserves nothing, at the argument boundary.
+    //
+    // `parse_claim_scope` silently drops a scope it cannot parse, so before
+    // this gate `--scope garbage-scope` and a claim with no `--path/--scope`
+    // both committed `ok:true` with no warning. The resulting fact counts in
+    // `active_claims` and reads to peers as live coordination, while conflict
+    // detection and `check before-write` cannot see it — a peer backs off work
+    // that nothing is protecting. Rejecting here, before `RoomStore::open`,
+    // keeps the refusal side-effect-free: no presence fact, no ledger write.
+    //
+    // Claim only. Prose kinds keep free-form scopes per the charter: they
+    // describe, they do not reserve, so an unparseable scope on a `fact` or
+    // `artifact` costs nothing.
+    if kind == FactKind::Claim
+        && let Err(rejection) = crate::resource_scope::validate_claim_scopes(&scope)
+    {
+        return Err(RallyError::Usage(rejection.message()));
+    }
+
     let room = RoomStore::open()?;
     // A NEW handoff with an explicit recipient is written to the recipient's
     // room, not the sender's cwd room; replies (`--ref`) stay on their thread.

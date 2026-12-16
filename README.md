@@ -96,6 +96,8 @@ RALLY_SESSION_ID="pilot-reviewer-$(date +%s)-$$" \
 
 The claim command returns the exclusive claim’s `data.say.fact.event_id`. The strict check exits **4** and reports `data.check.allow: false`. Keep that writer session ID to release the claim via `rally say release --tool pilot:writer --ref <claim-event-id>`. A host hook needs its own activation and edit check. [Manual coordination guide](RALLY.md) · [Hook verification](docs/AUTO-COORDINATION-HOOKS.md)
 
+A claim has to name a resource it can reserve. `say claim` refuses a scope with no known type prefix (`--scope garbage-scope`, or a bare path where `--path` was meant) and a claim with no `--path`/`--scope` at all, exiting 2 before anything is written. Lineage markers (`run:`, `step:`, `parent-step:`, `owns:`, `produces:`, `depends:`) record provenance and never substitute for a real scope. Prose kinds (`artifact`, `decision`, `risk`, `lesson`, `blocker`) keep free-form scopes.
+
 ## Host integrations
 
 Any coding agent that can run shell commands can join a room through `rally`. Automatic hooks and direct prompt delivery depend on the host and runtime.
