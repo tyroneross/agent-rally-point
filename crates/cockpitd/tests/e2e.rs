@@ -513,7 +513,6 @@ async fn e2e_ping_pong() {
 
 #[tokio::test]
 async fn e2e_approve_resolves_in_store() {
-    use chrono::Utc;
     use cockpitd::{
         approval::ApprovalManager,
         clock::SystemClock,
@@ -532,7 +531,7 @@ async fn e2e_approve_resolves_in_store() {
         repo_path: "/tmp".into(),
         status: SessionStatus::Active,
         title: None,
-        created_at: Utc::now(),
+        created_at: rally_time::Timestamp::now_utc(),
         last_seq: 0,
     };
     store.create_session(&session).unwrap();
@@ -547,7 +546,7 @@ async fn e2e_approve_resolves_in_store() {
         event_seq: 1,
         tool: "bash".into(),
         args: json!({"cmd": "ls"}),
-        created_at: Utc::now(),
+        created_at: rally_time::Timestamp::now_utc(),
         ttl_secs: 60,
         resolution: None,
     };
@@ -746,13 +745,13 @@ async fn e2e_codex_approval_wire_roundtrip() {
 
 #[tokio::test]
 async fn e2e_ttl_auto_deny_via_store() {
-    use chrono::{Duration, Utc};
     use cockpitd::{
         approval::ApprovalManager,
         clock::FakeClock,
         model::{Approval, Session, SessionStatus},
         store::Store,
     };
+    use rally_time::Duration;
 
     let clock = FakeClock::at_epoch();
     let mut store = Store::open_in_memory().unwrap();
@@ -765,7 +764,7 @@ async fn e2e_ttl_auto_deny_via_store() {
         repo_path: "/tmp".into(),
         status: SessionStatus::Active,
         title: None,
-        created_at: Utc::now(),
+        created_at: rally_time::Timestamp::now_utc(),
         last_seq: 0,
     };
     store.create_session(&session).unwrap();
@@ -1652,7 +1651,6 @@ async fn e2e_codex_native_gate_deny() {
 
 #[tokio::test]
 async fn e2e_sweep_auto_deny_unparks_gate() {
-    use chrono::{DateTime, Duration as ChronoDuration};
     use cockpitd::{
         adapter::claude::{ClaudeAdapter, ClaudeConfig},
         audit::AuditLog,
@@ -1662,6 +1660,7 @@ async fn e2e_sweep_auto_deny_unparks_gate() {
         supervisor::Supervisor,
         transport::{build_state, sweep::sweep_once},
     };
+    use rally_time::Duration as TimeDuration;
     use std::sync::{
         Arc as StdArc,
         atomic::{AtomicBool, Ordering},
@@ -1669,7 +1668,7 @@ async fn e2e_sweep_auto_deny_unparks_gate() {
     use std::time::Duration as StdDuration;
 
     // Epoch as base time: approval created at T=0, TTL=10s → deadline T+10.
-    let epoch: DateTime<chrono::Utc> = DateTime::from_timestamp(0, 0).unwrap();
+    let epoch: rally_time::Timestamp = rally_time::Timestamp::from_unix_timestamp(0).unwrap();
     let fake_clock = FakeClock::new(epoch);
     let fake_clock2 = fake_clock.clone();
 
@@ -1739,7 +1738,7 @@ async fn e2e_sweep_auto_deny_unparks_gate() {
     });
 
     // ── Call sweep_once with now = epoch + 11s (past the 10s deadline) ───────
-    let sweep_now = epoch + ChronoDuration::seconds(11);
+    let sweep_now = epoch + TimeDuration::seconds(11);
     let denied_count = sweep_once(&state.supervisor, &state.approval_gates, sweep_now).await;
 
     // The park_task should complete immediately after sweep_once fires the gate.

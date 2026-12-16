@@ -704,6 +704,7 @@ pub(crate) fn check_before_write_for_test(
 
 #[cfg(test)]
 mod tests {
+    use rally_time::TimestampExt as _;
     #[test]
     fn handoff_base_probes_once_and_retains_every_warning() {
         let root = crate::test_temp_root::TempRoot::new("rally-base-probes");
@@ -910,13 +911,13 @@ mod tests {
     /// match so `takeover_eligible_owners` (which parses the timestamp, not the
     /// age field) agrees with what the fixture says.
     fn squad_aged(tool: &str, status: &str, age_secs: i64) -> Squad {
-        let seen = chrono::Utc::now() - chrono::Duration::seconds(age_secs);
+        let seen = rally_time::Timestamp::now_utc() - rally_time::Duration::seconds(age_secs);
         Squad {
             tool: tool.to_string(),
             status: status.to_string(),
             acknowledged: true,
             age_secs: Some(age_secs),
-            last_seen_ts: seen.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            last_seen_ts: seen.utc_seconds(),
             ..Default::default()
         }
     }

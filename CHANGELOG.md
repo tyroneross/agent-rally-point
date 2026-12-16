@@ -23,6 +23,7 @@ All notable changes to Agent Rally Point are documented here.
 
 ### Dependency updates
 
+- Replace Chrono with the existing time library. The CLI, dashboard and daemon now share one timestamp format implementation.
 - Upgrade dryoc, curve25519-dalek, serde_json and url to address seven RustSec findings.
 
 ### Check an installation

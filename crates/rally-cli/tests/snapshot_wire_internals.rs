@@ -55,6 +55,7 @@
 #![cfg(unix)]
 #![allow(clippy::zombie_processes)]
 
+use rally_time::TimestampExt as _;
 #[path = "../../test-support/temp_root.rs"]
 mod temp_root;
 use temp_root::TempRoot;
@@ -260,8 +261,8 @@ impl Room {
 }
 
 fn rfc3339_secs_ago(secs: i64) -> String {
-    let now = chrono::Utc::now() - chrono::Duration::seconds(secs);
-    now.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+    let now = rally_time::Timestamp::now_utc() - rally_time::Duration::seconds(secs);
+    now.utc_seconds()
 }
 
 /// A live `rally daemon serve` bound to a room. SIGTERM + reap on Drop.

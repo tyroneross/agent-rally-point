@@ -13,6 +13,7 @@
 //! predicates into Rust: Rust creates the room/check projections, then the
 //! production shell renderer consumes that room through `RALLY_BIN`.
 
+use rally_time::TimestampExt as _;
 #[path = "../../test-support/temp_root.rs"]
 mod temp_root;
 
@@ -131,8 +132,7 @@ impl Workspace {
     /// the owner Unknown and keeps its `idle` squad visible. Both open claims
     /// receive a parseably expired lease without being released.
     fn make_unknown_and_expire_open_claims(&self) {
-        let old = (chrono::Utc::now() - chrono::Duration::hours(2))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old = (rally_time::Timestamp::now_utc() - rally_time::Duration::hours(2)).utc_seconds();
         let mut expired_claims = 0;
 
         for segment in self.segments() {

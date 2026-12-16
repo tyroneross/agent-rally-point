@@ -987,7 +987,7 @@ fn validate_marker(marker: &DbOnlyMigrationMarker, expected: &DbOnlyMigrationMar
             marker.schema
         )));
     }
-    chrono::DateTime::parse_from_rfc3339(&marker.created_at).map_err(|error| {
+    rally_time::parse(&marker.created_at).map_err(|error| {
         RallyError::Usage(format!(
             "migration marker has invalid created_at {:?}: {error}; evidence was preserved",
             marker.created_at
@@ -1180,13 +1180,13 @@ fn validate_receipt_static(
                 .to_string(),
         ));
     }
-    chrono::DateTime::parse_from_rfc3339(&receipt.completed_at).map_err(|error| {
+    rally_time::parse(&receipt.completed_at).map_err(|error| {
         RallyError::Usage(format!(
             "migration receipt has invalid completed_at {:?}: {error}; evidence was preserved",
             receipt.completed_at
         ))
     })?;
-    chrono::DateTime::parse_from_rfc3339(&receipt.marker.created_at).map_err(|error| {
+    rally_time::parse(&receipt.marker.created_at).map_err(|error| {
         RallyError::Usage(format!(
             "migration receipt has invalid marker created_at {:?}: {error}; evidence was preserved",
             receipt.marker.created_at

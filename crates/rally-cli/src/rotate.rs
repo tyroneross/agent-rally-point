@@ -25,7 +25,9 @@
 //! a no-op. An exact existing archive copy completes an interrupted unlink;
 //! differing content advances to a no-clobber generational name.
 
-use chrono::{DateTime, Duration, Utc};
+#[cfg(test)]
+use rally_time::Duration;
+use rally_time::TimestampExt as _;
 use serde::Serialize;
 use std::env;
 use std::fs;
@@ -312,10 +314,10 @@ fn resolve_threshold(flag_days: Option<i64>, repo_root: &Path) -> (i64, &'static
 /// Walk every line of a segment and return the **maximum** (latest)
 /// occurred_at timestamp it carries. `None` if the segment is empty or
 /// contains no parseable timestamps.
-fn segment_max_occurred_at(path: &Path) -> Result<Option<DateTime<Utc>>> {
-    let mut latest: Option<DateTime<Utc>> = None;
+fn segment_max_occurred_at(path: &Path) -> Result<Option<rally_time::Timestamp>> {
+    let mut latest: Option<rally_time::Timestamp> = None;
     for ts_str in rotation_segment_occurred_at_values(path)? {
-        let ts = DateTime::parse_from_rfc3339(&ts_str).map_err(|error| {
+        let ts = rally_time::parse(&ts_str).map_err(|error| {
             RallyError::Message(format!(
                 "canonical segment {} has invalid occurred_at {:?}: {}",
                 path.display(),
@@ -323,8 +325,7 @@ fn segment_max_occurred_at(path: &Path) -> Result<Option<DateTime<Utc>>> {
                 error
             ))
         })?;
-        let ts_utc = ts.with_timezone(&Utc);
-        latest = Some(latest.map(|cur| cur.max(ts_utc)).unwrap_or(ts_utc));
+        latest = Some(latest.map(|cur| cur.max(ts)).unwrap_or(ts));
     }
     Ok(latest)
 }
@@ -552,7 +553,11 @@ pub(crate) fn run_rotate(
     let log_dir = rally_dir.join(LOG_DIRNAME);
     let archive_dir = rally_dir.join(ARCHIVE_DIRNAME);
     let (threshold_days, threshold_source) = resolve_threshold(flag_days, &repo_root);
-    let cutoff = Utc::now() - Duration::days(threshold_days);
+    let cutoff = rally_time::checked_days(threshold_days)
+        .and_then(|age| rally_time::Timestamp::now_utc().checked_sub(age))
+        .ok_or_else(|| {
+            RallyError::Usage("rotation threshold exceeds the timestamp range".into())
+        })?;
     let _mutation_guard = acquire_room_mutation_lock(&rally_dir)?;
 
     let live_before = segment_files(&log_dir)?;
@@ -642,7 +647,7 @@ pub(crate) fn run_rotate(
     Ok(RotateOutcome {
         threshold_days,
         threshold_source,
-        cutoff_utc: cutoff.to_rfc3339(),
+        cutoff_utc: cutoff.rfc3339_offset(),
         dry_run,
         rotated,
         skipped,
@@ -752,8 +757,7 @@ mod tests {
     fn o26_rotation_rejects_incomplete_tail_without_moving_bytes() {
         let root = unique_root("rotation-incomplete-tail");
         let log_dir = root.join(".rally/log");
-        let old_ts =
-            (Utc::now() - Duration::days(200)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old_ts = (rally_time::Timestamp::now_utc() - Duration::days(200)).utc_seconds();
         write_segment(&log_dir, "alpha", &old_ts, &[1]);
         let source = log_dir.join("alpha.jsonl");
         let mut original = fs::read(&source).unwrap();
@@ -771,8 +775,7 @@ mod tests {
     fn o26_rotation_rejects_completed_corruption_without_partial_moves() {
         let root = unique_root("rotation-completed-corruption");
         let log_dir = root.join(".rally/log");
-        let old_ts =
-            (Utc::now() - Duration::days(200)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old_ts = (rally_time::Timestamp::now_utc() - Duration::days(200)).utc_seconds();
         write_segment(&log_dir, "alpha", &old_ts, &[1]);
         write_segment(&log_dir, "beta", &old_ts, &[2]);
         let corrupt = log_dir.join("beta.jsonl");
@@ -792,8 +795,7 @@ mod tests {
         let root = unique_root("rotation-valid-no-newline");
         let log_dir = root.join(".rally/log");
         let archive_dir = root.join(".rally/archive");
-        let old_ts =
-            (Utc::now() - Duration::days(200)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old_ts = (rally_time::Timestamp::now_utc() - Duration::days(200)).utc_seconds();
         write_segment(&log_dir, "alpha", &old_ts, &[1]);
         let source = log_dir.join("alpha.jsonl");
         let mut source_bytes = fs::read(&source).unwrap();
@@ -814,8 +816,7 @@ mod tests {
         let root = unique_root("rotation-wrong-schema-archive");
         let log_dir = root.join(".rally/log");
         let archive_dir = root.join(".rally/archive");
-        let old_ts =
-            (Utc::now() - Duration::days(200)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old_ts = (rally_time::Timestamp::now_utc() - Duration::days(200)).utc_seconds();
         write_segment(&log_dir, "beta", &old_ts, &[2]);
         write_segment(&archive_dir, "alpha", &old_ts, &[1]);
         let live = log_dir.join("beta.jsonl");
@@ -839,8 +840,7 @@ mod tests {
         let root = unique_root("rotation-invalid-archive-timestamp");
         let log_dir = root.join(".rally/log");
         let archive_dir = root.join(".rally/archive");
-        let old_ts =
-            (Utc::now() - Duration::days(200)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old_ts = (rally_time::Timestamp::now_utc() - Duration::days(200)).utc_seconds();
         write_segment(&log_dir, "beta", &old_ts, &[2]);
         write_segment(&archive_dir, "alpha", &old_ts, &[1]);
         let live = log_dir.join("beta.jsonl");
@@ -864,8 +864,7 @@ mod tests {
         let root = unique_root("rotation-generation-collision");
         let log_dir = root.join(".rally/log");
         let archive_dir = root.join(".rally/archive");
-        let old_ts =
-            (Utc::now() - Duration::days(200)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old_ts = (rally_time::Timestamp::now_utc() - Duration::days(200)).utc_seconds();
         write_segment(&archive_dir, "alpha", &old_ts, &[1]);
         write_segment(&log_dir, "alpha", &old_ts, &[2]);
 
@@ -901,8 +900,7 @@ mod tests {
         let root = unique_root("rotation-reserved-monolith-engagement");
         let log_dir = root.join(".rally/log");
         let archive_dir = root.join(".rally/archive");
-        let old_ts =
-            (Utc::now() - Duration::days(200)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old_ts = (rally_time::Timestamp::now_utc() - Duration::days(200)).utc_seconds();
         let current_ts = now_string();
         write_segment_with_times(
             &log_dir,
@@ -1010,8 +1008,7 @@ mod tests {
         let rally_dir = root.join(".rally");
         let log_dir = rally_dir.join(LOG_DIRNAME);
         let archive_dir = rally_dir.join(ARCHIVE_DIRNAME);
-        let old_ts =
-            (Utc::now() - Duration::days(200)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old_ts = (rally_time::Timestamp::now_utc() - Duration::days(200)).utc_seconds();
         write_segment(&log_dir, "alpha", &old_ts, &[1]);
         let source = log_dir.join("alpha.jsonl");
         let source_bytes = fs::read(&source).unwrap();
@@ -1044,8 +1041,7 @@ mod tests {
         let root = unique_root("rotation-append-race");
         let rally_dir = root.join(".rally");
         let log_dir = rally_dir.join(LOG_DIRNAME);
-        let old_ts =
-            (Utc::now() - Duration::days(200)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old_ts = (rally_time::Timestamp::now_utc() - Duration::days(200)).utc_seconds();
         write_segment(&log_dir, "alpha", &old_ts, &[1]);
         fs::write(
             rally_dir.join(crate::store::ACTIVE_ENGAGEMENT_FILENAME),
@@ -1115,8 +1111,7 @@ mod tests {
         let root = unique_root("rotation-late-start");
         let rally_dir = root.join(".rally");
         let log_dir = rally_dir.join(LOG_DIRNAME);
-        let old_ts =
-            (Utc::now() - Duration::days(200)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old_ts = (rally_time::Timestamp::now_utc() - Duration::days(200)).utc_seconds();
         write_segment(&log_dir, "alpha", &old_ts, &[1]);
         let source = log_dir.join("alpha.jsonl");
         let source_bytes = fs::read(&source).unwrap();
@@ -1150,8 +1145,7 @@ mod tests {
         let log_dir = rally_dir.join(LOG_DIRNAME);
         let archive_dir = rally_dir.join(ARCHIVE_DIRNAME);
         fs::create_dir_all(&archive_dir).unwrap();
-        let old_ts =
-            (Utc::now() - Duration::days(200)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old_ts = (rally_time::Timestamp::now_utc() - Duration::days(200)).utc_seconds();
         write_segment(&log_dir, "alpha", &old_ts, &[1]);
         let source = log_dir.join("alpha.jsonl");
         let source_bytes = fs::read(&source).unwrap();
@@ -1185,8 +1179,7 @@ mod tests {
         let log_dir = rally_dir.join(LOG_DIRNAME);
         let archive_dir = rally_dir.join(ARCHIVE_DIRNAME);
         fs::create_dir_all(&archive_dir).unwrap();
-        let old_ts =
-            (Utc::now() - Duration::days(200)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old_ts = (rally_time::Timestamp::now_utc() - Duration::days(200)).utc_seconds();
         write_segment(&log_dir, "alpha", &old_ts, &[1]);
         write_segment(&log_dir, "beta", &old_ts, &[2]);
         let alpha_source = log_dir.join("alpha.jsonl");
@@ -1260,8 +1253,7 @@ mod tests {
         let rally_dir = root.join(".rally");
         let log_dir = rally_dir.join(LOG_DIRNAME);
         let archive_dir = rally_dir.join(ARCHIVE_DIRNAME);
-        let old_ts =
-            (Utc::now() - Duration::days(200)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old_ts = (rally_time::Timestamp::now_utc() - Duration::days(200)).utc_seconds();
         write_segment(&log_dir, "alpha", &old_ts, &[1]);
         let source = log_dir.join("alpha.jsonl");
         let source_bytes = fs::read(&source).unwrap();
@@ -1314,12 +1306,11 @@ mod tests {
         let _ = fs::remove_file(facts_db.with_extension("db-wal"));
 
         // Old segment (200 days ago): seqs 1, 2.
-        let old_ts =
-            (Utc::now() - Duration::days(200)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old_ts = (rally_time::Timestamp::now_utc() - Duration::days(200)).utc_seconds();
         write_segment(&log_dir, "2024-old", &old_ts, &[1, 2]);
 
         // Recent segment (today): seqs 3, 4.
-        let new_ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let new_ts = rally_time::Timestamp::now_utc().utc_seconds();
         write_segment(&log_dir, "today", &new_ts, &[3, 4]);
 
         // Pre-rotation: 2 live segments, 0 archived, 4 events total.
@@ -1366,9 +1357,8 @@ mod tests {
         fs::create_dir_all(&log_dir).unwrap();
 
         // Mixed segment: one ancient line + one recent line.
-        let ancient_ts =
-            (Utc::now() - Duration::days(365)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let recent_ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let ancient_ts = (rally_time::Timestamp::now_utc() - Duration::days(365)).utc_seconds();
+        let recent_ts = rally_time::Timestamp::now_utc().utc_seconds();
         let path = log_dir.join("mixed.jsonl");
         let line_old = serde_json::json!({
             "seq": 1, "occurred_at": ancient_ts, "event_type": "decision",
@@ -1404,8 +1394,7 @@ mod tests {
         let log_dir = root.join(".rally/log");
         fs::create_dir_all(&log_dir).unwrap();
 
-        let old_ts =
-            (Utc::now() - Duration::days(200)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old_ts = (rally_time::Timestamp::now_utc() - Duration::days(200)).utc_seconds();
         write_segment(&log_dir, "old-only", &old_ts, &[1]);
 
         let outcome = run_rotate(root.path().to_path_buf(), None, true).unwrap();
@@ -1431,8 +1420,7 @@ mod tests {
         let log_dir = root.join(".rally/log");
         fs::create_dir_all(&log_dir).unwrap();
 
-        let old_ts =
-            (Utc::now() - Duration::days(200)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old_ts = (rally_time::Timestamp::now_utc() - Duration::days(200)).utc_seconds();
         write_segment(&log_dir, "old", &old_ts, &[1]);
 
         let r1 = run_rotate(root.path().to_path_buf(), None, false).unwrap();

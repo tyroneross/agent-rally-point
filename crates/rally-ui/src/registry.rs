@@ -10,6 +10,7 @@
 //! - `Root`: a top-level folder to walk (bounded depth) looking for nested
 //!   rooms. The root path itself is never treated as a room.
 
+use rally_time::TimestampExt as _;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -112,7 +113,7 @@ pub fn add(path_str: &str, kind: EntryKind) -> Result<RegistryEntry> {
         id,
         path: canonical_str,
         kind,
-        added_at: chrono::Utc::now().to_rfc3339(),
+        added_at: rally_time::Timestamp::now_utc().rfc3339_offset(),
     };
     registry.entries.push(entry.clone());
     save(&registry)?;

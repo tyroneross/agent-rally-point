@@ -1,6 +1,7 @@
 use crate::resource_scope::ResourceScope;
 use crate::store::{Fact, FactKind};
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use rally_time::Duration;
+use rally_time::TimestampExt as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -134,15 +135,15 @@ pub(crate) fn ensure_lease_evidence(evidence: &mut Vec<String>, lease_secs: i64)
     }
     evidence.push(format!(
         "{LEASE_EVIDENCE_PREFIX}{}",
-        lease_marker_at(Utc::now(), lease_secs)
+        lease_marker_at(rally_time::Timestamp::now_utc(), lease_secs)
     ));
 }
 
 /// The `lease_expires_at` timestamp string for `now + lease_secs`.
 /// (Distinct from `lease_expires_at(&Fact)` below, which READS a lease marker
 /// off an existing claim.)
-pub(crate) fn lease_marker_at(now: DateTime<Utc>, lease_secs: i64) -> String {
-    (now + Duration::seconds(lease_secs)).to_rfc3339_opts(SecondsFormat::Secs, true)
+pub(crate) fn lease_marker_at(now: rally_time::Timestamp, lease_secs: i64) -> String {
+    (now + Duration::seconds(lease_secs)).utc_seconds()
 }
 
 pub(crate) fn active_claim_records(facts: &[Fact]) -> Vec<ActiveClaimRecord> {
@@ -431,7 +432,7 @@ pub(crate) fn project_effective_claim(fact: &Fact, facts: &[Fact]) -> Fact {
 /// When the projected claim's current lease was granted, from the
 /// [`LEASE_GRANTED_PREFIX`] marker. `None` for a claim projected by a build
 /// that did not stamp it (an older daemon) or an unparseable stamp.
-pub(crate) fn lease_granted_at_time(claim: &Fact) -> Option<DateTime<Utc>> {
+pub(crate) fn lease_granted_at_time(claim: &Fact) -> Option<rally_time::Timestamp> {
     claim
         .evidence
         .iter()
@@ -815,7 +816,7 @@ pub(crate) fn read_index(path: &Path) -> Result<ActiveClaimIndex, String> {
 pub(crate) fn expired_claims(
     index: &ActiveClaimIndex,
     facts: &[Fact],
-    now: DateTime<Utc>,
+    now: rally_time::Timestamp,
 ) -> Vec<ActiveClaimRecord> {
     let already_expired = facts
         .iter()
@@ -847,7 +848,7 @@ pub(crate) fn no_lease_max_age_days() -> Option<i64> {
         Err(std::env::VarError::NotPresent) => 14,
         Err(_) => return None,
     };
-    (days > 0 && chrono::Duration::try_days(days).is_some()).then_some(days)
+    (days > 0 && rally_time::checked_days(days).is_some()).then_some(days)
 }
 
 /// Require the preview policy stamp and retain whichever threshold is stricter.
@@ -858,7 +859,7 @@ pub(crate) fn no_lease_reap_max_age_days(evidence: &[String]) -> Option<i64> {
         .find_map(|item| item.strip_prefix("reaper:max_age_days="))?
         .parse::<i64>()
         .ok()?;
-    if stamped <= 0 || chrono::Duration::try_days(stamped).is_none() {
+    if stamped <= 0 || rally_time::checked_days(stamped).is_none() {
         return None;
     }
     Some(stamped.max(no_lease_max_age_days()?))
@@ -867,15 +868,15 @@ pub(crate) fn no_lease_reap_max_age_days(evidence: &[String]) -> Option<i64> {
 pub(crate) fn no_lease_over_age(
     created_at: &str,
     effective_lease: Option<&str>,
-    now: DateTime<Utc>,
+    now: rally_time::Timestamp,
     max_age_days: Option<i64>,
 ) -> Option<i64> {
     if effective_lease.and_then(parse_time).is_some() {
         return None;
     }
-    let threshold = chrono::Duration::try_days(max_age_days?)?;
+    let threshold = rally_time::checked_days(max_age_days?)?;
     let age = now - parse_time(created_at)?;
-    (age > threshold).then_some(age.num_days())
+    (age > threshold).then_some(age.whole_days())
 }
 
 fn write_index(path: &Path, index: &ActiveClaimIndex) -> Result<(), String> {
@@ -898,7 +899,7 @@ fn lease_expires_at(fact: &Fact) -> Option<String> {
 /// The parsed `lease_expires_at:` instant on the fact AS GIVEN (project a raw
 /// claim first, as for [`lease_expired_at`]). `None` when absent or
 /// unparseable.
-pub(crate) fn lease_expires_at_time(claim: &Fact) -> Option<DateTime<Utc>> {
+pub(crate) fn lease_expires_at_time(claim: &Fact) -> Option<rally_time::Timestamp> {
     lease_expires_at(claim).and_then(|raw| parse_time(raw.trim()))
 }
 
@@ -913,14 +914,12 @@ pub(crate) fn lease_expires_at_time(claim: &Fact) -> Option<DateTime<Utc>> {
 /// lease" must never mean "the lease is over". One definition, read by the
 /// `next` ranking and the claim-close write gate, so the two cannot disagree
 /// about whether a claim is still leased.
-pub(crate) fn lease_expired_at(claim: &Fact, now: DateTime<Utc>) -> bool {
+pub(crate) fn lease_expired_at(claim: &Fact, now: rally_time::Timestamp) -> bool {
     lease_expires_at_time(claim).is_some_and(|expires| expires <= now)
 }
 
-fn parse_time(raw: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|time| time.with_timezone(&Utc))
+fn parse_time(raw: &str) -> Option<rally_time::Timestamp> {
+    rally_time::parse(raw).ok()
 }
 
 #[cfg(test)]
@@ -1505,13 +1504,28 @@ mod tests {
     }
 
     #[test]
+    fn lease_expiry_requires_a_valid_deadline_and_includes_equality() {
+        let mut claim = fact("claim-a", "tool-a", vec!["file:src/lib.rs"]);
+        let now = rally_time::parse("2026-01-01T00:00:00Z").unwrap();
+        assert!(!lease_expired_at(&claim, now));
+        for (stamp, expired) in [
+            ("broken", false),
+            ("2026-01-01T01:00:00+01:00", true),
+            ("2026-01-01T00:00:00.000000001Z", false),
+        ] {
+            claim.evidence = vec![format!("lease_expires_at:{stamp}")];
+            assert_eq!(lease_expired_at(&claim, now), expired, "{stamp}");
+        }
+    }
+
+    #[test]
     fn claim_authority_expiry_emits_each_claim_once() {
         let mut claim = fact("claim-a", "tool-a", vec!["file:src/lib.rs"]);
         claim
             .evidence
             .push("lease_expires_at:2000-01-01T00:00:00Z".to_string());
         let index = index_from_facts(&[claim.clone()]);
-        let expired = expired_claims(&index, &[claim.clone()], Utc::now());
+        let expired = expired_claims(&index, &[claim.clone()], rally_time::Timestamp::now_utc());
         assert_eq!(expired.len(), 1);
 
         let expired_event = Fact {
@@ -1520,7 +1534,11 @@ mod tests {
             seq: claim.seq + 1,
             ..fact("expired-a", "rally", vec![])
         };
-        let expired_again = expired_claims(&index, &[claim, expired_event], Utc::now());
+        let expired_again = expired_claims(
+            &index,
+            &[claim, expired_event],
+            rally_time::Timestamp::now_utc(),
+        );
         assert!(expired_again.is_empty());
     }
 }

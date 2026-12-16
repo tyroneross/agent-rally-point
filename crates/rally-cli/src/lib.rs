@@ -3,7 +3,7 @@
 
 #![cfg_attr(test, allow(unused_must_use))]
 
-use chrono::{SecondsFormat, Utc};
+use rally_time::TimestampExt as _;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -143,7 +143,7 @@ use rally_et_client as et_router_health;
 #[cfg(not(feature = "easy-terminal"))]
 mod et_router_health {
     pub fn now_ms() -> i64 {
-        chrono::Utc::now().timestamp_millis()
+        rally_time::Timestamp::now_utc().timestamp_millis()
     }
     pub fn et_router_routed_identities(_: i64) -> Vec<String> {
         Vec::new()
@@ -3024,7 +3024,7 @@ fn command_worktree_gc(args: WorktreeGcArgs) -> Result<Output> {
         // Newest write per tool, compared as instants. An unreadable time is
         // kept as it is, so the age below comes out unknown instead of old.
         let mut newest_authored: BTreeMap<String, String> = BTreeMap::new();
-        let instant = |text: &str| chrono::DateTime::parse_from_rfc3339(text).ok();
+        let instant = |text: &str| rally_time::parse(text).ok();
         for fact in all_facts.iter().filter(|f| !store::is_system_authored(f)) {
             let Some(tool) = &fact.tool else { continue };
             let replace = match newest_authored.get(tool) {
@@ -3417,7 +3417,7 @@ fn renew_owned_claim_leases_from(
         .from_session_id()
         .to_string();
     let coord = hooks_config::resolve_coordination(room.repo_root()).unwrap_or_default();
-    let now = chrono::Utc::now();
+    let now = rally_time::Timestamp::now_utc();
     let mut renewed = 0;
     for claim in active_claims.iter().filter(|claim| {
         claim_authority::claim_owner_matches_caller(
@@ -3485,16 +3485,16 @@ const AUTO_CLAIM_MTIME_FUTURE_TOLERANCE_SECS: i64 = 5;
 ///   here, so its auto-claim lapses after one lease window;
 /// * no lease time at all, or no `file:` scope, fails toward renewing.
 fn auto_claim_written_in_current_lease(claim: &Fact, repo_root: &Path, lease_secs: i64) -> bool {
-    let now = Utc::now();
+    let now = rally_time::Timestamp::now_utc();
     let granted = match claim_authority::lease_granted_at_time(claim) {
         Some(granted) => granted,
         None => {
             let Some(expires) = claim_authority::lease_expires_at_time(claim) else {
                 return true;
             };
-            let computed = expires - chrono::Duration::seconds(lease_secs);
-            chrono::DateTime::parse_from_rfc3339(&claim.created_at)
-                .map(|created| computed.max(created.with_timezone(&Utc)))
+            let computed = expires - rally_time::Duration::seconds(lease_secs);
+            rally_time::parse(&claim.created_at)
+                .map(|created| computed.max(created))
                 .unwrap_or(computed)
         }
     };
@@ -3516,10 +3516,11 @@ fn auto_claim_written_in_current_lease(claim: &Fact, repo_root: &Path, lease_sec
         fs::metadata(&abs)
             .and_then(|meta| meta.modified())
             .map(|modified| {
-                let modified = chrono::DateTime::<Utc>::from(modified);
+                let modified = rally_time::Timestamp::from(modified);
                 modified >= granted
                     && modified
-                        <= now + chrono::Duration::seconds(AUTO_CLAIM_MTIME_FUTURE_TOLERANCE_SECS)
+                        <= now
+                            + rally_time::Duration::seconds(AUTO_CLAIM_MTIME_FUTURE_TOLERANCE_SECS)
             })
             .unwrap_or(false)
     })
@@ -4562,8 +4563,7 @@ fn command_say(args: SayArgs) -> Result<Output> {
     let ack_by = handoff_delivery_mode
         .and_then(|(_, secs)| secs)
         .map(|secs| {
-            (Utc::now() + chrono::Duration::seconds(secs))
-                .to_rfc3339_opts(SecondsFormat::Secs, true)
+            (rally_time::Timestamp::now_utc() + rally_time::Duration::seconds(secs)).utc_seconds()
         });
     if let Some(ref deadline) = ack_by {
         evidence.push(format!("{ACK_BY_MARKER}{deadline}"));
@@ -6015,8 +6015,12 @@ fn inbox_for(
         fresh = crate::open_queue::probe_fs(snapshot, tool, repo_root);
         &fresh
     };
-    let open_queue =
-        crate::open_queue::open_queue_items(snapshot, tool, fs, chrono::Utc::now().timestamp());
+    let open_queue = crate::open_queue::open_queue_items(
+        snapshot,
+        tool,
+        fs,
+        rally_time::Timestamp::now_utc().unix_timestamp(),
+    );
     build_inbox(snapshot, tool, item_limit, stale_wait_secs, open_queue)
 }
 
@@ -6268,7 +6272,7 @@ struct RecentEnvelope {
 }
 
 fn command_recent(args: RecentArgs) -> Result<Output> {
-    let now = chrono::Utc::now();
+    let now = rally_time::Timestamp::now_utc();
     let kinds = args
         .kinds
         .iter()
@@ -6321,13 +6325,11 @@ fn command_recent(args: RecentArgs) -> Result<Output> {
 /// `--since` / `--until`: an RFC 3339 time, or an age before now written as a
 /// whole number plus `s`, `m`, `h` or `d` (`30m`, `2h`, `7d`). Resolved to an
 /// RFC 3339 UTC instant so every room and the daemon compare the same bound.
-fn resolve_time_bound(flag: &str, raw: &str, now: chrono::DateTime<chrono::Utc>) -> Result<String> {
+fn resolve_time_bound(flag: &str, raw: &str, now: rally_time::Timestamp) -> Result<String> {
     let raw = raw.trim();
-    if let Ok(at) = chrono::DateTime::parse_from_rfc3339(raw) {
-        // AutoSi keeps any fractional seconds the caller gave.
-        return Ok(at
-            .with_timezone(&chrono::Utc)
-            .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true));
+    if let Ok(at) = rally_time::parse(raw) {
+        // Keep any fractional seconds the caller gave.
+        return Ok(at.utc_auto());
     }
     let split = raw.char_indices().last().map_or(0, |(i, _)| i);
     let (digits, unit) = raw.split_at(split);
@@ -6339,8 +6341,11 @@ fn resolve_time_bound(flag: &str, raw: &str, now: chrono::DateTime<chrono::Utc>)
         _ => 0,
     };
     match digits.parse::<i64>() {
-        Ok(n) if secs_per > 0 && n >= 0 => Ok((now - chrono::Duration::seconds(n * secs_per))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        Ok(n) if secs_per > 0 && n >= 0 => n
+            .checked_mul(secs_per)
+            .and_then(|s| now.checked_sub(rally_time::Duration::seconds(s)))
+            .map(|t| t.utc_seconds())
+            .ok_or_else(|| RallyError::Usage(format!("--{flag} {raw:?}: age out of range"))),
         _ => Err(RallyError::Usage(format!(
             "--{flag} {raw:?}: expected an RFC 3339 time or an age like 30m, 2h, 7d"
         ))),
@@ -6353,9 +6358,7 @@ mod recent_time_bound_tests {
 
     #[test]
     fn time_bounds_accept_rfc3339_and_ages_and_reject_junk() {
-        let now = chrono::DateTime::parse_from_rfc3339("2026-10-25T12:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let now = rally_time::parse("2026-10-25T12:00:00Z").unwrap();
         assert_eq!(
             resolve_time_bound("since", "2h", now).unwrap(),
             "2026-10-25T10:00:00Z"
@@ -6377,7 +6380,17 @@ mod recent_time_bound_tests {
             "2026-10-25T12:00:00.500Z",
             "fractional seconds survive"
         );
-        for junk in ["", "2", "h", "-3h", "2w", "yesterday", "é", "2é"] {
+        for junk in [
+            "",
+            "2",
+            "h",
+            "-3h",
+            "2w",
+            "yesterday",
+            "é",
+            "2é",
+            "9223372036854775807d",
+        ] {
             assert!(
                 matches!(
                     resolve_time_bound("since", junk, now),
@@ -7799,8 +7812,8 @@ fn claim_session_liveness(
 }
 
 fn lease_is_expired(raw: &str) -> bool {
-    chrono::DateTime::parse_from_rfc3339(raw)
-        .map(|dt| dt.with_timezone(&Utc) <= Utc::now())
+    rally_time::parse(raw)
+        .map(|dt| dt <= rally_time::Timestamp::now_utc())
         .unwrap_or(false)
 }
 
@@ -8055,10 +8068,10 @@ fn command_status_post(json: bool, mut args: cli::StatusPostArgs) -> Result<Outp
         })
         && prev.subject == subject
         && let (Ok(now_dt), Ok(prev_dt)) = (
-            chrono::DateTime::parse_from_rfc3339(&now_string()),
-            chrono::DateTime::parse_from_rfc3339(&prev.created_at),
+            rally_time::parse(&now_string()),
+            rally_time::parse(&prev.created_at),
         )
-        && (now_dt.timestamp() - prev_dt.timestamp()).abs() < STATUS_COALESCE_WINDOW_SECS
+        && (now_dt.unix_timestamp() - prev_dt.unix_timestamp()).abs() < STATUS_COALESCE_WINDOW_SECS
     {
         let state = agent_state::project_presence_to_state(prev)
             .unwrap_or(agent_state::AgentState::Idle { wake_after: None });
@@ -13133,12 +13146,12 @@ fn session_control_projection(
         transitions.push(transition);
     }
 
-    let now = Utc::now();
+    let now = rally_time::Timestamp::now_utc();
     let mut current = active.into_values().collect::<Vec<_>>();
     for session in &mut current {
-        session.age_secs = chrono::DateTime::parse_from_rfc3339(&session.last_seen_at)
+        session.age_secs = rally_time::parse(&session.last_seen_at)
             .ok()
-            .map(|seen| (now.timestamp() - seen.timestamp()).max(0));
+            .map(|seen| (now.unix_timestamp() - seen.unix_timestamp()).max(0));
         session.freshness = match session.age_secs {
             Some(age) if age <= freshness_window_secs => "fresh",
             Some(_) => "stale",
@@ -15441,10 +15454,8 @@ mod tests {
         }
     }
 
-    fn claims_readable_fixture() -> (chrono::DateTime<Utc>, Vec<Fact>) {
-        let now = chrono::DateTime::parse_from_rfc3339("2026-10-03T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+    fn claims_readable_fixture() -> (rally_time::Timestamp, Vec<Fact>) {
+        let now = rally_time::parse("2026-10-03T12:00:00Z").unwrap();
         let mut none = expiry_claim("none", None);
         none.created_at = "2026-09-25T12:00:00Z".to_string();
         (
@@ -15579,17 +15590,19 @@ mod tests {
         assert!(rows.iter().all(|row| !row.expired));
         assert_eq!(rows[0].lease_expires_at, None);
         assert!(!claims_expiry_text(&rows).contains("[expired]"));
-        assert!(lease_is_expired(&Utc::now().to_rfc3339()));
+        assert!(lease_is_expired(
+            &rally_time::Timestamp::now_utc().rfc3339_offset()
+        ));
     }
 
     #[test]
     fn claims_expiry_non_utc_offset_compares_in_utc() {
-        let past = (Utc::now() - chrono::Duration::hours(1))
-            .with_timezone(&chrono::FixedOffset::east_opt(2 * 3600).unwrap())
-            .to_rfc3339();
-        let future = (Utc::now() + chrono::Duration::hours(1))
-            .with_timezone(&chrono::FixedOffset::west_opt(5 * 3600).unwrap())
-            .to_rfc3339();
+        let past = (rally_time::Timestamp::now_utc() - rally_time::Duration::hours(1))
+            .to_offset(rally_time::UtcOffset::from_hms(2, 0, 0).unwrap())
+            .rfc3339_offset();
+        let future = (rally_time::Timestamp::now_utc() + rally_time::Duration::hours(1))
+            .to_offset(rally_time::UtcOffset::from_hms(-5, 0, 0).unwrap())
+            .rfc3339_offset();
         assert!(past.ends_with("+02:00"), "{past}");
         assert!(future.ends_with("-05:00"), "{future}");
         assert!(lease_is_expired(&past));
@@ -16998,8 +17011,7 @@ mod tests {
             .from_session_id()
             .to_string();
         let ago = |secs: i64| {
-            (chrono::Utc::now() - chrono::Duration::seconds(secs))
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            (rally_time::Timestamp::now_utc() - rally_time::Duration::seconds(secs)).utc_seconds()
         };
         let claim = |id: &str, file: &str, summary: Option<&str>, created_at: String| store::Fact {
             from_session_id: Some(session.clone()),
@@ -17241,11 +17253,8 @@ mod tests {
 
     #[test]
     fn pane_wake_coalesces_only_recent_same_pane_equal_authority_still_queued() {
-        let now = chrono::Utc::now();
-        let at = |secs_ago: i64| {
-            (now - chrono::Duration::seconds(secs_ago))
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-        };
+        let now = rally_time::Timestamp::now_utc();
+        let at = |secs_ago: i64| (now - rally_time::Duration::seconds(secs_ago)).utc_seconds();
         let queued = |_: &str| Ok("queued".to_string());
         let consent = AuthorityBasis::TargetConsent;
         let recent = [pane_wake_fact(&at(60), "p1", "target_consent")];
@@ -17332,7 +17341,7 @@ mod tests {
             .iter()
             .find_map(|item| item.strip_prefix("lease_expires_at:"))
             .unwrap();
-        assert!(chrono::DateTime::parse_from_rfc3339(lease).unwrap() > chrono::Utc::now());
+        assert!(rally_time::parse(lease).unwrap() > rally_time::Timestamp::now_utc());
         let reaped = crate::reaper::run_reap_stale_in_room_with_mode(
             &room,
             true,
@@ -17849,8 +17858,8 @@ mod tests {
         let room = store::RoomStore::open_at_with_engagement(root, None).unwrap();
         // 30 minutes ago: idle (>15m) but well under the 2h takeover bar, and
         // never acknowledged → conflicted but not release-eligible.
-        let thirty_min_ago = (chrono::Utc::now() - chrono::Duration::minutes(30))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let thirty_min_ago =
+            (rally_time::Timestamp::now_utc() - rally_time::Duration::minutes(30)).utc_seconds();
         let mk = |kind: FactKind, subject: &str, scope: Vec<String>| Fact {
             from_session_id: None,
             schema: FACT_SCHEMA.to_string(),
@@ -21705,8 +21714,8 @@ mod tests {
         // full-suite load flipped the takeover-refusal ~7% of runs. This is the
         // real root cause of this test's flake,
         // not env/CWD races.
-        let stale_ts = (chrono::Utc::now() - chrono::Duration::minutes(22))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let stale_ts =
+            (rally_time::Timestamp::now_utc() - rally_time::Duration::minutes(22)).utc_seconds();
         let live_id = append_stale_claim(
             &room,
             "busy-builder",
@@ -23970,7 +23979,7 @@ fn stable_operation_id(action: &str, target: &str) -> String {
 }
 
 pub(crate) fn now_string() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+    rally_time::Timestamp::now_utc().utc_seconds()
 }
 
 // =============================================================================
@@ -24166,12 +24175,16 @@ fn claims_stale_no_lease_seconds() -> i64 {
 }
 
 fn claims_expiry_rows(claims: Vec<Fact>) -> Vec<ClaimExpiryRow> {
-    claims_expiry_rows_at(claims, Utc::now(), claims_stale_no_lease_seconds())
+    claims_expiry_rows_at(
+        claims,
+        rally_time::Timestamp::now_utc(),
+        claims_stale_no_lease_seconds(),
+    )
 }
 
 fn claims_expiry_rows_at(
     claims: Vec<Fact>,
-    now: chrono::DateTime<Utc>,
+    now: rally_time::Timestamp,
     stale_seconds: i64,
 ) -> Vec<ClaimExpiryRow> {
     let mut rows: Vec<_> = claims
@@ -24190,16 +24203,16 @@ fn claims_expiry_rows_at(
                 });
             let lease = lease_expires_at
                 .as_deref()
-                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok());
+                .and_then(|value| rally_time::parse(value).ok());
             let expired = lease.is_some_and(|lease| lease <= now);
             let lease_state = match lease {
                 Some(_) if expired => "expired",
                 Some(_) => "active",
                 None => "none",
             };
-            let age_seconds = chrono::DateTime::parse_from_rfc3339(&fact.created_at)
+            let age_seconds = rally_time::parse(&fact.created_at)
                 .ok()
-                .map(|created| (now - created.with_timezone(&Utc)).num_seconds());
+                .map(|created| (now - created).whole_seconds());
             let stale_no_lease =
                 lease_state == "none" && age_seconds.is_some_and(|age| age > stale_seconds);
             ClaimExpiryRow {
@@ -24234,10 +24247,10 @@ fn claims_readable_subject(subject: &str) -> String {
 }
 
 fn claims_expiry_text(rows: &[ClaimExpiryRow]) -> String {
-    claims_expiry_text_at(rows, Utc::now())
+    claims_expiry_text_at(rows, rally_time::Timestamp::now_utc())
 }
 
-fn claims_expiry_text_at(rows: &[ClaimExpiryRow], now: chrono::DateTime<Utc>) -> String {
+fn claims_expiry_text_at(rows: &[ClaimExpiryRow], now: rally_time::Timestamp) -> String {
     let active = rows
         .iter()
         .filter(|row| row.lease_state == "active")
@@ -24252,13 +24265,12 @@ fn claims_expiry_text_at(rows: &[ClaimExpiryRow], now: chrono::DateTime<Utc>) ->
         let lease = row
             .lease_expires_at
             .as_deref()
-            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok());
+            .and_then(|value| rally_time::parse(value).ok());
         let state = match lease {
-            Some(lease) if row.expired => format!(
-                "expired {}h ago",
-                (now - lease.with_timezone(&Utc)).num_hours().max(0)
-            ),
-            Some(lease) => format!("expires {}Z", lease.with_timezone(&Utc).format("%H:%M")),
+            Some(lease) if row.expired => {
+                format!("expired {}h ago", (now - lease).whole_hours().max(0))
+            }
+            Some(lease) => format!("expires {:02}:{:02}Z", lease.hour(), lease.minute()),
             None => match row.age_seconds {
                 Some(age) => format!("no-lease age {}d", age.max(0) / 86_400),
                 None => "no-lease age unknown".to_string(),
@@ -25057,12 +25069,12 @@ const ACK_BY_MARKER: &str = "ack-by:";
 /// alongside the parsed UTC instant so callers needing the wire string (for
 /// `ack_by`) and callers needing epoch math (for `ack_by_ms`) share one walk
 /// over `evidence`.
-pub(crate) fn ack_by_from_evidence(evidence: &[String]) -> Option<(String, chrono::DateTime<Utc>)> {
+pub(crate) fn ack_by_from_evidence(evidence: &[String]) -> Option<(String, rally_time::Timestamp)> {
     let deadline_raw = evidence
         .iter()
         .find_map(|e| e.strip_prefix(ACK_BY_MARKER))?;
-    let deadline = chrono::DateTime::parse_from_rfc3339(deadline_raw).ok()?;
-    Some((deadline_raw.to_string(), deadline.with_timezone(&Utc)))
+    let deadline = rally_time::parse(deadline_raw).ok()?;
+    Some((deadline_raw.to_string(), deadline))
 }
 
 use crate::store::{NO_RESPONSE_SUBJECT_PREFIX, is_no_response_risk_for};
@@ -25375,7 +25387,7 @@ fn pane_wake_delivery(
         target_tool,
         &pane.pane_id,
         authorization.authority_basis,
-        Utc::now(),
+        rally_time::Timestamp::now_utc(),
         |message_id| daemon_client::pane_inbox_message_state(&socket, message_id),
     ) {
         return Ok(HandoffDelivery {
@@ -25453,18 +25465,18 @@ fn coalescible_pane_wake<'a>(
     target_tool: &str,
     pane_id: &str,
     authority: AuthorityBasis,
-    now: chrono::DateTime<Utc>,
+    now: rally_time::Timestamp,
     message_state: impl Fn(&str) -> std::result::Result<String, String>,
 ) -> Option<&'a Fact> {
     let pane_marker = format!("pane:{pane_id}");
     let new_rank = pane_wake_authority_rank(authority.as_str());
     pending_wakes.iter().find(|wake| {
         let has = |marker: &str| wake.evidence.iter().any(|item| item == marker);
-        let recent = chrono::DateTime::parse_from_rfc3339(&wake.created_at)
+        let recent = rally_time::parse(&wake.created_at)
             .map(|at| {
-                let age = now - at.with_timezone(&Utc);
-                age >= chrono::Duration::zero()
-                    && age <= chrono::Duration::seconds(PANE_WAKE_COALESCE_WINDOW_SECS)
+                let age = now - at;
+                age >= rally_time::Duration::ZERO
+                    && age <= rally_time::Duration::seconds(PANE_WAKE_COALESCE_WINDOW_SECS)
             })
             .unwrap_or(false);
         let earlier_rank = wake
@@ -25568,7 +25580,7 @@ struct OverdueHandoff {
 fn overdue_handoffs_at(
     snapshot: &RoomSnapshot,
     tool: &str,
-    now: chrono::DateTime<Utc>,
+    now: rally_time::Timestamp,
 ) -> Vec<OverdueHandoff> {
     let mut owed = None;
     snapshot
@@ -25595,7 +25607,7 @@ fn overdue_handoffs_at(
                     return None;
                 }
             }
-            let overdue_secs = (now - deadline).num_seconds();
+            let overdue_secs = (now - deadline).whole_seconds();
             Some(OverdueHandoff {
                 event_id: fact.event_id.clone(),
                 target,
@@ -25621,7 +25633,7 @@ fn escalate_overdue_handoffs(
     tool: &str,
     write: bool,
 ) -> Result<Vec<OverdueHandoff>> {
-    let mut overdue = overdue_handoffs_at(snapshot, tool, Utc::now());
+    let mut overdue = overdue_handoffs_at(snapshot, tool, rally_time::Timestamp::now_utc());
     // A sender page (including one from an older daemon) omits peer inboxes.
     // Missing data or a terminal reply cannot justify a no-response risk.
     if !overdue.is_empty() {

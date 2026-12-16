@@ -40,7 +40,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -244,7 +244,7 @@ enum MapResult {
 
 /// Map a parsed Codex JSONL line to an `AdapterEvent` (or Skip).
 fn map_codex_event(session_id: Uuid, event_type: &str, v: &Value) -> MapResult {
-    let now = Utc::now();
+    let now = rally_time::Timestamp::now_utc();
     match event_type {
         "session_started" => {
             let codex_id = v

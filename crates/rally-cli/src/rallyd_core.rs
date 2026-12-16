@@ -3365,7 +3365,7 @@ mod imp {
                     &snap,
                     me,
                     &crate::open_queue::FsSignals::default(),
-                    chrono::Utc::now().timestamp(),
+                    rally_time::Timestamp::now_utc().unix_timestamp(),
                 ),
             );
             assert_eq!(inbox.count, 1);

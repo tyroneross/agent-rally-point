@@ -491,7 +491,7 @@ fn authorize_claim_removal(
             && claim_authority::no_lease_over_age(
                 &claim.created_at,
                 lease,
-                chrono::Utc::now(),
+                rally_time::Timestamp::now_utc(),
                 claim_authority::no_lease_reap_max_age_days(&fact.evidence),
             )
             .is_some()
@@ -673,7 +673,7 @@ fn is_typed_reaper_close(fact: &Fact, claim: &Fact, reasons: &[&str]) -> bool {
 /// must not mean "the lease is over". A claim with no lease marker is never
 /// closable by this arm — self-close and stale-owner takeover still apply.
 fn claim_lease_expired(claim: &Fact) -> bool {
-    claim_authority::lease_expired_at(claim, chrono::Utc::now())
+    claim_authority::lease_expired_at(claim, rally_time::Timestamp::now_utc())
 }
 
 /// ARP-R-01. Who may take, hand off, or vacate the lead seat.
@@ -934,11 +934,12 @@ fn lead_is_stale(snapshot: &RoomSnapshot, incumbent: &str, coord: &CoordinationC
 mod tests {
     use super::*;
     use crate::store::Squad;
-    use chrono::{Duration, SecondsFormat, Utc};
+    use rally_time::Duration;
+    use rally_time::TimestampExt as _;
     use std::collections::BTreeMap;
 
     fn iso_ago(secs: i64) -> String {
-        (Utc::now() - Duration::seconds(secs)).to_rfc3339_opts(SecondsFormat::Secs, true)
+        (rally_time::Timestamp::now_utc() - Duration::seconds(secs)).utc_seconds()
     }
 
     fn squad(tool: &str, silent_secs: i64) -> Squad {

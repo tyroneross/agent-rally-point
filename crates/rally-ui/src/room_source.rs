@@ -6,6 +6,7 @@
 //! feed, and derives a `health` verdict a troubleshooting operator can act
 //! on without reading raw JSON.
 
+use rally_time::TimestampExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -161,7 +162,7 @@ pub async fn fetch_snapshot(room_path: &Path, rally_bin: &str) -> RoomSnapshot {
         max_seq: inner.max_seq,
         health: inner.health.to_string(),
         health_reason: inner.health_reason,
-        fetched_at: chrono::Utc::now().to_rfc3339(),
+        fetched_at: rally_time::Timestamp::now_utc().rfc3339_offset(),
     }
 }
 

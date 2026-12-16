@@ -11,7 +11,6 @@
 // Returns exit 0 (pass) always; with `--strict` returns exit 4 (fail) when any
 // offender is found.  Read-only — no facts are written.
 
-use chrono::DateTime;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -113,8 +112,8 @@ pub(crate) fn build_check_ci(
         .unwrap_or(0);
 
     for handoff in &snapshot.open_handoffs {
-        let age_secs = DateTime::parse_from_rfc3339(&handoff.created_at)
-            .map(|dt| now_secs.saturating_sub(u64::try_from(dt.timestamp()).unwrap_or(0)))
+        let age_secs = rally_time::parse(&handoff.created_at)
+            .map(|dt| now_secs.saturating_sub(u64::try_from(dt.unix_timestamp()).unwrap_or(0)))
             .unwrap_or(0);
         if age_secs > receipt_threshold_secs {
             offenders.push(CiOffender {

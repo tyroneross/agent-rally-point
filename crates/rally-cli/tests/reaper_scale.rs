@@ -35,6 +35,7 @@
 
 #![cfg(unix)]
 
+use rally_time::TimestampExt as _;
 #[path = "../../test-support/temp_root.rs"]
 mod temp_root;
 
@@ -87,8 +88,8 @@ impl Room {
             .unwrap()
             .as_secs() as i64;
         let stamp = |secs_ago: i64| -> String {
-            let t = chrono::DateTime::from_timestamp(now - secs_ago, 0).unwrap();
-            t.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+            let t = rally_time::Timestamp::from_unix_timestamp(now - secs_ago).unwrap();
+            t.utc_seconds()
         };
 
         let mut seq: i64 = 0;

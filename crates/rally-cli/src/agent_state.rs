@@ -209,17 +209,15 @@ pub(crate) fn project_agent_states(facts: &[Fact], now_ts: &str) -> Vec<AgentSta
         }
     }
 
-    let now_secs = chrono::DateTime::parse_from_rfc3339(now_ts)
-        .map(|dt| dt.timestamp())
-        .ok();
+    let now_secs = rally_time::parse(now_ts).map(|dt| dt.unix_timestamp()).ok();
 
     latest
         .into_iter()
         .map(|(tool, fact)| {
             let state =
                 project_presence_to_state(fact).unwrap_or(AgentState::Idle { wake_after: None });
-            let seen_secs = chrono::DateTime::parse_from_rfc3339(&fact.created_at)
-                .map(|dt| dt.timestamp())
+            let seen_secs = rally_time::parse(&fact.created_at)
+                .map(|dt| dt.unix_timestamp())
                 .ok();
             let stale = match (now_secs, seen_secs) {
                 (Some(n), Some(s)) => (n - s) > IDLE_THRESHOLD_SECS,

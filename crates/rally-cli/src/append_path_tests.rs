@@ -7,6 +7,7 @@
 //! Every test builds a disposable synthetic room under the OS temp dir; none
 //! of them opens a live `.rally/`.
 
+use rally_time::TimestampExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -49,8 +50,7 @@ impl Rng {
 pub(crate) const ACTIVE_ENGAGEMENT: &str = "s0-active";
 
 fn ts(secs_ago: i64) -> String {
-    (chrono::Utc::now() - chrono::Duration::seconds(secs_ago))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    (rally_time::Timestamp::now_utc() - rally_time::Duration::seconds(secs_ago)).utc_seconds()
 }
 
 /// Build a room with `events` canonical rows spread over `segments` files
@@ -352,8 +352,7 @@ fn populate_relevance_layer(root: &Path) -> RelevanceRoom {
     live.scope = vec!["file:src/live.rs".to_string()];
     live.evidence = vec![format!(
         "lease_expires_at:{}",
-        (chrono::Utc::now() + chrono::Duration::hours(1))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        (rally_time::Timestamp::now_utc() + rally_time::Duration::hours(1)).utc_seconds()
     )];
     let live_claim = append(&live);
     let mut expired = now_fact(FactKind::Claim, "old-departed:1", "edit src/old.rs");

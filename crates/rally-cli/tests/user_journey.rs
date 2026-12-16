@@ -1,12 +1,12 @@
 // SPDX-FileCopyrightText: 2025-2026 Tyrone Ross, Jr <46267523+tyroneross@users.noreply.github.com>
 // SPDX-License-Identifier: Apache-2.0
 
+use rally_time::TimestampExt as _;
 #[path = "../../test-support/temp_root.rs"]
 mod temp_root;
 
 use temp_root::TempRoot;
 
-use chrono::DateTime;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs;
@@ -3493,8 +3493,7 @@ fn rally_supports_all_required_fact_kinds() {
             "kind mismatch for {kind}"
         );
         assert_eq!(fact["data"]["say"]["fact"]["schema"], "agent-rally.fact.v1");
-        DateTime::parse_from_rfc3339(fact["data"]["say"]["fact"]["created_at"].as_str().unwrap())
-            .unwrap();
+        rally_time::parse(fact["data"]["say"]["fact"]["created_at"].as_str().unwrap()).unwrap();
         assert_matches_schema("agent-rally.fact.v1.json", &fact["data"]["say"]["fact"]);
     }
 
@@ -7948,9 +7947,9 @@ fn backdate_all_facts(cwd: &Path, age_secs: i64) {
     let stamp = {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         let secs = now.as_secs() as i64 - age_secs;
-        DateTime::from_timestamp(secs, 0)
+        rally_time::Timestamp::from_unix_timestamp(secs)
             .unwrap()
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            .utc_seconds()
     };
     let log_dir = cwd.join(".rally/log");
     for entry in fs::read_dir(&log_dir).unwrap().filter_map(Result::ok) {

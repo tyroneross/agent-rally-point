@@ -20,7 +20,7 @@
 //!   live session via `SessionCommand::Approve`.
 
 use anyhow::{Result, bail};
-use chrono::Duration;
+use rally_time::Duration;
 use uuid::Uuid;
 
 use crate::clock::Clock;
@@ -153,9 +153,8 @@ impl StorePendingExt for Store {
                 tool: row.get(3)?,
                 args: serde_json::from_str(&args_str)
                     .unwrap_or(serde_json::Value::Object(Default::default())),
-                created_at: created_str
-                    .parse::<chrono::DateTime<chrono::Utc>>()
-                    .unwrap_or_else(|_| chrono::Utc::now()),
+                created_at: rally_time::parse(&created_str)
+                    .unwrap_or_else(|_| rally_time::Timestamp::now_utc()),
                 ttl_secs: ttl as u64,
                 resolution: row.get(7)?,
             })
@@ -174,7 +173,7 @@ mod tests {
     use crate::clock::FakeClock;
     use crate::model::{Approval, Session, SessionStatus};
     use crate::store::Store;
-    use chrono::{Duration, Utc};
+    use rally_time::Duration;
     use uuid::Uuid;
 
     fn open_manager() -> (ApprovalManager<FakeClock>, FakeClock) {
@@ -193,7 +192,7 @@ mod tests {
             repo_path: "/tmp".into(),
             status: SessionStatus::Active,
             title: None,
-            created_at: Utc::now(),
+            created_at: rally_time::Timestamp::now_utc(),
             last_seq: 0,
         };
         mgr.store.create_session(&session).unwrap();
@@ -203,7 +202,7 @@ mod tests {
     fn make_approval(
         session_id: Uuid,
         ttl_secs: u64,
-        created_at: chrono::DateTime<Utc>,
+        created_at: rally_time::Timestamp,
     ) -> Approval {
         Approval {
             id: Uuid::new_v4(),

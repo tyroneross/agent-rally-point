@@ -29,6 +29,7 @@
 //! (but overridable by the caller's `ttl_secs`). Presence is only a secondary
 //! veto; authority comes from exact managed-session path and branch records.
 
+use rally_time::TimestampExt as _;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -113,14 +114,14 @@ pub fn owner_stale_for_secs(signs: &OwnerSigns, now: &str) -> Option<u64> {
     {
         return None;
     }
-    let parse = |text: &str| chrono::DateTime::parse_from_rfc3339(text).ok();
+    let parse = |text: &str| rally_time::parse(text).ok();
     let now = parse(now)?;
     let mut newest = None;
     for sign in &signs.signs_of_life {
         let at = parse(sign)?;
-        newest = Some(newest.map_or(at, |known: chrono::DateTime<_>| known.max(at)));
+        newest = Some(newest.map_or(at, |known: rally_time::Timestamp| known.max(at)));
     }
-    u64::try_from((now - newest?).num_seconds()).ok()
+    u64::try_from((now - newest?).whole_seconds()).ok()
 }
 
 /// Times of the worktree's own activity, as RFC 3339: its newest commit, and
@@ -149,8 +150,8 @@ pub fn worktree_activity_times(worktree: &Path, git_bin: &str) -> Vec<String> {
                 .and_then(|meta| meta.modified())
                 .ok();
             if let Some(modified) = modified {
-                let at: chrono::DateTime<chrono::Utc> = modified.into();
-                times.push(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+                let at: rally_time::Timestamp = modified.into();
+                times.push(at.utc_seconds());
             }
         }
     }
@@ -271,7 +272,7 @@ pub fn run_gc(config: GcConfig) -> Result<GcReport, String> {
     let now_ts = config
         .now_ts
         .clone()
-        .unwrap_or_else(|| chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        .unwrap_or_else(|| rally_time::Timestamp::now_utc().utc_seconds());
 
     // 1. Enumerate worktrees.
     let entries = list_worktrees(repo, git_bin)?;
@@ -729,9 +730,7 @@ fn normalize_name(s: &str) -> String {
 }
 
 fn build_liveness_index(facts: &[PresenceFact], now_ts: &str, ttl_secs: u64) -> LivenessIndex {
-    let now_secs = chrono::DateTime::parse_from_rfc3339(now_ts)
-        .map(|dt| dt.timestamp())
-        .ok();
+    let now_secs = rally_time::parse(now_ts).map(|dt| dt.unix_timestamp()).ok();
 
     // Keep only the highest-seq fact per tool (keyed by normalized name so
     // that `claude-code` and `claude_code` collapse to the same entry).
@@ -749,8 +748,8 @@ fn build_liveness_index(facts: &[PresenceFact], now_ts: &str, ttl_secs: u64) -> 
     let mut stale_tools = BTreeSet::new();
 
     for (normalized_tool, fact) in &latest {
-        let seen_secs = chrono::DateTime::parse_from_rfc3339(&fact.created_at)
-            .map(|dt| dt.timestamp())
+        let seen_secs = rally_time::parse(&fact.created_at)
+            .map(|dt| dt.unix_timestamp())
             .ok();
         let stale = match (now_secs, seen_secs) {
             (Some(n), Some(s)) => (n - s) as u64 > ttl_secs,

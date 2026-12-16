@@ -140,7 +140,7 @@ pub(crate) fn project_supervision<F>(
 where
     F: Fn(&str) -> OwnerVerdict,
 {
-    let now = chrono::DateTime::parse_from_rfc3339(now_rfc3339).ok();
+    let now = rally_time::parse(now_rfc3339).ok();
 
     // Claims closed by a later release/resolve/expiry are not candidates.
     let closed: std::collections::BTreeSet<&str> = facts
@@ -178,7 +178,7 @@ where
             .or_else(|| lease_of(&f.evidence));
 
         let lease_expired = match (lease, now) {
-            (Some(l), Some(n)) => chrono::DateTime::parse_from_rfc3339(l)
+            (Some(l), Some(n)) => rally_time::parse(l)
                 .map(|exp| exp <= n)
                 .unwrap_or(false),
             _ => false,

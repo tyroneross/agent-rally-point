@@ -16,6 +16,7 @@
 //!   "Does this make Rally start, resume, retry, or schedule work?" → NO.
 //!   This module only reads facts and derives a graph structure.
 
+use rally_time::TimestampExt as _;
 use schemars::JsonSchema;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -131,9 +132,9 @@ pub(crate) fn extract_wake_after(fact: &Fact) -> Option<String> {
 /// Return true if `wake_after` timestamp has passed relative to now.
 pub(crate) fn wake_after_is_past(wake_after: &str) -> bool {
     // Parse as RFC-3339 and compare to now.
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(wake_after) {
-        let now = chrono::Utc::now();
-        dt.with_timezone(&chrono::Utc) < now
+    if let Ok(dt) = rally_time::parse(wake_after) {
+        let now = rally_time::Timestamp::now_utc();
+        dt < now
     } else {
         // Unparseable — treat as not past (conservative).
         false
@@ -166,18 +167,23 @@ pub(crate) fn resolve_wake_after(input: &str) -> Result<String, String> {
         if amount <= 0 {
             return Err(format!("wake-after offset must be positive; got {input:?}"));
         }
-        let duration = match unit {
-            "m" => chrono::Duration::minutes(amount),
-            "h" => chrono::Duration::hours(amount),
-            "d" => chrono::Duration::days(amount),
+        let seconds = match unit {
+            "m" => 60,
+            "h" => 3600,
+            "d" => 86400,
             _ => unreachable!(),
         };
-        let wake_at = chrono::Utc::now() + duration;
-        Ok(wake_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        let wake_at = amount
+            .checked_mul(seconds)
+            .and_then(|n| {
+                rally_time::Timestamp::now_utc().checked_add(rally_time::Duration::seconds(n))
+            })
+            .ok_or_else(|| format!("wake-after offset out of range: {input:?}"))?;
+        Ok(wake_at.utc_seconds())
     } else {
         // Absolute ISO-8601 string — validate by parsing.
-        chrono::DateTime::parse_from_rfc3339(input)
-            .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        rally_time::parse(input)
+            .map(|dt| dt.utc_seconds())
             .map_err(|_| format!(
                 "invalid wake-after value {input:?}; use ISO-8601 or a relative offset like +30m"
             ))
@@ -484,10 +490,10 @@ mod tests {
     fn resolve_wake_after_relative_minutes() {
         let result = resolve_wake_after("+30m").expect("+30m must parse");
         // Should be an RFC-3339 timestamp in the future.
-        let dt = chrono::DateTime::parse_from_rfc3339(&result).expect("must be RFC-3339");
-        let now = chrono::Utc::now();
+        let dt = rally_time::parse(&result).expect("must be RFC-3339");
+        let now = rally_time::Timestamp::now_utc();
         assert!(
-            dt.with_timezone(&chrono::Utc) > now,
+            dt > now,
             "+30m must resolve to a future timestamp; got {result}"
         );
     }
@@ -495,7 +501,7 @@ mod tests {
     #[test]
     fn resolve_wake_after_relative_hours() {
         let result = resolve_wake_after("+2h").expect("+2h must parse");
-        chrono::DateTime::parse_from_rfc3339(&result).expect("+2h must produce valid RFC-3339");
+        rally_time::parse(&result).expect("+2h must produce valid RFC-3339");
     }
 
     #[test]
@@ -512,6 +518,7 @@ mod tests {
     fn resolve_wake_after_invalid_rejects() {
         assert!(resolve_wake_after("not-a-time").is_err());
         assert!(resolve_wake_after("+0m").is_err());
+        assert!(resolve_wake_after("+9223372036854775807d").is_err());
         assert!(resolve_wake_after("+abc").is_err());
     }
 

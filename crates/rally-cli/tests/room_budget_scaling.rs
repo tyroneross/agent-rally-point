@@ -50,6 +50,7 @@
 //!   nothing, so the test reports and skips the ratio rather than asserting on
 //!   noise. A skipped assertion that says so beats a coin-flip that does not.
 
+use rally_time::TimestampExt as _;
 #[path = "../../test-support/temp_root.rs"]
 mod temp_root;
 use temp_root::TempRoot;
@@ -157,8 +158,8 @@ fn seed_governed_ledger(workspace: &Workspace, count: usize) {
         let seq = i + 1;
         let tool = format!("agent_{:02}", i % 8);
         let hours_ago = (i % 960) as i64;
-        let created = (chrono::Utc::now() - chrono::Duration::hours(hours_ago))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let created = (rally_time::Timestamp::now_utc() - rally_time::Duration::hours(hours_ago))
+            .utc_seconds();
         let kind = ["artifact", "decision", "risk", "lesson"][i % 4];
         // Wide bodies so the ranking has real bytes to trade against.
         let body = "detail ".repeat(40);
@@ -186,8 +187,8 @@ fn seed_ledger(workspace: &Workspace, count: usize) {
         // Spread ages across ~40 days so staleness/decay paths are exercised
         // rather than short-circuited by everything being fresh.
         let hours_ago = (i % 960) as i64;
-        let created = (chrono::Utc::now() - chrono::Duration::hours(hours_ago))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let created = (rally_time::Timestamp::now_utc() - rally_time::Duration::hours(hours_ago))
+            .utc_seconds();
         let (kind, payload_extra) = match i % 5 {
             0 | 1 => (
                 "claim",

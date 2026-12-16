@@ -1,3 +1,4 @@
+use rally_time::TimestampExt as _;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -102,7 +103,7 @@ pub(crate) fn project_batch_replies(
     facts: &[Fact],
     progress_secs: Option<i64>,
 ) -> Vec<BatchReplyRow> {
-    let now = chrono::Utc::now();
+    let now = rally_time::Timestamp::now_utc();
     let retracted = crate::retraction::retracted_ids(facts);
     let mut by_id: BTreeMap<&str, &Fact> = BTreeMap::new();
     let mut by_ref: BTreeMap<&str, Vec<&Fact>> = BTreeMap::new();
@@ -295,7 +296,7 @@ fn refresh_room_index_at(
         .unwrap_or_else(|| repo_root.display().to_string());
     let _lock = lock_room_index_at(path)?;
     let mut index = read_room_index_at(path)?;
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let now = rally_time::Timestamp::now_utc().utc_nanos();
     let mut updated = false;
     for room in &mut index.rooms {
         if room.repo_root == repo_root {

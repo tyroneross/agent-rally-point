@@ -86,8 +86,10 @@ pub(super) fn retryable(wake: &Fact, session: &ManagedSession) -> bool {
             )
         })
         && retry_binding(session).is_some_and(|b| wake.evidence.contains(&b))
-        && chrono::DateTime::parse_from_rfc3339(&wake.created_at)
-            .is_ok_and(|t| (0..120).contains(&(Utc::now().timestamp() - t.timestamp())))
+        && rally_time::parse(&wake.created_at).is_ok_and(|t| {
+            (0..120)
+                .contains(&(rally_time::Timestamp::now_utc().unix_timestamp() - t.unix_timestamp()))
+        })
 }
 
 pub(super) fn tick(floor: i64, sessions: &[(i64, ManagedSession)]) -> Result<()> {
@@ -349,7 +351,8 @@ mod tests {
         wake.status = Some("sent_unverified".into());
         assert!(!retryable(&wake, &s));
         wake.status = Some("failed".into());
-        wake.created_at = (Utc::now() - chrono::Duration::seconds(121)).to_rfc3339();
+        wake.created_at = (rally_time::Timestamp::now_utc() - rally_time::Duration::seconds(121))
+            .rfc3339_offset();
         assert!(!retryable(&wake, &s));
         wake.created_at = now_string();
         s.session_id = "replacement".into();

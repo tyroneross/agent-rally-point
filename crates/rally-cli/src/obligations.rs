@@ -19,6 +19,7 @@
 //! This module is pure presentation over that bucket: filter to one tool, sort,
 //! cap, and attach the command that clears each row.
 
+use rally_time::TimestampExt as _;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -469,13 +470,13 @@ fn is_invisible_or_reordering(c: char) -> bool {
 /// future consumer that filters on `stale` would then hide it. Nothing about a
 /// timestamp may become a reason not to show an unanswered obligation.
 fn fact_age_secs(fact: &Fact) -> i64 {
-    let Ok(created) = chrono::DateTime::parse_from_rfc3339(&fact.created_at) else {
+    let Ok(created) = rally_time::parse(&fact.created_at) else {
         return 0;
     };
     let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
         return 0;
     };
-    (now.as_secs() as i64 - created.timestamp()).max(0)
+    (now.as_secs() as i64 - created.unix_timestamp()).max(0)
 }
 
 #[cfg(test)]
@@ -693,7 +694,8 @@ mod tests {
 
     #[test]
     fn stale_annotation_uses_the_effective_configured_window() {
-        let created_at = (chrono::Utc::now() - chrono::Duration::seconds(120)).to_rfc3339();
+        let created_at = (rally_time::Timestamp::now_utc() - rally_time::Duration::seconds(120))
+            .rfc3339_offset();
         let snapshot = RoomSnapshot {
             open_obligations: vec![obligation(
                 "configured-window",

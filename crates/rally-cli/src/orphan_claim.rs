@@ -121,6 +121,7 @@ fn recover_in_room(room: &RoomStore, claim_id: &str, apply: bool) -> Result<Orph
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rally_time::TimestampExt as _;
 
     #[test]
     fn orphan_identity_rejects_other_hosts_and_non_process_sessions() {
@@ -193,7 +194,8 @@ mod tests {
             created_at: crate::now_string(),
             evidence: vec![format!(
                 "lease_expires_at:{}",
-                (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339()
+                (rally_time::Timestamp::now_utc() + rally_time::Duration::hours(2))
+                    .rfc3339_offset()
             )],
             ..Default::default()
         };

@@ -24,6 +24,7 @@
 
 #![cfg(unix)]
 
+use rally_time::TimestampExt as _;
 #[path = "../../test-support/temp_root.rs"]
 mod temp_root;
 
@@ -128,9 +129,8 @@ impl Room {
     /// slice, so this is how a freshness verdict is made deterministic
     /// without sleeping through a real window.
     fn backdate(&self, age_secs: i64, select: impl Fn(&Value) -> bool) {
-        let stamp = (chrono::Utc::now() - chrono::Duration::seconds(age_secs))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
+        let stamp = (rally_time::Timestamp::now_utc() - rally_time::Duration::seconds(age_secs))
+            .utc_seconds();
         for seg in self.segments() {
             let Ok(text) = fs::read_to_string(&seg) else {
                 continue;

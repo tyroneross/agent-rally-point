@@ -259,15 +259,15 @@ pub(crate) fn revalidate_total(
 }
 
 fn age_secs(fact: &Fact, now_secs: i64) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(&fact.created_at)
+    rally_time::parse(&fact.created_at)
         .ok()
-        .map(|created| (now_secs - created.timestamp()).max(0))
+        .map(|created| (now_secs - created.unix_timestamp()).max(0))
 }
 
 fn epoch(raw: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(raw)
+    rally_time::parse(raw)
         .ok()
-        .map(|time| time.timestamp())
+        .map(|time| time.unix_timestamp())
 }
 
 // ---------------------------------------------------------------------------
@@ -1116,6 +1116,7 @@ pub(crate) fn plan_marks_done(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rally_time::TimestampExt as _;
 
     fn handoff(id: &str, seq: i64, target: Option<&str>, created_at: &str) -> Fact {
         Fact {
@@ -1148,9 +1149,8 @@ mod tests {
     }
 
     fn at(hours: i64) -> String {
-        (chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap()
-            + chrono::Duration::hours(hours))
-        .to_rfc3339()
+        (rally_time::parse("2026-01-01T00:00:00Z").unwrap() + rally_time::Duration::hours(hours))
+            .rfc3339_offset()
     }
 
     #[test]
@@ -1204,7 +1204,7 @@ mod tests {
             .insert("ancient".to_string(), vec!["landed-1".to_string()]);
         snapshot.open_queue_signals.room_pickup_p95_secs = Some(3 * 3600);
         snapshot.open_queue_signals.pickup_sample = crate::pickup_threshold::MIN_ROOM_SAMPLE - 1;
-        let now = chrono::Utc::now().timestamp();
+        let now = rally_time::Timestamp::now_utc().unix_timestamp();
         let items = open_queue_items(&snapshot, "codex", &FsSignals::default(), now);
         let codes = items[0].reasons.iter().map(|r| r.code).collect::<Vec<_>>();
         assert_eq!(
@@ -1413,9 +1413,12 @@ mod tests {
         snapshot
             .open_handoffs
             .push(handoff("ancient", 1, None, "2000-01-01T00:00:00Z"));
-        snapshot
-            .open_handoffs
-            .push(handoff("fresh", 2, None, &chrono::Utc::now().to_rfc3339()));
+        snapshot.open_handoffs.push(handoff(
+            "fresh",
+            2,
+            None,
+            &rally_time::Timestamp::now_utc().rfc3339_offset(),
+        ));
         snapshot
             .open_handoffs
             .push(handoff("named", 3, Some("codex"), "2000-01-01T00:00:00Z"));
@@ -1423,7 +1426,7 @@ mod tests {
             &snapshot,
             "codex",
             &FsSignals::default(),
-            chrono::Utc::now().timestamp(),
+            rally_time::Timestamp::now_utc().unix_timestamp(),
         );
         let ids = items
             .iter()
@@ -1439,9 +1442,12 @@ mod tests {
     #[test]
     fn own_postings_are_not_offered_back() {
         let mut snapshot = RoomSnapshot::default();
-        snapshot
-            .open_handoffs
-            .push(handoff("mine", 1, None, &chrono::Utc::now().to_rfc3339()));
+        snapshot.open_handoffs.push(handoff(
+            "mine",
+            1,
+            None,
+            &rally_time::Timestamp::now_utc().rfc3339_offset(),
+        ));
         let items = open_queue_items(&snapshot, "claude_code", &FsSignals::default(), 0);
         assert!(items.is_empty());
     }

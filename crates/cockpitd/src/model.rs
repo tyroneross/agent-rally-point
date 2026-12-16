@@ -9,7 +9,6 @@
 //! - `Event.kind` is a plain `String` — unknown kinds MUST NOT fail decode.
 //! - `metadata`/`args` are `serde_json::Value`.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -80,7 +79,8 @@ pub struct Session {
     pub repo_path: String,
     pub status: SessionStatus,
     pub title: Option<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "rally_time::wire")]
+    pub created_at: rally_time::Timestamp,
     /// Highest seq assigned to this session (0 = no events yet).
     pub last_seq: u64,
 }
@@ -103,7 +103,8 @@ pub struct Event {
     pub kind: String,
     pub content: String,
     pub requires_user_input: bool,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "rally_time::wire")]
+    pub created_at: rally_time::Timestamp,
     /// Free-form JSON object.
     pub metadata: serde_json::Value,
 }
@@ -120,8 +121,24 @@ pub struct Approval {
     pub tool: String,
     /// Free-form JSON object matching the tool's argument schema.
     pub args: serde_json::Value,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "rally_time::wire")]
+    pub created_at: rally_time::Timestamp,
     pub ttl_secs: u64,
     /// null | "allow" | "deny" | "auto_denied" | "aborted"
     pub resolution: Option<String>,
+}
+
+#[test]
+fn legacy_session_timestamp_round_trips_as_utc_json() {
+    let mut value = serde_json::json!({
+        "id": Uuid::nil(), "owner_id":"fixture", "agent_type":"fixture",
+        "repo_path":"/tmp", "status":"unknown", "title":null, "last_seq":0,
+        "created_at":"2026-01-01T01:00:00.500+01:00"
+    });
+    let session: Session = serde_json::from_value(value.clone()).unwrap();
+    value["created_at"] = serde_json::json!("2026-01-01T00:00:00.500Z");
+    assert_eq!(
+        serde_json::to_value(session).unwrap()["created_at"],
+        value["created_at"]
+    );
 }

@@ -27,7 +27,6 @@
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use chrono::Utc;
 use tokio::sync::{Mutex, Notify};
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -50,7 +49,7 @@ use crate::transport::SupervisorBox;
 pub async fn sweep_once(
     supervisor: &Arc<Mutex<SupervisorBox>>,
     gates: &Arc<std::sync::Mutex<HashMap<Uuid, Arc<Notify>>>>,
-    now: chrono::DateTime<Utc>,
+    now: rally_time::Timestamp,
 ) -> usize {
     // ── 1. Collect expired approval IDs under the supervisor lock ─────────────
     let expired_ids: Vec<Uuid> = {
@@ -59,7 +58,7 @@ pub async fn sweep_once(
             Ok(pendings) => pendings
                 .into_iter()
                 .filter(|a| {
-                    let deadline = a.created_at + chrono::Duration::seconds(a.ttl_secs as i64);
+                    let deadline = a.created_at + rally_time::Duration::seconds(a.ttl_secs as i64);
                     now >= deadline
                 })
                 .map(|a| a.id)
@@ -133,7 +132,7 @@ pub fn spawn_sweep_task(
         ticker.tick().await;
         loop {
             ticker.tick().await;
-            sweep_once(&supervisor, &gates, Utc::now()).await;
+            sweep_once(&supervisor, &gates, rally_time::Timestamp::now_utc()).await;
         }
     })
 }

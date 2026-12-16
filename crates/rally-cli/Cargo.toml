@@ -22,7 +22,7 @@ easy-terminal = ["dep:rally-et-client"]
 [dependencies]
 rally-et-client = { path = "../rally-et-client", optional = true }
 bpaf.workspace = true
-chrono.workspace = true
+rally-time.workspace = true
 factstr.workspace = true
 factstr-sqlite.workspace = true
 # kqueue (macOS/BSD)/inotify (Linux) FFI backing `log_watch` — event-driven

@@ -16,6 +16,7 @@
 //! - Timestamps come from the injected Clock so tests are deterministic.
 
 use anyhow::{Context, Result};
+use rally_time::TimestampExt as _;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -95,7 +96,7 @@ impl<C: Clock> AuditLog<C> {
         detail: serde_json::Value,
     ) -> Result<Uuid> {
         let id = Uuid::new_v4();
-        let ts = self.clock.now().to_rfc3339();
+        let ts = self.clock.now().rfc3339_offset();
         let detail_str = serde_json::to_string(&detail).unwrap_or_else(|_| "{}".into());
         let sid_str = session_id.map(|s| s.to_string());
 
@@ -163,7 +164,7 @@ fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditEntry> {
 mod tests {
     use super::*;
     use crate::clock::FakeClock;
-    use chrono::Duration;
+    use rally_time::Duration;
 
     fn open_log() -> (AuditLog<FakeClock>, FakeClock) {
         let clock = FakeClock::at_epoch();

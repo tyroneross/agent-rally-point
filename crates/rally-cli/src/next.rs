@@ -292,7 +292,7 @@ pub(crate) fn build_entry(
             .iter()
             .filter(|f| f.tool.as_deref() == Some(tool))
             .map(|f| {
-                if crate::claim_authority::lease_expired_at(f, chrono::Utc::now()) {
+                if crate::claim_authority::lease_expired_at(f, rally_time::Timestamp::now_utc()) {
                     entry_item("release_or_renew_claim", f)
                 } else {
                     entry_item("continue_or_release_claim", f)
@@ -428,7 +428,7 @@ pub(crate) fn build_next(
         snapshot,
         tool,
         fs_signals,
-        chrono::Utc::now().timestamp(),
+        rally_time::Timestamp::now_utc().unix_timestamp(),
     );
     let waiting = !waiting_on.is_empty();
 
@@ -633,7 +633,7 @@ fn next_candidates(
             ));
         }
     }
-    let now = chrono::Utc::now();
+    let now = rally_time::Timestamp::now_utc();
     for claim in &snapshot.active_claims {
         if claim.tool.as_deref() == Some(tool) {
             // `active_claims` holds EFFECTIVE claims (renewals folded in), so a
@@ -1036,12 +1036,12 @@ fn stale_wait_age(age_secs: i64, stale_wait_secs: i64) -> bool {
 }
 
 fn fact_age_secs(fact: &Fact) -> Option<i64> {
-    let seen = chrono::DateTime::parse_from_rfc3339(&fact.created_at).ok()?;
+    let seen = rally_time::parse(&fact.created_at).ok()?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_secs() as i64;
-    Some(now - seen.timestamp())
+    Some(now - seen.unix_timestamp())
 }
 
 fn fact_is_weak(fact: &Fact) -> bool {
@@ -1269,9 +1269,14 @@ fn entry_item(reason: &'static str, fact: &Fact) -> EntryItem {
 
 #[cfg(test)]
 mod tests {
+    use rally_time::TimestampExt as _;
     #[test]
     fn bounded_named_candidates_never_invent_acceptance() {
-        let a = handoff("a", "receiver", &chrono::Utc::now().to_rfc3339());
+        let a = handoff(
+            "a",
+            "receiver",
+            &rally_time::Timestamp::now_utc().rfc3339_offset(),
+        );
         let b = Fact {
             event_id: "b".into(),
             ..a.clone()
@@ -1335,7 +1340,7 @@ mod tests {
 
     #[test]
     fn large_open_queue_preserves_first_duplicate_and_item_order() {
-        let fresh = chrono::Utc::now().to_rfc3339();
+        let fresh = rally_time::Timestamp::now_utc().rfc3339_offset();
         let mut handoffs: Vec<_> = (0..1024)
             .map(|id| open_queue_handoff(&format!("pool-{id}"), id, &fresh))
             .collect();
@@ -1351,7 +1356,7 @@ mod tests {
             &snapshot,
             "receiver",
             &Default::default(),
-            chrono::Utc::now().timestamp(),
+            rally_time::Timestamp::now_utc().unix_timestamp(),
         );
         let candidates = next_candidates(
             &snapshot,
@@ -1888,7 +1893,11 @@ mod tests {
     }
 
     fn named_handoff(id: &str, seq: i64) -> Fact {
-        let mut fact = handoff(id, "codex", &chrono::Utc::now().to_rfc3339());
+        let mut fact = handoff(
+            id,
+            "codex",
+            &rally_time::Timestamp::now_utc().rfc3339_offset(),
+        );
         fact.seq = seq;
         fact.tool = Some("claude_code:01".to_string());
         fact
@@ -1912,7 +1921,7 @@ mod tests {
     /// queue surfaces once nothing is assigned.
     #[test]
     fn named_assignment_outranks_open_queue_which_surfaces_when_idle() {
-        let fresh = chrono::Utc::now().to_rfc3339();
+        let fresh = rally_time::Timestamp::now_utc().rfc3339_offset();
         let pool = open_queue_handoff("pool-item", 9, &fresh);
         let named = named_handoff("named-item", 1);
         let snapshot = RoomSnapshot {
@@ -1973,7 +1982,7 @@ mod tests {
     /// `next` embeds equals the standalone inbox.
     #[test]
     fn next_and_inbox_agree_on_one_snapshot() {
-        let fresh = chrono::Utc::now().to_rfc3339();
+        let fresh = rally_time::Timestamp::now_utc().rfc3339_offset();
         let named_a = named_handoff("named-a", 2);
         let named_b = named_handoff("named-b", 3);
         // Closed by its sender but never acked by the receiver: still owed.
@@ -2025,7 +2034,7 @@ mod tests {
                 &snapshot,
                 "codex",
                 &crate::open_queue::FsSignals::default(),
-                chrono::Utc::now().timestamp(),
+                rally_time::Timestamp::now_utc().unix_timestamp(),
             ),
         );
         let mut inbox_named = inbox
@@ -2082,7 +2091,7 @@ mod tests {
         let expired = owned_claim("fact_dc3e", "2026-10-02T14:57:51Z");
         let live = owned_claim(
             "live",
-            &(chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+            &(rally_time::Timestamp::now_utc() + rally_time::Duration::hours(1)).rfc3339_offset(),
         );
         let snapshot = RoomSnapshot {
             active_claims: vec![expired.clone()],
@@ -2103,7 +2112,7 @@ mod tests {
             open_handoffs: vec![open_queue_handoff(
                 "pool",
                 9,
-                &chrono::Utc::now().to_rfc3339(),
+                &rally_time::Timestamp::now_utc().rfc3339_offset(),
             )],
             ..RoomSnapshot::default()
         };
@@ -2123,7 +2132,7 @@ mod tests {
     /// `enter` keeps "assigned to you" and "available to anyone" apart.
     #[test]
     fn entry_and_attention_label_open_queue_items_separately() {
-        let fresh = chrono::Utc::now().to_rfc3339();
+        let fresh = rally_time::Timestamp::now_utc().rfc3339_offset();
         let mut named = named_handoff("named", 2);
         named.seq = 2;
         let snapshot = RoomSnapshot {

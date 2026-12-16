@@ -396,13 +396,10 @@ fn worktree_activity_times_report_the_latest_commit_and_git_writes() {
         times.len() >= 2,
         "commit time and at least one git file time: {times:?}"
     );
-    let now = chrono::Utc::now();
+    let now = rally_time::Timestamp::now_utc();
     for time in &times {
-        let at = chrono::DateTime::parse_from_rfc3339(time)
-            .unwrap_or_else(|e| panic!("{time} must be RFC 3339: {e}"));
-        let age = now
-            .signed_duration_since(at.with_timezone(&chrono::Utc))
-            .num_seconds();
+        let at = rally_time::parse(time).unwrap_or_else(|e| panic!("{time} must be RFC 3339: {e}"));
+        let age = (now - at).whole_seconds();
         assert!(
             (0..120).contains(&age),
             "{time} is {age} s old; the commit was just made"

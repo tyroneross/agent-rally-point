@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -249,7 +249,7 @@ pub(crate) fn map_claude_events(
     event_type: &str,
     v: &Value,
 ) -> Vec<AdapterEvent> {
-    let now = Utc::now();
+    let now = rally_time::Timestamp::now_utc();
     match event_type {
         "system" => {
             // Capture session_id from init event and emit a system status event.

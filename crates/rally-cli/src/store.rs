@@ -1,5 +1,6 @@
 use factstr::{EventQuery as FactQuery, EventStore, NewEvent};
 use factstr_sqlite::SqliteStore;
+use rally_time::TimestampExt as _;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -2845,7 +2846,7 @@ impl RoomSnapshot {
                 .map(|since| crate::next::build_attention(&self, tool, since, &request.paths).len())
         });
         let overdue_handoffs_total =
-            crate::overdue_handoffs_at(&self, tool, chrono::Utc::now()).len();
+            crate::overdue_handoffs_at(&self, tool, rally_time::Timestamp::now_utc()).len();
         let oldest_obligation_age_secs = self
             .open_obligations
             .iter()
@@ -2980,8 +2981,8 @@ impl RoomSnapshot {
                             f.status = f.status.filter(|v| v.len() <= MAX_PAGE_IDENTITY_BYTES);
                             f.severity = f.severity.filter(|v| v.len() <= MAX_PAGE_IDENTITY_BYTES);
                             f.schema = crate::FACT_SCHEMA.into();
-                            f.created_at = chrono::DateTime::parse_from_rfc3339(&f.created_at)
-                                .map(|dt| dt.to_rfc3339())
+                            f.created_at = rally_time::parse(&f.created_at)
+                                .map(|dt| dt.rfc3339_offset())
                                 .unwrap_or_default();
                             if f.scope.len() > rally_protocol::ledger::MAX_SCOPE_ITEMS
                                 || f.scope
@@ -3766,8 +3767,8 @@ impl RoomSnapshot {
         self.squads
             .iter()
             .filter(|sq| {
-                chrono::DateTime::parse_from_rfc3339(&sq.last_seen_ts)
-                    .map(|dt| now_secs - dt.timestamp() > TAKEOVER_STALE_SECS)
+                rally_time::parse(&sq.last_seen_ts)
+                    .map(|dt| now_secs - dt.unix_timestamp() > TAKEOVER_STALE_SECS)
                     .unwrap_or(false)
             })
             .map(|sq| sq.tool.clone())
@@ -3838,8 +3839,8 @@ impl RoomSnapshot {
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         self.authored_last_seen(tool)
-            .and_then(|last_seen| chrono::DateTime::parse_from_rfc3339(last_seen).ok())
-            .is_some_and(|dt| now_secs - dt.timestamp() > secs)
+            .and_then(|last_seen| rally_time::parse(last_seen).ok())
+            .is_some_and(|dt| now_secs - dt.unix_timestamp() > secs)
     }
 
     /// Apply the caller's `--tool` / `--path` / `--event` / `--thread` /
@@ -6966,7 +6967,7 @@ impl DirectRoomStore {
                         && crate::claim_authority::no_lease_over_age(
                             &claim.created_at,
                             lease,
-                            chrono::Utc::now(),
+                            rally_time::Timestamp::now_utc(),
                             crate::claim_authority::no_lease_reap_max_age_days(&fact.evidence),
                         )
                         .is_some()
@@ -7022,8 +7023,7 @@ impl DirectRoomStore {
                             .iter()
                             .find_map(|item| item.strip_prefix("lease_expires_at:"))
                     })
-                    .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
-                    .map(|time| time.with_timezone(&chrono::Utc));
+                    .and_then(|raw| rally_time::parse(raw).ok());
                 let owner_still_stale = owner_reason
                     && active_claim.is_some_and(|claim| {
                         if claim.from_session_id.is_some() {
@@ -7040,8 +7040,8 @@ impl DirectRoomStore {
                             .evidence
                             .iter()
                             .find_map(|item| item.strip_prefix("lease_expires_at:"))
-                            .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
-                            .is_some_and(|expires| expires <= chrono::Utc::now())
+                            .and_then(|raw| rally_time::parse(raw).ok())
+                            .is_some_and(|expires| expires <= rally_time::Timestamp::now_utc())
                     });
                 let observation_still_permits_cleanup = active_claim.is_some_and(|claim| {
                     let current = if lease_reason {
@@ -7120,7 +7120,7 @@ impl DirectRoomStore {
                         "renew claim lease: missing lease_expires_at evidence".to_string(),
                     )
                 })?;
-            let requested = chrono::DateTime::parse_from_rfc3339(requested_raw).map_err(|err| {
+            let requested = rally_time::parse(requested_raw).map_err(|err| {
                 RallyError::Usage(format!(
                     "renew claim lease: lease_expires_at must be RFC3339: {err}"
                 ))
@@ -7128,7 +7128,7 @@ impl DirectRoomStore {
             if current
                 .lease_expires_at
                 .as_deref()
-                .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                .and_then(|raw| rally_time::parse(raw).ok())
                 .is_some_and(|existing| existing >= requested)
             {
                 return Err(RallyError::Usage(format!(
@@ -8408,7 +8408,7 @@ impl DirectRoomStore {
         thread_id: &str,
         created_at: &str,
     ) -> Result<RenewClaimLeaseOutcome> {
-        let requested = chrono::DateTime::parse_from_rfc3339(&lease_expires_at).map_err(|err| {
+        let requested = rally_time::parse(&lease_expires_at).map_err(|err| {
             RallyError::Usage(format!(
                 "renew claim lease: lease_expires_at must be RFC3339: {err}"
             ))
@@ -8420,7 +8420,7 @@ impl DirectRoomStore {
                     .to_string(),
             ));
         }
-        chrono::DateTime::parse_from_rfc3339(created_at).map_err(|error| {
+        rally_time::parse(created_at).map_err(|error| {
             RallyError::Usage(format!(
                 "renew claim lease: created_at must be RFC3339: {error}"
             ))
@@ -8498,7 +8498,7 @@ impl DirectRoomStore {
         if current
             .lease_expires_at
             .as_deref()
-            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+            .and_then(|value| rally_time::parse(value).ok())
             .is_some_and(|existing| existing >= requested)
         {
             // Renewal is monotonic. Equal/older retries are idempotent and
@@ -9579,6 +9579,7 @@ fn facts_from_store(store: &SqliteStore) -> Result<Vec<Fact>> {
 /// canonical segment set (see [`DirectRoomStore::derived_db_proof`]).
 mod derived_index {
     use super::{Fact, RallyError, Result, SeqStats};
+    use rally_time::TimestampExt as _;
     use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
     use std::path::Path;
     use std::time::Duration;
@@ -9766,7 +9767,7 @@ mod derived_index {
         )
     }
 
-    /// Register `rally_bad_time(text)`: 1 when chrono cannot parse the value
+    /// Register `rally_bad_time(text)`: 1 when Rally cannot parse the value
     /// as RFC 3339 (or it is NULL), else 0 — the exact rule
     /// `recent_fact_matches` uses for "unparseable, keep it".
     pub(super) fn register_bad_time(connection: &Connection) -> Result<()> {
@@ -9780,7 +9781,7 @@ mod derived_index {
                     let value = ctx.get::<Option<String>>(0)?;
                     Ok(value
                         .as_deref()
-                        .is_none_or(|v| chrono::DateTime::parse_from_rfc3339(v).is_err()))
+                        .is_none_or(|v| rally_time::parse(v).is_err()))
                 },
             )
             .map_err(|error| sql_error("register rally_bad_time", error))
@@ -9861,11 +9862,9 @@ mod derived_index {
         // caller re-checks the exact instant.
         let widened = |raw: &Option<String>, days: i64| {
             raw.as_deref()
-                .and_then(|r| chrono::DateTime::parse_from_rfc3339(r).ok())
-                .map(|d| {
-                    (d.with_timezone(&chrono::Utc) + chrono::Duration::days(days))
-                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-                })
+                .and_then(|r| rally_time::parse(r).ok())
+                .and_then(|d| d.checked_add(rally_time::Duration::days(days)))
+                .map(|d| d.utc_seconds())
         };
         if let Some(since) = widened(&query.since, -1) {
             values.push(since);
@@ -9883,8 +9882,8 @@ mod derived_index {
         }
         // Archive horizon: a fact older than half_life * log2(1/floor) has
         // decayed below the floor (same one-day widening). A fact whose
-        // `created_at` chrono cannot parse is always kept, because the
-        // caller keeps it (decay fails open). `rally_bad_time` is chrono's
+        // `created_at` Rally cannot parse is always kept, because the
+        // caller keeps it (decay fails open). `rally_bad_time` is Rally’s
         // own parser registered as a SQL function (see `recent_page`), so
         // this clause and the predicate agree by construction rather than
         // by imitating RFC 3339 in GLOB patterns.
@@ -9896,8 +9895,9 @@ mod derived_index {
             let horizon = (query.half_life_secs as f64 * (1.0 / query.archive_floor).log2()).ceil()
                 as i64
                 + 86_400;
-            if let Some(cutoff) = chrono::DateTime::from_timestamp(query.now_secs - horizon, 0) {
-                values.push(cutoff.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            if let Ok(cutoff) = rally_time::Timestamp::from_unix_timestamp(query.now_secs - horizon)
+            {
+                values.push(cutoff.utc_seconds());
                 clauses.push(format!(
                     "(json_extract(payload,'$.created_at') >= ?{} \
                       OR rally_bad_time(json_extract(payload,'$.created_at')))",
@@ -10804,13 +10804,10 @@ pub(crate) fn recent_fact_matches(
     if retracted.contains(&fact.event_id) {
         return false;
     }
-    let created = chrono::DateTime::parse_from_rfc3339(&fact.created_at).ok();
+    let created = rally_time::parse(&fact.created_at).ok();
     // Compare instants exactly (DateTime orders by instant, any offset, full
     // sub-second precision).
-    let bound = |raw: &Option<String>| {
-        raw.as_deref()
-            .and_then(|r| chrono::DateTime::parse_from_rfc3339(r).ok())
-    };
+    let bound = |raw: &Option<String>| raw.as_deref().and_then(|r| rally_time::parse(r).ok());
     if let Some(since) = bound(&query.since)
         && created.is_none_or(|c| c < since)
     {
@@ -10825,7 +10822,7 @@ pub(crate) fn recent_fact_matches(
         && let Some(created) = created
     {
         let weight = crate::decay::recency_weight(
-            query.now_secs - created.timestamp(),
+            query.now_secs - created.unix_timestamp(),
             query.half_life_secs,
         );
         if crate::decay::is_archivable(weight, query.archive_floor) {
@@ -11421,8 +11418,8 @@ fn handoff_requires_verified_resolution(handoff: &Fact) -> bool {
 /// A fact whose `created_at` fails to parse is treated as fresh (weight 1.0):
 /// decay must never hide a message just because its timestamp is malformed.
 fn fact_recency_weight(fact: &Fact, now_secs: i64, half_life_secs: i64) -> f64 {
-    match chrono::DateTime::parse_from_rfc3339(&fact.created_at) {
-        Ok(dt) => crate::decay::recency_weight(now_secs - dt.timestamp(), half_life_secs),
+    match rally_time::parse(&fact.created_at) {
+        Ok(dt) => crate::decay::recency_weight(now_secs - dt.unix_timestamp(), half_life_secs),
         Err(_) => 1.0,
     }
 }
@@ -11455,9 +11452,9 @@ fn fact_recency_weight(fact: &Fact, now_secs: i64, half_life_secs: i64) -> f64 {
 /// fixture that must stay byte-identical with the Python mirror. This wrapper is
 /// the local, ranking-only correction.
 fn fact_rank_weight(fact: &Fact, now_secs: i64, half_life_secs: i64, floor: f64) -> f64 {
-    match chrono::DateTime::parse_from_rfc3339(&fact.created_at) {
+    match rally_time::parse(&fact.created_at) {
         Ok(dt) => {
-            let age = now_secs - dt.timestamp();
+            let age = now_secs - dt.unix_timestamp();
             if age < 0 {
                 floor
             } else {
@@ -11484,8 +11481,8 @@ fn sort_by_recency(facts: &mut [Fact], now_secs: i64, half_life_secs: i64) {
 /// fresh) when the timestamp is unparseable — never invent staleness from a bad
 /// stamp on the squad-visibility path.
 fn fact_age_secs(fact: &Fact, now_secs: i64) -> i64 {
-    chrono::DateTime::parse_from_rfc3339(&fact.created_at)
-        .map(|dt| now_secs - dt.timestamp())
+    rally_time::parse(&fact.created_at)
+        .map(|dt| now_secs - dt.unix_timestamp())
         .unwrap_or(0)
 }
 
@@ -12331,9 +12328,7 @@ fn snapshot_from_resolved_facts_at(
         .filter_map(|(tool, (seq, ts))| {
             // Parse ISO-8601 ts to epoch secs for idle check; fall back to
             // treating the tool as active if parsing fails.
-            let parsed_seen_secs = chrono::DateTime::parse_from_rfc3339(&ts)
-                .map(|dt| dt.timestamp())
-                .ok();
+            let parsed_seen_secs = rally_time::parse(&ts).map(|dt| dt.unix_timestamp()).ok();
             let seen_secs = parsed_seen_secs.unwrap_or(now_secs);
             let heartbeat_age = now_secs - seen_secs;
             // The 15-min idle label is preserved for the existing surfaces that
@@ -13616,11 +13611,9 @@ pub(crate) fn validate_scoped_engagement(value: &str) -> Result<String> {
     Ok(cleaned)
 }
 
-/// UTC date `YYYY-MM-DD` from `chrono::Utc::now()`.
+/// UTC date `YYYY-MM-DD` from `rally_time::Timestamp::now_utc()`.
 fn utc_date_label() -> String {
-    // chrono::Utc is already a dep (lib.rs uses it for `now_string`); avoid
-    // pulling another crate.
-    chrono::Utc::now().format("%Y-%m-%d").to_string()
+    rally_time::Timestamp::now_utc().date().to_string()
 }
 
 /// Filename of the derived reconcile fast-path sidecar (Step-3). Holds a cheap
@@ -14607,7 +14600,7 @@ pub(crate) fn render_db_only_migration_segment(
             payload,
             engagement: Some(engagement.clone()),
         };
-        chrono::DateTime::parse_from_rfc3339(&entry.occurred_at).map_err(|error| {
+        rally_time::parse(&entry.occurred_at).map_err(|error| {
             RallyError::Message(format!(
                 "DB-only row at logical seq {logical_seq} has invalid occurred_at {:?}: {error}",
                 entry.occurred_at
@@ -14733,7 +14726,7 @@ pub(crate) fn verify_db_only_migration_extension(
                 expected_engagement
             )));
         }
-        chrono::DateTime::parse_from_rfc3339(&entry.occurred_at).map_err(|error| {
+        rally_time::parse(&entry.occurred_at).map_err(|error| {
             RallyError::Message(format!(
                 "migration target {} seq {} has invalid occurred_at {:?}: {error}",
                 path.display(),
@@ -23921,14 +23914,12 @@ mod ledger_tests {
         fs::create_dir_all(&rally_dir).unwrap();
         let projection_time = 2_000_000_000_i64;
         let owner = "codex:idle-owner";
-        let created_at =
-            chrono::DateTime::<chrono::Utc>::from_timestamp(projection_time - 1_000, 0)
-                .unwrap()
-                .to_rfc3339();
-        let prior_created_at =
-            chrono::DateTime::<chrono::Utc>::from_timestamp(projection_time - 1_100, 0)
-                .unwrap()
-                .to_rfc3339();
+        let created_at = rally_time::Timestamp::from_unix_timestamp(projection_time - 1_000)
+            .unwrap()
+            .rfc3339_offset();
+        let prior_created_at = rally_time::Timestamp::from_unix_timestamp(projection_time - 1_100)
+            .unwrap()
+            .rfc3339_offset();
 
         let mut prior_presence = make_fact(
             "o26-cache-presence-prior",
@@ -24825,11 +24816,11 @@ mod ledger_tests {
     fn recent_facts_indexed_matches_fallback_on_edge_cases() {
         let (root, _guard) = unique_root("recent-facts");
         let store = DirectRoomStore::open_direct_at(root.clone()).unwrap();
-        let now = chrono::Utc::now().timestamp();
+        let now = rally_time::Timestamp::now_utc().unix_timestamp();
         let at = |ago: i64| {
-            chrono::DateTime::from_timestamp(now - ago, 0)
+            rally_time::Timestamp::from_unix_timestamp(now - ago)
                 .unwrap()
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                .utc_seconds()
         };
         let hour = 3_600;
         let kinds = [
@@ -24868,16 +24859,16 @@ mod ledger_tests {
         let mut naive = make_fact("fact_rc_naive", FactKind::Decision, "", "s");
         naive.created_at = "2020-01-01 00:00:00".to_string();
         store.append_fact(&naive).unwrap();
-        // RFC 3339-shaped but not a real date: chrono rejects it, so decay
+        // RFC 3339-shaped but not a real date: Rally rejects it, so decay
         // keeps it; the SQL prefilter must keep it too.
         let mut month99 = make_fact("fact_rc_month99", FactKind::Decision, "", "s");
         month99.created_at = "2000-99-99T00:00:00Z".to_string();
         store.append_fact(&month99).unwrap();
-        // SQLite normalizes Feb 30 to Mar 2; chrono rejects it.
+        // SQLite normalizes Feb 30 to Mar 2; Rally rejects it.
         let mut feb30 = make_fact("fact_rc_feb30", FactKind::Decision, "", "s");
         feb30.created_at = "2000-02-30T00:00:00Z".to_string();
         store.append_fact(&feb30).unwrap();
-        // SQLite-only forms chrono rejects (hour 24, space before Z).
+        // SQLite-only forms Rally rejects (hour 24, space before Z).
         for (id, raw) in [
             ("fact_rc_hour24", "2000-01-01T24:00:00Z"),
             ("fact_rc_spacez", "2000-01-01T00:00:00 Z"),
@@ -25531,9 +25522,9 @@ mod ledger_tests {
         const NOW: i64 = 1_800_000_000;
 
         fn at(secs_ago: i64) -> String {
-            chrono::DateTime::from_timestamp(NOW - secs_ago, 0)
+            rally_time::Timestamp::from_unix_timestamp(NOW - secs_ago)
                 .unwrap()
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                .utc_seconds()
         }
 
         fn fact(id: &str, kind: FactKind, seq: i64) -> Fact {
@@ -25873,7 +25864,7 @@ mod ledger_tests {
         accepted.tool = Some("sender".into());
         accepted.target = Some("codex".into());
         accepted.seq = 1;
-        accepted.created_at = chrono::Utc::now().to_rfc3339();
+        accepted.created_at = rally_time::Timestamp::now_utc().rfc3339_offset();
         let mut snapshot = RoomSnapshot {
             open_handoffs: vec![accepted],
             ..Default::default()
@@ -26095,7 +26086,10 @@ mod ledger_tests {
                 .overdue_handoffs_total,
             Some(TOTAL)
         );
-        assert!(crate::overdue_handoffs_at(&scoped, "codex", chrono::Utc::now()).len() < TOTAL);
+        assert!(
+            crate::overdue_handoffs_at(&scoped, "codex", rally_time::Timestamp::now_utc()).len()
+                < TOTAL
+        );
     }
 
     #[test]
@@ -26374,9 +26368,8 @@ mod decay_reclaim_tests {
     use crate::resource_scope::{AccessMode, ResourceScope, ResourceType};
 
     fn iso_ago(secs: i64) -> String {
-        let now = chrono::Utc::now();
-        (now - chrono::Duration::seconds(secs.max(0)))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        let now = rally_time::Timestamp::now_utc();
+        (now - rally_time::Duration::seconds(secs.max(0))).utc_seconds()
     }
 
     fn aged_fact(event_id: &str, kind: FactKind, age_secs: i64) -> Fact {
@@ -26669,8 +26662,8 @@ mod sec001_takeover_guard_tests {
     }
 
     fn iso_ago(secs: i64) -> String {
-        (chrono::Utc::now() - chrono::Duration::seconds(secs.max(0)))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        (rally_time::Timestamp::now_utc() - rally_time::Duration::seconds(secs.max(0)))
+            .utc_seconds()
     }
 
     fn fact_at(event_id: &str, kind: FactKind, tool: &str, scope: &str, created_at: &str) -> Fact {
@@ -26870,8 +26863,8 @@ mod sec001_takeover_guard_tests {
     #[test]
     fn same_label_session_cannot_take_an_unexpired_claim() {
         let (r, _guard) = root("same-label-unexpired");
-        let lease = (chrono::Utc::now() + chrono::Duration::minutes(30))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let lease =
+            (rally_time::Timestamp::now_utc() + rally_time::Duration::minutes(30)).utc_seconds();
         let (store, claim) = leased_claim(&r, &lease);
         for kind in [FactKind::Release, FactKind::Receipt, FactKind::Resolve] {
             let err = store
@@ -27445,8 +27438,8 @@ mod squad_decay_tests {
     use crate::hooks_config::CoordinationConfig;
 
     fn iso_ago(secs: i64) -> String {
-        (chrono::Utc::now() - chrono::Duration::seconds(secs.max(0)))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        (rally_time::Timestamp::now_utc() - rally_time::Duration::seconds(secs.max(0)))
+            .utc_seconds()
     }
 
     fn fact(kind: FactKind, tool: &str, age_secs: i64) -> Fact {
@@ -27698,8 +27691,8 @@ mod squad_freshness_tests {
     use crate::hooks_config::CoordinationConfig;
 
     fn iso_ago(secs: i64) -> String {
-        (chrono::Utc::now() - chrono::Duration::seconds(secs.max(0)))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        (rally_time::Timestamp::now_utc() - rally_time::Duration::seconds(secs.max(0)))
+            .utc_seconds()
     }
 
     fn presence(seq: i64, tool: &str, created_at: String) -> Fact {
@@ -27886,8 +27879,8 @@ mod obligation_projection_tests {
     const THIRTY_DAYS_SECS: i64 = 30 * 24 * 60 * 60;
 
     fn secs_ago(secs: i64) -> String {
-        let now = chrono::Utc::now();
-        (now - chrono::Duration::seconds(secs)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        let now = rally_time::Timestamp::now_utc();
+        (now - rally_time::Duration::seconds(secs)).utc_seconds()
     }
 
     fn fact(event_id: &str, seq: i64, kind: FactKind, tool: &str) -> Fact {
@@ -28226,7 +28219,7 @@ mod resolved_unverified_tests {
             role: None,
             subject,
             scope: Vec::new(),
-            created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            created_at: rally_time::Timestamp::now_utc().utc_seconds(),
             summary: None,
             evidence: Vec::new(),
             target: None,

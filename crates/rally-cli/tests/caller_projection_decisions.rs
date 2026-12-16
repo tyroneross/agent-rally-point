@@ -13,6 +13,7 @@
 #![cfg(unix)]
 #![allow(clippy::zombie_processes)]
 
+use rally_time::TimestampExt as _;
 #[path = "../../test-support/temp_root.rs"]
 mod temp_root;
 
@@ -199,9 +200,7 @@ impl Room {
 }
 
 fn ago(secs: i64) -> String {
-    (chrono::Utc::now() - chrono::Duration::seconds(secs))
-        .format("%Y-%m-%dT%H:%M:%SZ")
-        .to_string()
+    (rally_time::Timestamp::now_utc() - rally_time::Duration::seconds(secs)).utc_seconds()
 }
 
 fn padding(bytes: usize) -> String {

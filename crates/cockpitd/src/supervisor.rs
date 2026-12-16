@@ -21,7 +21,7 @@ use std::{
 };
 
 use anyhow::{Result, bail};
-use chrono::Utc;
+
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
@@ -383,7 +383,7 @@ impl FakeAdapter {
     }
 
     /// Convenience: 3 message events + Completed.
-    pub fn three_messages(session_id: Uuid, now: chrono::DateTime<Utc>) -> Self {
+    pub fn three_messages(session_id: Uuid, now: rally_time::Timestamp) -> Self {
         let make = |kind: &str, content: &str| {
             AdapterEvent::Event(Event {
                 session_id, // will be overwritten by supervisor
@@ -566,7 +566,7 @@ mod tests {
             kind: "message".into(),
             content: content.into(),
             requires_user_input: false,
-            created_at: Utc::now(),
+            created_at: rally_time::Timestamp::now_utc(),
             metadata: serde_json::json!({}),
         })
     }
@@ -644,7 +644,7 @@ mod tests {
 
         // Create session in store directly.
         let sid = Uuid::new_v4();
-        let now = Utc::now();
+        let now = rally_time::Timestamp::now_utc();
         let session = Session {
             id: sid,
             owner_id: "local".into(),

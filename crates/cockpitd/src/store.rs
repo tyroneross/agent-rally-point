@@ -11,10 +11,11 @@
 //! Sanitization: control chars and NUL bytes are stripped from content / diff
 //! strings before storage (prior-art lesson from terminal-output corruption).
 
+use rally_time::TimestampExt as _;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+
 use rusqlite::{Connection, params};
 use uuid::Uuid;
 
@@ -69,7 +70,7 @@ impl Store {
                     session.repo_path,
                     session.status.to_string(),
                     session.title,
-                    session.created_at.to_rfc3339(),
+                    session.created_at.rfc3339_offset(),
                     session.last_seq as i64,
                 ],
             )
@@ -168,7 +169,7 @@ impl Store {
                     e.kind,
                     clean_content,
                     e.requires_user_input as i64,
-                    e.created_at.to_rfc3339(),
+                    e.created_at.rfc3339_offset(),
                     meta_str,
                 ],
             )
@@ -212,7 +213,7 @@ impl Store {
                 a.event_seq as i64,
                 a.tool,
                 serde_json::to_string(&a.args).unwrap_or_else(|_| "{}".into()),
-                a.created_at.to_rfc3339(),
+                a.created_at.rfc3339_offset(),
                 a.ttl_secs as i64,
                 a.resolution,
             ],
@@ -314,9 +315,8 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
         status: serde_json::from_value(serde_json::Value::String(status_str))
             .unwrap_or(SessionStatus::Unknown),
         title: row.get(5)?,
-        created_at: created_str
-            .parse::<DateTime<Utc>>()
-            .unwrap_or_else(|_| Utc::now()),
+        created_at: rally_time::parse(&created_str)
+            .unwrap_or_else(|_| rally_time::Timestamp::now_utc()),
         last_seq: last_seq as u64,
     })
 }
@@ -335,9 +335,8 @@ fn row_to_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
         kind: row.get(3)?,
         content: row.get(4)?,
         requires_user_input: requires_user_input != 0,
-        created_at: created_str
-            .parse::<DateTime<Utc>>()
-            .unwrap_or_else(|_| Utc::now()),
+        created_at: rally_time::parse(&created_str)
+            .unwrap_or_else(|_| rally_time::Timestamp::now_utc()),
         metadata: serde_json::from_str(&meta_str)
             .unwrap_or(serde_json::Value::Object(Default::default())),
     })
@@ -358,9 +357,8 @@ fn row_to_approval(row: &rusqlite::Row<'_>) -> rusqlite::Result<Approval> {
         tool: row.get(3)?,
         args: serde_json::from_str(&args_str)
             .unwrap_or(serde_json::Value::Object(Default::default())),
-        created_at: created_str
-            .parse::<DateTime<Utc>>()
-            .unwrap_or_else(|_| Utc::now()),
+        created_at: rally_time::parse(&created_str)
+            .unwrap_or_else(|_| rally_time::Timestamp::now_utc()),
         ttl_secs: ttl as u64,
         resolution: row.get(7)?,
     })
@@ -371,7 +369,7 @@ fn row_to_approval(row: &rusqlite::Row<'_>) -> rusqlite::Result<Approval> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+
     use serde_json::json;
     use uuid::Uuid;
 
@@ -383,7 +381,7 @@ mod tests {
             repo_path: "/tmp/repo".into(),
             status: SessionStatus::Active,
             title: Some("test session".into()),
-            created_at: Utc::now(),
+            created_at: rally_time::Timestamp::now_utc(),
             last_seq: 0,
         }
     }
@@ -396,7 +394,7 @@ mod tests {
             kind: kind.into(),
             content: content.into(),
             requires_user_input: false,
-            created_at: Utc::now(),
+            created_at: rally_time::Timestamp::now_utc(),
             metadata: json!({}),
         }
     }
@@ -541,7 +539,7 @@ mod tests {
             event_seq: 1,
             tool: "bash".into(),
             args: json!({ "cmd": "ls" }),
-            created_at: Utc::now(),
+            created_at: rally_time::Timestamp::now_utc(),
             ttl_secs: 60,
             resolution: None,
         };

@@ -22,6 +22,7 @@
 //! failure; no append-failure hook exists in the binary, so the failure is
 //! injected through the filesystem instead.
 
+use rally_time::TimestampExt as _;
 #[path = "../../test-support/temp_root.rs"]
 mod temp_root;
 use temp_root::TempRoot;
@@ -186,11 +187,11 @@ impl TempRoom {
     /// CLI flag backdates a fact, so the fixture edits the canonical segment —
     /// the same surface `store::facts_from_segments` reads.
     fn backdate_ledger(&self, hours: i64) {
-        let stamp = (chrono::Utc::now() - chrono::Duration::hours(hours))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let lease_stamp = (chrono::Utc::now() - chrono::Duration::hours(hours)
-            + chrono::Duration::hours(2))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let stamp =
+            (rally_time::Timestamp::now_utc() - rally_time::Duration::hours(hours)).utc_seconds();
+        let lease_stamp = (rally_time::Timestamp::now_utc() - rally_time::Duration::hours(hours)
+            + rally_time::Duration::hours(2))
+        .utc_seconds();
 
         let mut rewritten = 0usize;
         for entry in fs::read_dir(self.log_dir()).expect("read log dir") {

@@ -21,6 +21,7 @@ use crate::error::{RallyError, Result};
 use crate::new_id;
 use crate::store::{AppendOutcome, Fact, FactKind, RoomStore};
 use crate::{FACT_SCHEMA, now_string};
+use rally_time::TimestampExt as _;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -320,11 +321,11 @@ pub(crate) fn maybe_reap_on_enter(room: &RoomStore, entering_tool: &str) -> Opti
     let _flight = try_auto_reap_flight(room)?;
 
     let marker = room.repo_root().join(".rally").join(AUTO_REAP_MARKER);
-    let now = chrono::Utc::now();
+    let now = rally_time::Timestamp::now_utc();
     if let Ok(text) = std::fs::read_to_string(&marker)
-        && let Ok(last) = chrono::DateTime::parse_from_rfc3339(text.trim())
+        && let Ok(last) = rally_time::parse(text.trim())
     {
-        let age = (now - last.with_timezone(&chrono::Utc)).num_seconds();
+        let age = (now - last).whole_seconds();
         // A FUTURE-dated marker reads as `age < interval` forever, which
         // disables the reaper permanently. Same-UID writes are conceded by the
         // trust model, but a marker that silently switches off a load-bearing
@@ -343,10 +344,7 @@ pub(crate) fn maybe_reap_on_enter(room: &RoomStore, entering_tool: &str) -> Opti
     // Surface a failed marker write (D7-adjacent). Silently dropping it turns
     // the rate limit off entirely — an unwritable `.rally/` means every single
     // `enter` reaps, which is the measured-outage condition, not a slow leak.
-    if let Err(e) = std::fs::write(
-        &marker,
-        now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-    ) {
+    if let Err(e) = std::fs::write(&marker, now.utc_seconds()) {
         eprintln!(
             "rally: auto-reap rate-limit marker not written ({}): {e} — the next enter will reap again",
             marker.display()
@@ -575,7 +573,7 @@ fn run_reap_stale_in_room_with_budget(
     let facts = room.facts()?;
     let observed_sessions = crate::observed_liveness::observe_sessions(room.repo_root(), &facts);
 
-    let now = chrono::Utc::now();
+    let now = rally_time::Timestamp::now_utc();
     let no_lease_max_age_days = (mode == ReapMode::Full)
         .then(crate::claim_authority::no_lease_max_age_days)
         .flatten();
@@ -590,9 +588,7 @@ fn run_reap_stale_in_room_with_budget(
             .evidence
             .iter()
             .find_map(|item| item.strip_prefix("lease_expires_at:"));
-        let lease_boundary = effective_lease
-            .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
-            .map(|time| time.with_timezone(&chrono::Utc));
+        let lease_boundary = effective_lease.and_then(|raw| rally_time::parse(raw).ok());
         let lease_eligible = lease_boundary.is_some_and(|expires| expires <= now);
         let no_lease_age = crate::claim_authority::no_lease_over_age(
             &claim.created_at,
@@ -841,19 +837,16 @@ fn run_reap_stale_in_room_with_budget(
     // None` — which `handoff_closer_matches_target` treats as target-agnostic,
     // the same path legacy completion markers take.
     let handoff_ttl_secs = coord.handoff_expiry_secs;
-    let now = chrono::Utc::now();
+    let now = rally_time::Timestamp::now_utc();
     let mut handoffs_expired: Vec<ReapedHandoff> = Vec::new();
     if handoff_ttl_secs > 0 {
         for handoff in &snapshot.open_handoffs {
-            let Some(created) = chrono::DateTime::parse_from_rfc3339(&handoff.created_at)
-                .ok()
-                .map(|t| t.with_timezone(&chrono::Utc))
-            else {
+            let Some(created) = rally_time::parse(&handoff.created_at).ok() else {
                 // Fail closed: no parseable age means no expiry verdict.
                 preserved += 1;
                 continue;
             };
-            let age_secs = (now - created).num_seconds();
+            let age_secs = (now - created).whole_seconds();
             if age_secs < handoff_ttl_secs {
                 preserved += 1;
                 continue;
@@ -1092,9 +1085,7 @@ mod tests {
 
     /// Build a backdated RFC-3339 timestamp `ago_secs` seconds in the past.
     fn past_ts(ago_secs: i64) -> String {
-        use chrono::{SecondsFormat, Utc};
-        (Utc::now() - chrono::Duration::seconds(ago_secs))
-            .to_rfc3339_opts(SecondsFormat::Secs, true)
+        (rally_time::Timestamp::now_utc() - rally_time::Duration::seconds(ago_secs)).utc_seconds()
     }
 
     /// Append a Presence fact for `tool` with `created_at` set to `ago_secs`
@@ -2023,8 +2014,8 @@ mod tests {
         let room = RoomStore::open_at(root.clone()).unwrap();
         let head = crate::observed_liveness::current_head_sha(&root).expect("fixture HEAD");
         let worktree = fs::canonicalize(&root).unwrap();
-        let future_lease = (chrono::Utc::now() + chrono::Duration::hours(4))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let future_lease =
+            (rally_time::Timestamp::now_utc() + rally_time::Duration::hours(4)).utc_seconds();
 
         let stamped_presence = |tool: &str, session: &str, ago_secs: i64| Fact {
             from_session_id: Some(session.to_string()),
@@ -2201,8 +2192,8 @@ mod tests {
         let room = RoomStore::open_at(root.clone()).unwrap();
         let head = crate::observed_liveness::current_head_sha(&root).expect("fixture HEAD");
         let worktree = fs::canonicalize(&root).unwrap();
-        let future_lease = (chrono::Utc::now() + chrono::Duration::hours(4))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let future_lease =
+            (rally_time::Timestamp::now_utc() + rally_time::Duration::hours(4)).utc_seconds();
 
         room.append_fact_verified(&Fact {
             from_session_id: Some("session-quiet".to_string()),
@@ -2329,8 +2320,8 @@ mod tests {
         let room = RoomStore::open_at(root.clone()).unwrap();
         let head = crate::observed_liveness::current_head_sha(&root).expect("fixture HEAD");
         let worktree = fs::canonicalize(&root).unwrap();
-        let expired_lease = (chrono::Utc::now() - chrono::Duration::hours(1))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let expired_lease =
+            (rally_time::Timestamp::now_utc() - rally_time::Duration::hours(1)).utc_seconds();
 
         room.append_fact_verified(&Fact {
             from_session_id: Some("session-quiet".to_string()),
@@ -3264,11 +3255,7 @@ mod tests {
             crate::observed_liveness::observe_sessions(&root, &facts).for_claim_since(
                 claim.tool.as_deref(),
                 claim.from_session_id.as_deref(),
-                Some(
-                    chrono::DateTime::parse_from_rfc3339(&past_ts(3600))
-                        .unwrap()
-                        .with_timezone(&chrono::Utc)
-                )
+                Some(rally_time::parse(&past_ts(3600)).unwrap())
             ),
             crate::observed_liveness::ObservedLiveness::Live
         );
@@ -3457,9 +3444,7 @@ mod tests {
 
     #[test]
     fn reap_no_lease_over_age_future_creation_is_ineligible() {
-        let now = chrono::DateTime::parse_from_rfc3339("2026-10-03T00:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let now = rally_time::parse("2026-10-03T00:00:00Z").unwrap();
         assert_eq!(
             crate::claim_authority::no_lease_over_age("2026-10-04T00:00:00Z", None, now, Some(14)),
             None
@@ -3468,9 +3453,7 @@ mod tests {
 
     #[test]
     fn reap_no_lease_over_age_offset_uses_utc() {
-        let now = chrono::DateTime::parse_from_rfc3339("2026-10-03T00:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let now = rally_time::parse("2026-10-03T00:00:00Z").unwrap();
         // At +02:00, this is 14 days and one hour old in UTC.
         assert_eq!(
             crate::claim_authority::no_lease_over_age(
@@ -3717,9 +3700,7 @@ mod tests {
             &past_lease,
         );
         let renewed_until = {
-            use chrono::{SecondsFormat, Utc};
-            (Utc::now() + chrono::Duration::seconds(3600))
-                .to_rfc3339_opts(SecondsFormat::Secs, true)
+            (rally_time::Timestamp::now_utc() + rally_time::Duration::seconds(3600)).utc_seconds()
         };
         room.renew_claim_lease(
             &claim.event_id,
@@ -3765,9 +3746,7 @@ mod tests {
 
         // Claim has a future lease (1 hour from now).
         let future_lease = {
-            use chrono::{SecondsFormat, Utc};
-            (Utc::now() + chrono::Duration::seconds(3600))
-                .to_rfc3339_opts(SecondsFormat::Secs, true)
+            (rally_time::Timestamp::now_utc() + rally_time::Duration::seconds(3600)).utc_seconds()
         };
         let claim =
             append_claim_with_lease(&room, "claim-future-lease", "live-owner", &future_lease);

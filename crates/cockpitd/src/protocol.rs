@@ -12,7 +12,7 @@
 //! - `agent_type` is a plain `String` (see model.rs).
 //! - `Event.kind` and `SessionStatus` tolerate unknowns (see model.rs).
 //!
-//! Note on JsonSchema: `Uuid` and `DateTime<Utc>` don't implement `JsonSchema`
+//! Note on JsonSchema: `Uuid` and `rally_time::Timestamp` don't implement `JsonSchema`
 //! with the workspace dependency versions, so we hand-craft the schema in
 //! `protocol_schema()` rather than using `#[derive(JsonSchema)]` on the full
 //! frame types. The schema function still returns a valid, non-null JSON Schema
@@ -142,7 +142,7 @@ pub enum ServerEvent {
 /// `"server_event"` each containing a JSON Schema 2020-12 object that
 /// describes the valid frame shapes for that direction.
 ///
-/// Note: `Uuid` and `DateTime<Utc>` don't implement `schemars::JsonSchema`
+/// Note: `Uuid` and `rally_time::Timestamp` don't implement `schemars::JsonSchema`
 /// with the workspace-pinned crate versions, so this schema is hand-authored
 /// rather than derived. It faithfully mirrors COCKPIT-WIRE.md §Frame shape.
 pub fn protocol_schema() -> serde_json::Value {
@@ -384,7 +384,8 @@ pub fn protocol_schema() -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use rally_time::TimestampExt as _;
+
     use serde_json::json;
     use uuid::Uuid;
 
@@ -611,7 +612,7 @@ mod tests {
             "kind": "future_kind",
             "content": "payload",
             "requires_user_input": false,
-            "created_at": Utc::now().to_rfc3339(),
+            "created_at": rally_time::Timestamp::now_utc().rfc3339_offset(),
             "metadata": {}
         });
         let evt: Event = serde_json::from_value(raw).unwrap();
@@ -628,7 +629,7 @@ mod tests {
             "repo_path": "/tmp/repo",
             "status": "active",
             "title": null,
-            "created_at": Utc::now().to_rfc3339(),
+            "created_at": rally_time::Timestamp::now_utc().rfc3339_offset(),
             "last_seq": 0_u64,
         });
         let session: Session = serde_json::from_value(raw).unwrap();

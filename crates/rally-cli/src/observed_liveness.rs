@@ -9,7 +9,6 @@
 //! self-authored heartbeat; missing, unreadable, or cross-repository evidence
 //! remains Unknown and cannot authorize automatic removal.
 
-use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -83,7 +82,7 @@ struct ObservationStamp {
     worktree_path: PathBuf,
     recorded_head: Option<String>,
     observer_pid: Option<i32>,
-    reported_at: DateTime<Utc>,
+    reported_at: rally_time::Timestamp,
     seq: i64,
 }
 
@@ -93,7 +92,7 @@ struct ObservationStamp {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ObservationIndex {
     by_session: BTreeMap<(String, String), ObservedLiveness>,
-    by_session_reported_at: BTreeMap<(String, String), DateTime<Utc>>,
+    by_session_reported_at: BTreeMap<(String, String), rally_time::Timestamp>,
     by_tool: BTreeMap<String, ObservedLiveness>,
 }
 
@@ -127,7 +126,7 @@ impl ObservationIndex {
         &self,
         tool: Option<&str>,
         from_session_id: Option<&str>,
-        not_before: Option<DateTime<Utc>>,
+        not_before: Option<rally_time::Timestamp>,
     ) -> ObservedLiveness {
         let verdict = self.for_claim(tool, from_session_id);
         let (Some(tool), Some(session_id), Some(not_before)) = (tool, from_session_id, not_before)
@@ -152,7 +151,7 @@ struct WorktreeProbe {
     readable: bool,
     head: Option<String>,
     dirty_count: Option<usize>,
-    newest_worktree_mtime: Option<DateTime<Utc>>,
+    newest_worktree_mtime: Option<rally_time::Timestamp>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -237,9 +236,7 @@ fn stamp_from_fact(fact: &Fact) -> Option<ObservationStamp> {
     let observer_pid = evidence_value(fact, OBSERVER_PID_PREFIX)
         .and_then(|raw| raw.parse::<i32>().ok())
         .filter(|pid| *pid > 1);
-    let reported_at = DateTime::parse_from_rfc3339(&fact.created_at)
-        .ok()?
-        .with_timezone(&Utc);
+    let reported_at = rally_time::parse(&fact.created_at).ok()?;
     let session_key = fact
         .from_session_id
         .clone()
@@ -293,7 +290,7 @@ fn dirty_count(worktree: &Path) -> Option<usize> {
     })
 }
 
-fn newest_worktree_mtime(worktree: &Path) -> Option<Option<DateTime<Utc>>> {
+fn newest_worktree_mtime(worktree: &Path) -> Option<Option<rally_time::Timestamp>> {
     // `--cached --others --exclude-standard` covers tracked AND untracked
     // (non-ignored) files: an agent authoring only brand-new files for hours
     // must still read as filesystem activity, or the takeover-bar branch in
@@ -326,8 +323,8 @@ fn newest_worktree_mtime(worktree: &Path) -> Option<Option<DateTime<Utc>>> {
     Some(newest.map(system_time_to_utc))
 }
 
-fn system_time_to_utc(time: SystemTime) -> DateTime<Utc> {
-    DateTime::<Utc>::from(time)
+fn system_time_to_utc(time: SystemTime) -> rally_time::Timestamp {
+    rally_time::Timestamp::from(time)
 }
 
 fn probe_worktree(worktree: &Path, expected_common_dir: &Path) -> WorktreeProbe {
@@ -360,8 +357,8 @@ fn process_alive(pid: i32) -> Option<bool> {
 fn grade_observation(
     stamp: &ObservationStamp,
     sample: &ProbeSample,
-    now: DateTime<Utc>,
-    last_authored_at: Option<DateTime<Utc>>,
+    now: rally_time::Timestamp,
+    last_authored_at: Option<rally_time::Timestamp>,
 ) -> ObservedLiveness {
     if sample.pid_alive == Some(true) {
         return ObservedLiveness::Live;
@@ -429,8 +426,7 @@ fn grade_observation(
     });
     if stamp.observer_pid.is_none()
         && head_provably_unmoved
-        && now.signed_duration_since(silence_anchor).num_seconds()
-            > crate::store::TAKEOVER_STALE_SECS
+        && (now - silence_anchor).whole_seconds() > crate::store::TAKEOVER_STALE_SECS
     {
         return ObservedLiveness::StaleUnobserved;
     }
@@ -480,14 +476,15 @@ pub(crate) fn observe_sessions(room_repo_root: &Path, facts: &[Fact]) -> Observa
         }
     }
 
-    let now = Utc::now();
+    let now = rally_time::Timestamp::now_utc();
     // Newest authored non-system fact per exact session and per tool: the
     // silence clock for the takeover-bar branch in `grade_observation`.
     // Presence stamps alone cannot serve — they are write-once per session
     // outside the shipped hook, so any ledger write (claim renewal, artifact,
     // status) must reset the clock, matching `takeover_eligible_owners`.
-    let mut authored_by_session: BTreeMap<(String, String), DateTime<Utc>> = BTreeMap::new();
-    let mut authored_by_tool: BTreeMap<String, DateTime<Utc>> = BTreeMap::new();
+    let mut authored_by_session: BTreeMap<(String, String), rally_time::Timestamp> =
+        BTreeMap::new();
+    let mut authored_by_tool: BTreeMap<String, rally_time::Timestamp> = BTreeMap::new();
     for fact in facts {
         if crate::store::is_system_authored(fact) {
             continue;
@@ -495,10 +492,9 @@ pub(crate) fn observe_sessions(room_repo_root: &Path, facts: &[Fact]) -> Observa
         let Some(tool) = fact.tool.clone() else {
             continue;
         };
-        let Ok(at) = DateTime::parse_from_rfc3339(&fact.created_at) else {
+        let Ok(at) = rally_time::parse(&fact.created_at) else {
             continue;
         };
-        let at = at.with_timezone(&Utc);
         authored_by_tool
             .entry(tool.clone())
             .and_modify(|existing| *existing = (*existing).max(at))
@@ -561,6 +557,7 @@ pub(crate) fn observe_sessions(room_repo_root: &Path, facts: &[Fact]) -> Observa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rally_time::TimestampExt as _;
 
     fn unique_root(label: &str) -> crate::test_temp_root::TempRoot {
         crate::test_temp_root::TempRoot::new(&format!("rally-observed-{label}"))
@@ -573,7 +570,7 @@ mod tests {
             worktree_path: PathBuf::from("/tmp/worktree"),
             recorded_head: Some("a".repeat(40)),
             observer_pid: Some(42),
-            reported_at: Utc::now(),
+            reported_at: rally_time::Timestamp::now_utc(),
             seq: 1,
         }
     }
@@ -595,7 +592,7 @@ mod tests {
         let stamp = stamp();
         let sample = readable_probe(stamp.recorded_head.as_deref().unwrap(), Some(false));
         assert_eq!(
-            grade_observation(&stamp, &sample, Utc::now(), None),
+            grade_observation(&stamp, &sample, rally_time::Timestamp::now_utc(), None),
             ObservedLiveness::Stale
         );
     }
@@ -610,7 +607,7 @@ mod tests {
                     pid_alive: Some(false),
                     ..Default::default()
                 },
-                Utc::now(),
+                rally_time::Timestamp::now_utc(),
                 None,
             ),
             ObservedLiveness::Unknown
@@ -619,7 +616,7 @@ mod tests {
             grade_observation(
                 &stamp,
                 &readable_probe(&"b".repeat(40), Some(false)),
-                Utc::now(),
+                rally_time::Timestamp::now_utc(),
                 None,
             ),
             ObservedLiveness::Unknown
@@ -640,9 +637,9 @@ mod tests {
     fn unobserved_session_past_takeover_bar_fails_closed() {
         let mut stamp = stamp();
         stamp.observer_pid = None;
-        stamp.reported_at = Utc::now() - chrono::Duration::hours(3);
+        stamp.reported_at = rally_time::Timestamp::now_utc() - rally_time::Duration::hours(3);
         let sample = readable_probe(stamp.recorded_head.as_deref().unwrap(), None);
-        let verdict = grade_observation(&stamp, &sample, Utc::now(), None);
+        let verdict = grade_observation(&stamp, &sample, rally_time::Timestamp::now_utc(), None);
         assert_eq!(
             verdict,
             ObservedLiveness::StaleUnobserved,
@@ -662,10 +659,10 @@ mod tests {
     fn unobserved_session_within_takeover_bar_stays_unknown() {
         let mut stamp = stamp();
         stamp.observer_pid = None;
-        stamp.reported_at = Utc::now() - chrono::Duration::minutes(30);
+        stamp.reported_at = rally_time::Timestamp::now_utc() - rally_time::Duration::minutes(30);
         let sample = readable_probe(stamp.recorded_head.as_deref().unwrap(), None);
         assert_eq!(
-            grade_observation(&stamp, &sample, Utc::now(), None),
+            grade_observation(&stamp, &sample, rally_time::Timestamp::now_utc(), None),
             ObservedLiveness::Unknown
         );
     }
@@ -680,14 +677,14 @@ mod tests {
     fn unobserved_session_with_fresh_authored_fact_stays_unknown() {
         let mut stamp = stamp();
         stamp.observer_pid = None;
-        stamp.reported_at = Utc::now() - chrono::Duration::hours(3);
+        stamp.reported_at = rally_time::Timestamp::now_utc() - rally_time::Duration::hours(3);
         let sample = readable_probe(stamp.recorded_head.as_deref().unwrap(), None);
         assert_eq!(
             grade_observation(
                 &stamp,
                 &sample,
-                Utc::now(),
-                Some(Utc::now() - chrono::Duration::minutes(10)),
+                rally_time::Timestamp::now_utc(),
+                Some(rally_time::Timestamp::now_utc() - rally_time::Duration::minutes(10)),
             ),
             ObservedLiveness::Unknown,
             "a fresh authored fact must reset the silence clock"
@@ -697,8 +694,8 @@ mod tests {
             grade_observation(
                 &stamp,
                 &sample,
-                Utc::now(),
-                Some(Utc::now() - chrono::Duration::hours(3)),
+                rally_time::Timestamp::now_utc(),
+                Some(rally_time::Timestamp::now_utc() - rally_time::Duration::hours(3)),
             ),
             ObservedLiveness::StaleUnobserved
         );
@@ -717,7 +714,7 @@ mod tests {
     fn unreadable_worktree_stays_unknown_even_with_an_unmoved_head() {
         let mut stamp = stamp();
         stamp.observer_pid = None;
-        stamp.reported_at = Utc::now() - chrono::Duration::hours(3);
+        stamp.reported_at = rally_time::Timestamp::now_utc() - rally_time::Duration::hours(3);
         let sample = ProbeSample {
             worktree: WorktreeProbe {
                 readable: false,
@@ -728,7 +725,7 @@ mod tests {
             pid_alive: None,
         };
         assert_eq!(
-            grade_observation(&stamp, &sample, Utc::now(), None),
+            grade_observation(&stamp, &sample, rally_time::Timestamp::now_utc(), None),
             ObservedLiveness::Unknown,
             "absent filesystem evidence is not evidence of absence"
         );
@@ -737,11 +734,11 @@ mod tests {
     #[test]
     fn probe_failure_with_stamped_observer_pid_stays_unknown() {
         let mut stamp = stamp();
-        stamp.reported_at = Utc::now() - chrono::Duration::hours(3);
+        stamp.reported_at = rally_time::Timestamp::now_utc() - rally_time::Duration::hours(3);
         assert!(stamp.observer_pid.is_some());
         let sample = readable_probe(stamp.recorded_head.as_deref().unwrap(), None);
         assert_eq!(
-            grade_observation(&stamp, &sample, Utc::now(), None),
+            grade_observation(&stamp, &sample, rally_time::Timestamp::now_utc(), None),
             ObservedLiveness::Unknown
         );
     }
@@ -753,10 +750,10 @@ mod tests {
         let mut stamp = stamp();
         stamp.observer_pid = None;
         stamp.recorded_head = None;
-        stamp.reported_at = Utc::now() - chrono::Duration::hours(3);
+        stamp.reported_at = rally_time::Timestamp::now_utc() - rally_time::Duration::hours(3);
         let sample = readable_probe(&"a".repeat(40), None);
         assert_eq!(
-            grade_observation(&stamp, &sample, Utc::now(), None),
+            grade_observation(&stamp, &sample, rally_time::Timestamp::now_utc(), None),
             ObservedLiveness::Unknown
         );
     }
@@ -814,7 +811,7 @@ mod tests {
     #[test]
     fn live_pid_observation_before_lease_expiry_is_not_fresh_renewal_evidence() {
         let key = ("agent".to_string(), "owner-session".to_string());
-        let reported_at = Utc::now() - chrono::Duration::hours(3);
+        let reported_at = rally_time::Timestamp::now_utc() - rally_time::Duration::hours(3);
         let index = ObservationIndex {
             by_session: BTreeMap::from([(key.clone(), ObservedLiveness::Live)]),
             by_session_reported_at: BTreeMap::from([(key, reported_at)]),
@@ -824,7 +821,7 @@ mod tests {
             index.for_claim_since(
                 Some("agent"),
                 Some("owner-session"),
-                Some(reported_at + chrono::Duration::hours(1)),
+                Some(reported_at + rally_time::Duration::hours(1)),
             ),
             ObservedLiveness::Unknown
         );
@@ -878,8 +875,8 @@ mod tests {
             role: None,
             subject: "fixture".to_string(),
             scope: Vec::new(),
-            created_at: (Utc::now() - chrono::Duration::hours(ago_hours))
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            created_at: (rally_time::Timestamp::now_utc() - rally_time::Duration::hours(ago_hours))
+                .utc_seconds(),
             summary: None,
             evidence: Vec::new(),
             target: None,
@@ -947,20 +944,20 @@ mod tests {
         assert!(probe.readable);
         let fresh = probe.newest_worktree_mtime.expect("mtime must be observed");
         assert!(
-            Utc::now().signed_duration_since(fresh).num_seconds() < 120,
+            (rally_time::Timestamp::now_utc() - fresh).whole_seconds() < 120,
             "the untracked scratch file must set the newest mtime; got {fresh}"
         );
 
         let mut stamp = stamp();
         stamp.observer_pid = None;
-        stamp.reported_at = Utc::now() - chrono::Duration::hours(3);
+        stamp.reported_at = rally_time::Timestamp::now_utc() - rally_time::Duration::hours(3);
         stamp.recorded_head = current_head_sha(&root);
         let sample = ProbeSample {
             worktree: probe,
             pid_alive: None,
         };
         assert_eq!(
-            grade_observation(&stamp, &sample, Utc::now(), None),
+            grade_observation(&stamp, &sample, rally_time::Timestamp::now_utc(), None),
             ObservedLiveness::Live,
             "untracked-file activity newer than the stamp must protect the session"
         );

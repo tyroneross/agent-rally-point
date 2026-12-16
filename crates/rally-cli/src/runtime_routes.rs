@@ -313,7 +313,7 @@ fn run_probe(args: &RoutesArgs, room: &RoomStore, views: &[SessionView]) -> Resu
         endpoint: endpoint(view),
         lead_epoch: snapshot.lead_epoch,
         role: role.clone(),
-        expires_at: chrono::Utc::now().timestamp() + 300,
+        expires_at: rally_time::Timestamp::now_utc().unix_timestamp() + 300,
     };
     let epoch = format!(
         "lead-epoch:{}",
@@ -414,7 +414,7 @@ pub(crate) fn command(args: RoutesArgs) -> Result<Output> {
     let snapshot = room.snapshot()?;
     let facts = room.facts()?;
     let withdrawn = crate::retraction::retracted_ids(&facts);
-    let now = chrono::Utc::now().timestamp();
+    let now = rally_time::Timestamp::now_utc().unix_timestamp();
     let mut routes = vec![];
     // Put the explicitly tested target in the bounded projection.
     views.sort_by_key(|v| args.probe.as_deref() != Some(v.session.tool.as_str()));

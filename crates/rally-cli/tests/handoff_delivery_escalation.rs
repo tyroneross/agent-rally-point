@@ -10,6 +10,7 @@
 //! record first, inject when the target is a live managed pane, and turn
 //! silence past the deadline into a `risk` fact the sender sees in `next`.
 
+use rally_time::TimestampExt as _;
 mod support;
 
 use serde_json::Value;
@@ -242,7 +243,7 @@ fn unanswered_handoff_escalates_once_and_receiver_ack_clears_it() {
 #[test]
 fn inbox_json_reports_ack_by_deadline_for_a_handoff_sent_with_ack_within() {
     let sandbox = ChannelSandbox::spawn();
-    let before_ms = chrono::Utc::now().timestamp_millis();
+    let before_ms = rally_time::Timestamp::now_utc().timestamp_millis();
     let said = handoff(&sandbox, "codex:07", &["--ack-within", "90s"]);
     let handoff_id = said["data"]["say"]["fact"]["event_id"]
         .as_str()
@@ -260,7 +261,7 @@ fn inbox_json_reports_ack_by_deadline_for_a_handoff_sent_with_ack_within() {
 
     let ack_by = item["ack_by"].as_str().expect("ack_by string");
     assert!(
-        chrono::DateTime::parse_from_rfc3339(ack_by).is_ok(),
+        rally_time::parse(ack_by).is_ok(),
         "ack_by must be RFC 3339: {ack_by}"
     );
     let ack_by_ms = item["ack_by_ms"].as_u64().expect("ack_by_ms integer") as i64;

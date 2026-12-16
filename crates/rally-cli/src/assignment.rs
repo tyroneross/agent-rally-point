@@ -4,7 +4,7 @@
 //! Read-only lifecycle derived from the original handoff and counted responses.
 //! A missing response is never permission to perform the effect a second time.
 use crate::store::{Fact, ReplyState};
-use chrono::{DateTime, Utc};
+
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -25,8 +25,8 @@ pub(crate) struct Assignment {
     progress_late: Option<bool>,
 }
 
-fn timestamp(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s).ok().map(|t| t.to_utc())
+fn timestamp(s: &str) -> Option<rally_time::Timestamp> {
+    rally_time::parse(s).ok()
 }
 
 pub(crate) fn project(
@@ -35,7 +35,7 @@ pub(crate) fn project(
     by_id: &std::collections::BTreeMap<&str, &Fact>,
     result: Option<&Fact>,
     progress_secs: Option<i64>,
-    now: DateTime<Utc>,
+    now: rally_time::Timestamp,
 ) -> Option<Assignment> {
     if reply.kind != "handoff" || reply.receiver_answered.is_none() {
         return None;
@@ -117,11 +117,11 @@ pub(crate) fn project(
     if !skew {
         out.ack_late = deadline.map(|(_, due)| first.map_or(end >= due, |at| at > due));
         if matches!(reply.state.as_str(), "pending" | "acked" | "accepted") {
-            out.silence_secs = last.or(previous).map(|t| (now - t).num_seconds());
+            out.silence_secs = last.or(previous).map(|t| (now - t).whole_seconds());
         }
         out.progress_late = last.zip(progress_secs).map(|(at, limit)| {
             let wait = end - at;
-            let bound = chrono::Duration::seconds(limit);
+            let bound = rally_time::Duration::seconds(limit);
             if terminal.is_some() {
                 wait > bound
             } else {

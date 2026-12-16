@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Explicit, permissioned runtime setup. Discovery never installs or starts services.
 use bpaf::{Parser, construct, long};
+use rally_time::TimestampExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -597,7 +598,7 @@ pub(crate) fn command(args: SetupArgs) -> Result<Output> {
     let receipt = state_dir()?.join(format!("{}.json", p.plan_id));
     private_write(
         &receipt,
-        &json!({"plan":p,"state":"starting","approved":true,"started_at":chrono::Utc::now().to_rfc3339()}),
+        &json!({"plan":p,"state":"starting","approved":true,"started_at":rally_time::Timestamp::now_utc().rfc3339_offset()}),
     )?;
     let result = (|| {
         if current.component == "coordinator" {
@@ -651,7 +652,7 @@ pub(crate) fn command(args: SetupArgs) -> Result<Output> {
     };
     private_write(
         &receipt,
-        &json!({"plan":p,"state":state,"result":detail,"finished_at":chrono::Utc::now().to_rfc3339()}),
+        &json!({"plan":p,"state":state,"result":detail,"finished_at":rally_time::Timestamp::now_utc().rfc3339_offset()}),
     )?;
     render(&args, &p, state, detail, code)
 }
