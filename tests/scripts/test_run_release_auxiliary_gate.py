@@ -48,6 +48,16 @@ if binary != os.environ["AUX_BUILT_BINARY"]:
 """,
             encoding="utf-8",
         )
+        (self.root / "scripts/check-public-workflows.py").write_text(
+            """import os
+import sys
+
+assert sys.argv[1:] == ["--bin", os.environ["AUX_BUILT_BINARY"]]
+with open(os.environ["AUX_LOG"], "a", encoding="utf-8") as log:
+    print("public-workflows", file=log)
+""",
+            encoding="utf-8",
+        )
         (self.root / "dynamic-workflows").mkdir()
         (self.root / "dynamic-workflows/package.json").write_text("{}\n", encoding="utf-8")
         self.write_npm_output(tests=3, skipped=0)
@@ -157,6 +167,7 @@ exit "${AUX_SCALE_EXIT:-0}"
             [
                 "cargo:build --release -p rally-cli --bin rally --message-format=json-render-diagnostics",
                 f"conformance:{self.built_binary}",
+                "public-workflows",
                 "npm:--prefix dynamic-workflows test",
                 f"npm-binary:{self.built_binary}",
                 "scale:--mode both --scales 2,4,6 --max-wall-s 20",

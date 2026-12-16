@@ -47,7 +47,7 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # F4/F5 crypto
-dryoc = "0.8"
+dryoc = "2.0.1"
 rand = "0.8"
 
 [patch.crates-io]

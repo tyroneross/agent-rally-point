@@ -21,6 +21,10 @@ All notable changes to Agent Rally Point are documented here.
 - Hook claims stay tied to the originating host session. Decision records recognize Rally-launched agents.
 - The new Rust terminal adapter library lets hosts refuse input while a person is typing. Individual hosts must implement the adapter.
 
+### Dependency updates
+
+- Upgrade dryoc, curve25519-dalek, serde_json and url to address seven RustSec findings.
+
 ### Check an installation
 
 - Preview room setup with `rally init --dry-run` and compare build IDs with `rally version --json` before pairing machines.

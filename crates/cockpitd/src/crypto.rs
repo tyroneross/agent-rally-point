@@ -33,7 +33,7 @@ use dryoc::{
         CRYPTO_SECRETBOX_KEYBYTES, CRYPTO_SECRETBOX_MACBYTES, CRYPTO_SECRETBOX_NONCEBYTES,
         CRYPTO_SIGN_BYTES, CRYPTO_SIGN_PUBLICKEYBYTES,
     },
-    dryocbox::{DryocBox, KeyPair as BoxKeyPair, PublicKey as BoxPublicKey},
+    dryocbox::{DryocBox, PublicKey as BoxPublicKey, StackKeyPair as BoxKeyPair},
     rng::copy_randombytes,
     types::StackByteArray,
 };
@@ -221,7 +221,7 @@ pub fn unwrap_key(wrapped: &WrappedKey, recipient: &RecipientKeypair) -> Result<
     let boxed = DryocBox::from_sealed_bytes(&wrapped.bytes)
         .map_err(|e| anyhow!("invalid sealed box bytes: {e}"))?;
     let plaintext = boxed
-        .unseal_to_vec(&recipient.inner)
+        .open_to_vec(&recipient.inner)
         .map_err(|e| anyhow!("key unwrap failed: {e}"))?;
     if plaintext.len() != DATA_KEY_BYTES {
         return Err(anyhow!(

@@ -11,6 +11,7 @@ All commands below belong to the open-source build. A private engine, paid provi
 | Identity and participation | whoami enter ack hooks hook | crates/rally-cli/src/hooks_config.rs | crates/rally-cli/tests/init_consumer_repo.rs | Settings explain their source. Explicit user off wins. |
 | Work ownership | check claims claims-refresh owners self-exit-check | crates/rally-cli/src/claim_authority.rs | crates/rally-cli/tests/claim_lifecycle_authority.rs | An active exclusive claim prevents a conflicting strict write. |
 | Messaging | say inbox replies retract | crates/rally-cli/src/lib.rs | crates/rally-cli/tests/inbox_multi_tool.rs | Reading a handoff does not acknowledge it. |
+| Automatic handoffs | delivery | crates/rally-cli/src/delivery_local.rs | tests/scripts/test_delivery_local.sh | The worker delivers addressed work to an eligible managed session. |
 | Coordination | room next status watch recent lead mission board backlog decisions artifacts risks dag wake-due | crates/rally-cli/src/lib.rs | crates/rally-cli/tests/cli_guardrails.rs | Local room state and projections remain accessible. |
 | History and diagnostics | retrospective rotate migrate-legacy check-ci | crates/rally-cli/src/store.rs | crates/rally-cli/src/lib.rs | Preserve the ledger and distinguish errors from empty results. |
 | Setup and routing | setup routes route-findings | crates/rally-cli/src/runtime_setup.rs | crates/rally-cli/tests/runtime_setup.rs | A discovery probe does not grant permission to install. |

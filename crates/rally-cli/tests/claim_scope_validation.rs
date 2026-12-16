@@ -31,25 +31,20 @@
 
 use serde_json::Value;
 use std::fs;
-use std::path::PathBuf;
+#[path = "../../test-support/temp_root.rs"]
+mod temp_root;
 use std::process::{Command, Output};
-use std::time::{SystemTime, UNIX_EPOCH};
+use temp_root::TempRoot;
 
 struct Workspace {
-    cwd: PathBuf,
-    home: PathBuf,
+    cwd: TempRoot,
+    home: TempRoot,
 }
 
 impl Workspace {
     fn new(name: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let cwd = std::env::temp_dir().join(format!("csv-{name}-{nanos}-cwd"));
-        let home = std::env::temp_dir().join(format!("csv-{name}-{nanos}-home"));
-        fs::create_dir_all(&cwd).unwrap();
-        fs::create_dir_all(&home).unwrap();
+        let cwd = TempRoot::new(&format!("csv-{name}-cwd"));
+        let home = TempRoot::new(&format!("csv-{name}-home"));
         fs::create_dir_all(cwd.join(".git")).unwrap();
         Self { cwd, home }
     }
@@ -57,7 +52,7 @@ impl Workspace {
     fn run(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_rally"))
             .current_dir(&self.cwd)
-            .env("HOME", &self.home)
+            .env("HOME", self.home.path())
             .env("RALLY_HOOKS", "off")
             .args(args)
             .output()
@@ -88,11 +83,6 @@ impl Workspace {
     fn max_seq(&self) -> u64 {
         let room = self.json(&["room", "--json"]);
         room["data"]["room"]["max_seq"].as_u64().unwrap_or(0)
-    }
-
-    fn cleanup(&self) {
-        fs::remove_dir_all(&self.cwd).ok();
-        fs::remove_dir_all(&self.home).ok();
     }
 }
 
@@ -145,7 +135,6 @@ fn claim_with_unknown_scope_type_is_refused() {
          presence fact, which would make the room report an agent that never \
          successfully entered"
     );
-    ws.cleanup();
 }
 
 /// The likelier field typo is a near-miss on a real type, not obvious garbage.
@@ -165,7 +154,6 @@ fn claim_with_near_miss_scope_type_is_refused() {
         "--json",
     ]);
     assert_refused(&out, &["files:src/lib.rs"]);
-    ws.cleanup();
 }
 
 /// A bare path passed to `--scope` (no `file:` prefix) is the most common
@@ -185,7 +173,6 @@ fn claim_with_bare_path_as_scope_is_refused() {
         "--json",
     ]);
     assert_refused(&out, &["crates/rally-cli/src/lib.rs", "--path"]);
-    ws.cleanup();
 }
 
 /// A typo'd second scope must not ride in on a valid first one: the caller
@@ -207,7 +194,6 @@ fn claim_mixing_a_valid_scope_with_junk_is_refused() {
         "--json",
     ]);
     assert_refused(&out, &["garbage-scope"]);
-    ws.cleanup();
 }
 
 // ---------------------------------------------------------------------------
@@ -221,7 +207,6 @@ fn claim_with_no_scope_is_refused() {
     let out = ws.run(&["say", "claim", "--tool", "a:1", "--subject", "s", "--json"]);
     assert_refused(&out, &["no resource scope", "--path"]);
     assert_eq!(ws.max_seq(), before, "a refused claim must write nothing");
-    ws.cleanup();
 }
 
 /// Lineage markers record provenance, not ownership. A claim carrying only
@@ -243,7 +228,6 @@ fn claim_with_only_lineage_markers_is_refused() {
         "--json",
     ]);
     assert_refused(&out, &["no resource scope"]);
-    ws.cleanup();
 }
 
 // ---------------------------------------------------------------------------
@@ -270,7 +254,6 @@ fn path_scoped_claim_still_commits() {
         scope.iter().any(|s| s == "file:src/lib.rs"),
         "claim must carry the normalized file scope; got: {scope:?}"
     );
-    ws.cleanup();
 }
 
 /// Every resource type the README documents must survive the gate, or the gate
@@ -309,7 +292,6 @@ fn every_documented_resource_type_is_claimable() {
             String::from_utf8_lossy(&out.stderr),
         );
     }
-    ws.cleanup();
 }
 
 /// A path-scoped claim stamped with the run/step it belongs to is the normal
@@ -333,7 +315,6 @@ fn lineage_markers_ride_along_with_a_real_resource() {
         "--json",
     ]);
     assert_eq!(body["ok"], Value::Bool(true), "got: {body}");
-    ws.cleanup();
 }
 
 /// The charter keeps prose kinds free: they describe rather than reserve, so
@@ -360,5 +341,4 @@ fn prose_kinds_keep_free_form_scopes() {
             String::from_utf8_lossy(&out.stderr),
         );
     }
-    ws.cleanup();
 }
