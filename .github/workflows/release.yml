@@ -202,13 +202,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # macOS arm64 (Apple Silicon) — macos-14 runner is arm64 native
+          # macOS arm64 (Apple Silicon) — macos-15 runner is arm64 native
           - triple: aarch64-apple-darwin
-            runner: macos-14
+            runner: macos-15
             target: aarch64-apple-darwin
             cross: false
 
-          # macOS x86_64 (Intel) — cross-compiled on the arm64 macos-14 runner.
+          # macOS x86_64 (Intel) — cross-compiled on the arm64 macos-15 runner.
           # GitHub is retiring the native Intel `macos-13` runner; it starves in
           # the queue (a v0.1.4 run waited ~5h and never got one). Rust + the
           # universal Xcode toolchain on Apple Silicon emit a valid x86_64 Mach-O
@@ -216,7 +216,7 @@ jobs:
           # needed. `cross: false` — this is a native Rust cross-target, not the
           # `cross` crate (which is Linux-container based).
           - triple: x86_64-apple-darwin
-            runner: macos-14
+            runner: macos-15
             target: x86_64-apple-darwin
             cross: false
 
@@ -241,7 +241,7 @@ jobs:
           # Build the SOURCE of the named tag (manual dispatch) so a re-published
           # release matches its tag, not whatever main HEAD happens to be. The
           # workflow DEFINITION still comes from the dispatch ref (main), so CI
-          # fixes like the macos-14 Intel cross-compile apply to old tags too.
+          # fixes like the macos-15 Intel cross-compile apply to old tags too.
           ref: ${{ needs.resolve.outputs.sha }}
           persist-credentials: false
 
@@ -251,7 +251,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       # Belt-and-suspenders: the toolchain action's `targets:` did not reliably
-      # install the non-native std on the macos-14 (arm64) image, so the Intel
+      # install the non-native std on the macos-15 (arm64) image, so the Intel
       # cross-target build failed with E0463 "can't find crate for core". Add the
       # target explicitly with the same rustup that `cargo build` uses. No-op when
       # the target is already present (native builds).
