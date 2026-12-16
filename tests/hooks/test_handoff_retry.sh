@@ -3,7 +3,7 @@
 # Exercise the host retry with real facts and a tmux stub. Never contact a pane.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
-export RALLY_BIN="${RALLY_BIN:-$(command -v rally)}"
+. "$root/tests/hooks/fixture-rally.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 unset RALLY_ROOT RALLY_HOME RALLY_AGENT_ID RALLY_HOOK_SOURCE EASY_TERMINAL_PANE_ID RALLY_ET_ROUTER_HEALTH

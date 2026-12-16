@@ -1236,11 +1236,9 @@ let m=""; process.stdin.on("data",c=>m+=c); process.stdin.on("end",()=>{
   exit 0
 fi
 
-if command -v timeout >/dev/null 2>&1; then
-  rally_timeout() { timeout -k 1 "${_rally_budget_s}s" "$RALLY_BIN" "$@" --timeout-ms "$_rally_budget_ms"; }
-elif command -v gtimeout >/dev/null 2>&1; then
-  rally_timeout() { gtimeout -k 1 "${_rally_budget_s}s" "$RALLY_BIN" "$@" --timeout-ms "$_rally_budget_ms"; }
-elif command -v perl >/dev/null 2>&1; then
+# Prefer the process-group watchdog. A surviving grandchild can otherwise
+# hold the command substitution pipe open after the direct child exits.
+if command -v perl >/dev/null 2>&1; then
   # IMPORTANT: this shim fork+setsid's the child so we can kill its WHOLE
   # process group on timeout. The earlier `exec`-based shim leaked grandchildren
   # (e.g. a `sleep 60` inside the hung binary) which kept the captured stdout
@@ -1266,6 +1264,10 @@ elif command -v perl >/dev/null 2>&1; then
       exit($? >> 8);
     ' "$_rally_budget_s" "$RALLY_BIN" "$@" --timeout-ms "$_rally_budget_ms";
   }
+elif command -v timeout >/dev/null 2>&1; then
+  rally_timeout() { timeout -k 1 "${_rally_budget_s}s" "$RALLY_BIN" "$@" --timeout-ms "$_rally_budget_ms"; }
+elif command -v gtimeout >/dev/null 2>&1; then
+  rally_timeout() { gtimeout -k 1 "${_rally_budget_s}s" "$RALLY_BIN" "$@" --timeout-ms "$_rally_budget_ms"; }
 else
   # Pure-bash shim: run rally in its own process group, kill the group on
   # overrun. Same FD-leak concern as the perl shim above motivates `setsid`
@@ -1364,7 +1366,7 @@ _rally_set_call_budget() {
 # position for older wrappers and test doubles.
 _rally_lifecycle_perl_owner=0
 case "$phase" in
-  start|idle|after-write) command -v perl >/dev/null 2>&1 && _rally_lifecycle_perl_owner=1 ;;
+  start|idle|after-write|before-write) command -v perl >/dev/null 2>&1 && _rally_lifecycle_perl_owner=1 ;;
 esac
 # Without Perl keep the old GNU/gtimeout slices and best-effort cancellation;
 # the stronger parent-loss guarantee belongs to the supervised Perl path.

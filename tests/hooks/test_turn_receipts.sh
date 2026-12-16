@@ -4,7 +4,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 hook="$root/hooks/rally-coordination-hook.sh"
-export RALLY_BIN="${RALLY_BIN:-$(command -v rally)}"
+. "$root/tests/hooks/fixture-rally.sh"
 repo=$(mktemp -d)
 trap 'rm -rf "$repo"' EXIT
 cd "$repo"
