@@ -3,13 +3,28 @@
 
 # Agent Rally Point North Star
 
-**Rally helps teams ship faster by letting agents coordinate and work in parallel on the same codebase across any LLM, editor or environment.**
+**Ship faster by enabling multiple agents to coordinate and work in parallel on the same codebase, across any LLM, any editor, and any environment.**
 
-## How Rally helps agents work as one team
+This is the product goal. The [implementation assessment](docs/PRODUCT-STATUS.md) shows what works today and where an operator still coordinates the work.
 
-1. **Coordinate across tools.** Every agent can see who is working on what, which revision they started from and what will change next. Agents can ask each other for help, report blockers and hand off work without a person relaying messages.
-2. **Work in parallel by default.** Start independent work immediately. Warn affected agents as soon as their plans overlap so they can split the work or agree on an order. Keep unrelated work moving.
-3. **Integrate cleanly.** Let agents change different parts of the same file in isolation. Preserve each intended edit and test the combined behavior before shipping.
+## One team across tools
+
+- **Cross-environment teamwork.** Agents work together across models, applications, devices and locations.
+- **Shared awareness.** Each agent can see who owns the work, what changed and what peers plan to change.
+- **Direct coordination.** Agents exchange instructions, share progress, resolve blockers and hand off work without a person relaying messages.
+
+## Parallel by default
+
+- **Speed through coordination.** Start independent work as soon as it is ready.
+- **Early warning.** Alert affected agents before overlapping plans lead to wasted effort.
+- **Adaptive concurrency.** Use as many agents as help the team finish sooner within its quality and resource limits.
+- **Minimal interruption.** Let unrelated work continue while agents resolve an overlap.
+
+## Clean integration
+
+- **Same-file collaboration.** Let agents contribute to the same file without losing one another’s work.
+- **Conflict resolution.** Agree on boundaries early and recover when unexpected conflicts arise.
+- **Combined verification.** Test the complete change against the shared goal.
 
 For example, two agents can work on different functions of a pricing module from the same revision. They test their changes in isolation. One integration owner checks the proposed edits against the agreed boundaries and tests the combined behavior. When both need to change the same lines, they coordinate before either replaces the other’s work.
 
@@ -30,10 +45,7 @@ The lead or operator sets the goal, decides who does what, and owns convergence,
 
 ## Priorities
 
-1. **Surface overlap early.** Before an edit, show the relevant owner, scope and base revision. Keep independent work moving while an overlap is resolved.
-2. **Make same-file work practical.** Support isolated proposals and a [checked integration preview](docs/ASSIGNMENT-LIFECYCLE.md). Expand beyond line ranges only when language-aware checks improve combined results.
-3. **Carry coordination across environments.** Return scoped progress, proposed changes and evidence to a common room. Separate clones need an explicit shared authority. Test disconnections and changed ownership before expanding to automatic routing.
-4. **Learn when to add an agent.** Compare one, two and more agents on comparable tasks. Track task dependencies, complexity, overlap, available CPU and memory, build queues, model limits and cost. Use those observations to recommend when to split work, hold steady or reduce concurrency. Reassess as constraints change.
+The [roadmap](ROADMAP.md) starts with shared awareness, reliable handoffs and end-to-end measurement. Early warnings and clean integration can progress together. Use measured outcomes to guide staffing as the work changes.
 
 ## Operating boundaries
 

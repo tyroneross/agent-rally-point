@@ -3,6 +3,8 @@
 Rally derives the current coordination view from the room ledger. It does not
 use a hand-maintained project plan as coordination truth.
 
+Use the room to find independent work and warn affected peers before an edit. Check the base and the owner's latest progress. A board can show both tasks complete while their combined behavior still fails. Assign a reviewer to check the integrated result.
+
 Use these read-only commands to understand a busy repository:
 
 ```bash

@@ -195,6 +195,9 @@ Rally’s trust boundary is one operator coordinating trusted local processes. L
 - [Rally guide](RALLY.md) for the everyday session loop and command examples
 - [Any-agent onboarding](docs/ANY-AGENT-ONBOARDING.md) for harness and adapter authors
 - [Rally Flow protocol](dynamic-workflows/PROTOCOL.md) for multi-agent workstreams
+- [Product roadmap](ROADMAP.md) for priorities and acceptance tests
+- [Implementation assessment](docs/PRODUCT-STATUS.md) for current capabilities and gaps
+
 - [North Star](NORTH_STAR.md) for the product direction and operating boundaries
 - [Contributing](CONTRIBUTING.md) for development and verification
 

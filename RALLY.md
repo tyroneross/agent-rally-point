@@ -6,6 +6,8 @@ and verify the combined result. Keep one writer on an overlapping file
 while other agents review or test. Linked worktrees share claims. Separate
 clones require explicit coordination across rooms.
 
+Set one acceptance test for the combined change. Announce planned edits before starting, notify affected peers of overlaps and keep independent tasks moving. Add workers only when they can help finish sooner. See [current support](docs/PRODUCT-STATUS.md) and the [roadmap](ROADMAP.md).
+
 > **First time in a repo?** Run `rally init` once. It writes
 > `.rally/manifest.json` (machine-readable self-description) and injects a
 > fenced rally pointer into the repo's `CLAUDE.md` and `AGENTS.md` so any

@@ -17,6 +17,8 @@ in full.
 
 ---
 
+Use the fan-out limit as a ceiling. Dispatch fewer workers when setup, contention or review would delay completion. Assign one integration owner and run the shared acceptance tests after combining outputs. Separate proposal files allow concurrent work on one source file while keeping destination ownership exclusive.
+
 ## Contents
 
 | Path | Purpose |

@@ -92,8 +92,7 @@ omitting them costs only observability, never correctness.
 ### Lint rules (enforced)
 
 1. **Structural completeness** — every task declares `id`, `intent`, `owns`, `validation`, `output`.
-2. **MECE boundaries** — no two write-tasks may `own` overlapping paths (prefix-aware). This is what
-   lets agents fan out without colliding. Use `"read-only"` for review/analysis tasks.
+2. **MECE boundaries** — no two write-tasks may `own` overlapping paths (prefix-aware). This checks declared paths. Test combined behavior separately because dependencies can cross file boundaries. Use `"read-only"` for review/analysis tasks.
 3. **Determinism** — declared commands (`validation`, `commands[]`) must not contain `Date.now()`,
    `Math.random()`, or `new Date()`; a shared plan must be reproducible. (Rule lifted from
    pi-dynamic-workflows, MIT — see `NOTICE`.)

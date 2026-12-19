@@ -9,6 +9,8 @@ not. A tool can participate in the room as soon as it can run the `rally` CLI;
 managed stdin injection only works when the session is launched or adopted by a
 Rally-aware runtime.
 
+Before adding a worker, identify a ready contribution that shortens delivery. Confirm its route and distinguish a queued message from acceptance. Share intended changes with affected peers early. Use [current support](PRODUCT-STATUS.md) to choose between direct delivery and explicit inbox pickup.
+
 ## Work in parallel on one codebase
 
 Give each concurrent agent its own identity and each overlapping edit one

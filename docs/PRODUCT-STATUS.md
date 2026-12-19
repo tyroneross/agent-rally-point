@@ -1,0 +1,37 @@
+<!-- SPDX-FileCopyrightText: 2026 Tyrone Ross, Jr | SPDX-License-Identifier: Apache-2.0 -->
+# What Rally can do today
+
+**Rally can coordinate parallel work and protect a shared destination.** A lead still chooses how many agents to use, reconciles separate rooms and verifies the integrated result. This assessment covers local source at `17cb658` on 2026-12-19. It does not certify installed versions. The [roadmap](../ROADMAP.md) defines the next acceptance tests.
+
+## One team across tools
+
+| Available evidence | Remaining gap |
+|---|---|
+| [Room and board](ORCHESTRATION.md) expose recorded presence, assignments, claims and blockers. [Host integrations](HOST-PLUGIN-SURFACES.md) provide onboarding and selected hooks. | A host may lack hooks or live delivery. Agents still need to announce plans. Check freshness and actual pickup before relying on a peer. |
+| [Assignment tests](../crates/rally-cli/tests/assignment_lifecycle.rs) distinguish responses and results. The [live pilot](OPTIMIZATION-EVIDENCE.md) covered 20 synthetic Claude and Codex tasks. | Demonstrate the whole lifecycle in additional real hosts. A package, host label or terminal receipt alone cannot establish that an agent acted. |
+| The [optional adapter](../scripts/rally_assignment.py) correlates a remote assignment with a local handoff and reviewed replies. It requires a dedicated Engine session and limits the serialized report to 6,144 bytes. | Operators still launch, sync, inspect and record results in this workflow. Separate clones lack a common write decision by default. Test reassignment during a partition and reject the old writer after reconnection. |
+
+## Parallel by default
+
+| Available evidence | Remaining gap |
+|---|---|
+| [Rally Flow](../dynamic-workflows/README.md) checks declared paths and readiness. The [fan-out resolver](../dynamic-workflows/core/fanout.mjs) considers host limits, ready tasks, active peers and room pressure. Its default width is 10 and hard ceiling is 12. | These are limits for this resolver. They do not estimate the fastest team. Measure the benefit of another worker against waiting, contention and review time. |
+| [Admission tests](../crates/rally-cli/tests/session_resource_admission.rs) cover exclusive resources before launch. [Claim tests](../crates/rally-cli/tests/claim_lifecycle_authority.rs) cover ownership. [Dependency markers](../crates/rally-cli/tests/user_journey.rs) record declared relationships. | Use intent and dependencies to recommend a safe split earlier. Compare actual effects with declarations across shell and editor paths. An observed edit alone cannot authorize ownership. |
+| [Upstream checks](../crates/rally-cli/src/upstream_drift.rs) inspect known tracking state. The [Rust ripple detector](../crates/rally-cli/src/ripple.rs) can flag references to changed code after edits. | Unpublished work in another clone may be invisible. A Rust name match cannot predict general behavioral conflicts. Measure missed collisions and unnecessary interruptions. |
+
+## Clean integration
+
+| Available evidence | Remaining gap |
+|---|---|
+| [Worktree planning](../crates/rally-cli/src/worktree_plan.rs) is read-only. The [composition helper](../scripts/rally_compose.py) previews complete proposals against explicit line ranges. [Tests](../tests/scripts/test_rally_compose.py) check refusal cases. | The owner chooses ranges, tests the result and applies it. Make preview and combined verification accessible through a supported workflow. Compare proposed boundaries with authorized scope before allowing edits. |
+| [Two-Mac trials](ASSIGNMENT-LIFECYCLE.md#what-the-two-mac-trial-demonstrated) included two agents editing different functions, a competing claim and independent review. Each combined fixture passed 40,602 checks. | One comparison measured 53 seconds parallel and 93 seconds serial with different skill setup. It excluded integration and review. Establish a matched baseline through final verification before claiming a delivery speedup. |
+
+## Independent review and decisions
+
+Fable 5.2 independently inspected the baseline source, tests and plans. It did not execute tests or review every skill. Its proposed order was a matched benchmark, a CLI composition preview with tests, advisory team sizing, live host qualification and shared authority across clones.
+
+- **Adopt the benchmark first.** Run one, two and four agents on identical fixtures. Include serial dependencies, competing edits and a textually clean change that breaks a caller.
+- **Run host and recovery checks earlier.** Identify unsupported routes and stale authority before automating remote writes. Keep the public local workflow independent of a private Engine.
+- **Build on existing limits and previews.** Evaluate a CLI preview before automatic integration. Deriving changed ranges may reduce manual work, but a diff cannot grant permission. Retain host control of dispatch.
+
+The source review confirmed the existing capacity resolver and the operator-run combined tests. The missing pieces are outcome-based sizing and repeatable verification inside the integration workflow.

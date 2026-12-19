@@ -19,9 +19,7 @@ They compose: a frontier lead can spawn a deterministic subagent fan-out for a d
 
 ## Why frontier coordination is different
 
-pi routes *scripted* subagents — the parent decides every step. Frontier agents **make their own
-decisions toward the goal**; you cannot (and should not) script them. So the system can only provide
-**de-confliction + shared situational truth**, and let each agent reason. That is rally's whole job.
+Agents choose their own steps as evidence changes. Share plans before editing so affected peers can coordinate early. Start independent work within host limits, keep unrelated work moving during conflicts and give one owner responsibility for testing the combined result. Add another worker only when the expected time saved outweighs the extra coordination and review.
 
 ## Rally facilitates; it does not coordinate
 

@@ -9,6 +9,8 @@ user-invocable: false
 Launch through rally so the session is MANAGED: named, injectable, liveness-tracked,
 and cleanly stoppable. A bare `tmux new-session claude` gives none of that.
 
+For parallel coding, check the room for an existing worker before launching another. Confirm the new task is authorized, ready and useful within host limits. Give the worker the shared revision, allowed scope, expected result and integration owner. Verify pickup separately from process startup. If the route is unavailable, keep the assignment visible for inbox pickup and avoid duplicate launches.
+
 ## Two different "remote controls" — say which one you mean
 
 - **Rally remote delivery** (agent-facing): the managed lifecycle itself.

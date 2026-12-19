@@ -26,6 +26,8 @@ on that assignment. Return the checked output with the actual validation result
 and any remaining limits. The requester independently verifies the evidence.
 Neither an ACK nor a model repeating the expected text proves completion.
 
+For parallel code changes, confirm the shared revision and your boundary. Warn the affected peer if a dependency changes. Return the exact candidate, checks and unresolved assumptions to the integration owner. Distinguish a passing task from a passing combined change. If you own integration, verify all required edits together on the final revision.
+
 ## The loop
 
 Run these four steps for the single task you were handed. The task packet gives you `intent`,

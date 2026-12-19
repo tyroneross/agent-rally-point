@@ -8,11 +8,7 @@ work. See the [North Star](../NORTH_STAR.md) for the product boundary.
 Rally is the Agent Rally Point product path. The repository ships one
 coordination CLI: `rally`.
 
-Product sentence:
-
-```text
-Rally makes a repo feel like a room that every agent enters before acting.
-```
+The architecture should shorten time to a verified change. Shared room state lets agents coordinate across tools. Narrow claims protect concurrent work. Isolated proposals let one owner review and test the combined result. The [implementation assessment](PRODUCT-STATUS.md) distinguishes local guarantees from cross-device goals.
 
 The user should stop being the clipboard between agents. A fresh Claude, Codex,
 Pi, CI job, or human shell should be able to enter a busy repo and understand

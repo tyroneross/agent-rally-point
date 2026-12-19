@@ -27,6 +27,10 @@ gate as a guard against the accidental and honest case, not as an authorization 
 [`docs/security/TRUST-MODEL.md`](security/TRUST-MODEL.md) states it in full, including a
 retraction of an earlier claim of exactly this shape.
 
+## Planning parallel work
+
+The lead names the shared base, acceptance tests and integration owner. Choose independent tasks that shorten delivery. Treat available slots as an upper bound. Reassess when a dependency clears, a build queues or a peer changes scope. Confirm the combined result before reporting success. Compare time from assignment through integration, including waiting, retries and review.
+
 ## Model
 
 1. **Assignment.** Lead is the **first frontier-tier agent to enter** an empty room

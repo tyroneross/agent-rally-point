@@ -1,5 +1,7 @@
 # Coordination optimization: capabilities and validation
 
+The [product measurement plan](../ROADMAP.md#how-to-measure-success) counts time through verified integration. Treat lookup latency, throughput, delivery receipts and room size as diagnostics. The [two-Mac trial](ASSIGNMENT-LIFECYCLE.md#what-the-two-mac-trial-demonstrated) measured worker time separately.
+
 Rally remains a local, durable coordination protocol. Host names are metadata;
 handoff state and receiver identity determine receipt. A terminal transports a
 notification. Only a receiver-authored response proves acknowledgement.

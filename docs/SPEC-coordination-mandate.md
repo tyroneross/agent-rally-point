@@ -17,6 +17,10 @@ The forcing function is on **understanding (ack)**; the teeth are on **landing (
 Never on the keystroke. This evolves rally from "never enforces" → "enforces a
 minimal rule-set at the merge boundary" while preserving never-block-at-work.
 
+## Product objective
+
+Use the mandate to help agents ship one tested change faster. Coordinate the smallest affected scope and preserve unrelated work. Treat the layers below as implementation history. The [roadmap](../ROADMAP.md) defines current priorities without changing claim or merge authority.
+
 ## Layers (build chunks)
 
 - **C1 · Ack gate at enter.** `rally enter` surfaces the context an agent must ingest

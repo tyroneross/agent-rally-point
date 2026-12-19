@@ -9,7 +9,7 @@ shapes. See the [product North Star](../NORTH_STAR.md) and
 
 ## Governing Thought
 
-Rally should let agents across tools and devices finish a shared change faster while preserving every intended edit. The [product plan](../NORTH_STAR.md#priorities) prioritizes overlap detection and tested integration. Larger fleets are useful only if parallelism still saves time after coordination and rework.
+Rally should let agents across tools and devices finish a shared change faster while preserving every intended edit. The [product roadmap](../ROADMAP.md) starts with reliable cross-tool collaboration and elapsed-time measurement, then adds overlap warnings and tested integration. Larger fleets are useful only if parallelism still saves time after coordination and rework.
 
 A participant joining active work should be able to answer these questions.
 
@@ -657,7 +657,7 @@ These are known gaps, not omissions.
 | Session key signing | Multi-user, untrusted, or network-federated Rally rooms. |
 | Challenge-response registration | Agents connect over untrusted transport or remote service. |
 | Hybrid logical clocks | Cross-machine ordering matters beyond per-room sequence. |
-| Federated transport | Multiple machines need real-time coordination without shared files. |
+| Shared write authority across machines | Reconcile identity, revocation and conflicting offline claims first. Enrolled message delivery alone cannot authorize an edit. |
 | Filesystem-enforced locks | A future deployment needs enforcement beyond claim acquisition and cooperating host hooks. |
 | Server-backed indexes | Repo-local files cannot handle target fleet size or remote topology. |
 | Strict durable transport audit | Delivery/read receipts become compliance evidence, not debugging state. |
@@ -665,9 +665,17 @@ These are known gaps, not omissions.
 The local-first design should name these triggers but not pay their complexity
 before they are necessary.
 
+## Product acceptance criteria
+
+Use the [current assessment](PRODUCT-STATUS.md) before implementing any proposed protocol element. Reuse existing events and commands when they already carry the required evidence.
+
+- **P0.** Preserve assignment identity from dispatch to verified outcome across supported routes. Surface stale peers and reconcile ownership after reconnection. Measure wait, retries and intervention.
+- **P1.** Distinguish advisory intent from exclusive claims. Alert affected agents early, leave independent work runnable and bind proposals and combined tests to an exact revision.
+- **P2.** Expose limiting factors and observed outcomes to the host. A recommendation cannot override an operator cap, launch permission or a write restriction.
+
 ## Builder Implications
 
-A build plan should implement this in layers:
+This checklist groups proposed protocol work by dependency. The roadmap sets delivery order. Check each item against existing behavior before scheduling it.
 
 1. Add or strengthen session registry identity: `endpoint_id`, `session_id`,
    `legible_name`, TTL, capabilities, cwd, branch, pid, and host.

@@ -12,8 +12,7 @@ contract, agents follow it as doctrine, merge gates enforce it.
 
 ## Team goal (single north-star)
 
-Reliable agent-to-agent communication: every member works from the same
-mission, the same ordered task list, and the same context version.
+Ship a tested change faster by coordinating parallel work across tools. Share the mission, task list, starting revision and context version. Every member should know which changes depend on others and who verifies the combined result. Use the [product roadmap](../ROADMAP.md) to set priorities for Rally itself. Each room keeps its own authorized mission.
 
 ## Roles
 

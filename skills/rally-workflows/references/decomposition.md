@@ -12,6 +12,8 @@ Output of this procedure feeds `workstream-lint.mjs` (boundary proof) then `pack
 (per-task prompts). Rally records and lints; it never derives the tasks for you — that is this
 document's job.
 
+Define a shared acceptance test and name who will integrate the outputs. Split only when independent contributions can shorten delivery after setup and review. For a shared file, give workers distinct proposal paths based on one revision and give only the integration task ownership of the destination. Preserve dependencies between producers and consumers even when paths differ.
+
 ## The five moves
 
 ### 1. Find the partition axis

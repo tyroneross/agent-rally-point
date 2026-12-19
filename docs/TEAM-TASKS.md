@@ -9,6 +9,8 @@ High-level board: **what the team must do**, and **which session owns it**.
 Complements the charter ([TEAM-CHARTER](TEAM-CHARTER.md)) and Rally backlog
 (`rally backlog add --target <session>`).
 
+When splitting a feature, name the shared test and integration owner. Identify tasks that can proceed now and the dependency blocking each waiting task. Revisit the split if review or build time grows. Preserve the existing board schema.
+
 ## Model (company / MAGTF)
 
 A **session** (Claude Code, Codex, Cursor, Muse Spark, …) is one company:

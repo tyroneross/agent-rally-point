@@ -5,6 +5,8 @@ SPDX-License-Identifier: Apache-2.0
 
 # Team task list — higher-echelon coordination
 
+Order tasks by dependencies and the time they can save. Give independent tasks to available agents within host limits. Include combined verification in the plan even when every individual task has its own checks.
+
 Companion to the [team task board](TEAM-TASKS.md). The board states the work
 and the owning session; this note states how sessions stay coordinated with
 higher echelon (lead → user).

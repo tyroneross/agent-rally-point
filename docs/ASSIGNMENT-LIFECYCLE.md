@@ -3,6 +3,8 @@
 
 Give each agent a separate copy at the same commit and a distinct part of the file. Choose one integration owner for the destination. Independent clones have independent rooms and claims. Linked worktrees share a room, so respect any overlapping claims there. Keep a single writer for each protected resource.
 
+For a speed comparison, start timing at assignment and stop after the integrated change passes the shared tests. Record waits and operator steps using the [measurement plan](../ROADMAP.md#how-to-measure-success).
+
 ## Follow an assignment to verification
 
 1. The lead names the target, allowed changes, starting commit and acceptance tests in a handoff. Keep the returned event ID.

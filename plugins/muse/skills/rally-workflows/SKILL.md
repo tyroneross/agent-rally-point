@@ -103,6 +103,12 @@ node "$RALLY_FLOW_CORE/workstream-lint.mjs" my.workstream.json
 
 Do not dispatch agents until the linter exits 0.
 
+### Decide how much work to run together
+
+Identify the dependency chain that determines finish time. Start authorized independent work when it can shorten that time. Use the resolved width as a ceiling. Consider other active agents, memory, build queues, model limits and review capacity. Reassess after a blocker clears or resource pressure changes. The host makes this decision.
+
+Name an integration owner and a combined test before dispatch. Keep unrelated tasks running if two plans overlap. At closeout, check the actual combined revision. When evaluating speed, include launch, waiting, rework, review and verification. Report failed or missing work even when individual tasks passed.
+
 ## 2 · Tier 1 (default) — host-native fan-out
 
 Use the host's native subagent/delegation tool. One agent per task packet. Prompt each subagent with
@@ -146,8 +152,7 @@ one task until the pressure clears. Missing, false, or malformed pressure data f
 other caps, so older room envelopes retain their previous behavior.
 
 Default width is **10**, hard ceiling **12** — the ceiling exists for coordination overhead (each
-hook fire writes ledger lines back into the ledger), not for write safety. Write safety comes from
-disjoint `owns`, which the linter proves before dispatch at any N. Report `limiting_factors`
+hook fire writes ledger lines back into the ledger), not for write safety. The linter checks declared `owns` for path overlap. Actual edits still need ownership checks and combined tests. Report `limiting_factors`
 alongside the count when you log a fan-out; "we ran 4 because the host capped us" and "we ran 4
 because there were only 4 tasks" are different facts.
 

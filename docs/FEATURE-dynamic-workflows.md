@@ -16,9 +16,7 @@ SPDX-License-Identifier: Apache-2.0
 
 ## 1. What it is
 
-Dynamic Workflows is Agent Rally Point's take on multi-agent fan-out. You decompose a goal into a set
-of disjoint tasks, prove they can run in parallel without colliding, dispatch one agent per task, and
-coordinate the whole batch through the `rally` ledger.
+Split the goal into ready tasks, lint declared write paths and choose a team size within host limits. Dispatch independent work through the host and coordinate through the Rally ledger. The integration owner checks the combined change. Disjoint paths can still depend on the same behavior. See [current capabilities and gaps](PRODUCT-STATUS.md).
 
 Three properties distinguish it from in-memory fan-out frameworks (e.g. pi-dynamic-workflows, whose
 routing primitives this module adapts):

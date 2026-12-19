@@ -3,6 +3,8 @@
 
 All commands below belong to the open-source build. A private engine, paid provider or another RossLabs application must never be required for the manual room workflow. Host-specific features require their documented host. The inventory covers top-level commands, with representative checks for each family. It does not certify every option or provide a cryptographic audit.
 
+For one feature across several tools, use the [assignment lifecycle](ASSIGNMENT-LIFECYCLE.md). The [implementation assessment](PRODUCT-STATUS.md) separates the public workflow from optional transport and future automation.
+
 ## CLI inventory v1
 
 | Workflow | Commands | Implementation | Representative check | Expected result |

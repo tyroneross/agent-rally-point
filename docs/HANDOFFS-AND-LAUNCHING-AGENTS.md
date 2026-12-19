@@ -7,6 +7,8 @@ Terminal redesign).
 
 See the [assignment lifecycle](ASSIGNMENT-LIFECYCLE.md) for same-file proposals and the optional cross-device adapter.
 
+Before launching another worker, identify the independent contribution and its integration owner. Reuse an existing eligible session when possible. Track the original handoff through verification, including any manual relay or recovery needed.
+
 ## TL;DR
 
 ```bash

@@ -18,6 +18,8 @@ includes `scripts/rally_compose.py`. Run it with `--help` for usage. Only that o
 claims and edits the shared path after checking the base and reviewing the
 preview. Test the combined behavior even when ranges do not overlap.
 
+After joining, share the intended change, dependencies and base with affected peers. If plans overlap, agree on a split or sequence before editing. Continue independent work within scope. Report verified results against the original assignment and tell the integration owner what still needs testing.
+
 ## Session Start
 
 From inside the repo, enter with a Rally id that identifies the working
