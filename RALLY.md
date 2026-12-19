@@ -1,7 +1,10 @@
 # Rally - the 60-second guide
 
-Rally gives coding agents a shared Git repository room. Use it to see what is
-owned, blocked, handed off, decided, and ready for your attention.
+Rally helps agents in different environments work in parallel on the same
+codebase. Divide edit scopes, coordinate through a shared repository room
+and verify the combined result. Keep one writer on an overlapping file
+while other agents review or test. Linked worktrees share claims. Separate
+clones require explicit coordination across rooms.
 
 > **First time in a repo?** Run `rally init` once. It writes
 > `.rally/manifest.json` (machine-readable self-description) and injects a
@@ -15,6 +18,12 @@ owned, blocked, handed off, decided, and ready for your attention.
 > participation uses the CLI. Live delivery requires a supported, bound route.
 > See [setup and route testing](docs/SETUP-AND-ROUTING.md).
 
+For simultaneous edits to one file, prepare independent candidate copies
+against disjoint base line ranges. The integration owner can preview them
+with [rally_compose.py](scripts/rally_compose.py). Keep the target clean,
+write the preview to fresh scratch space and recheck the base and claim before
+applying. A clean preview still requires review and combined tests.
+
 ## The Load-Bearing Commands
 
 ```bash
@@ -22,8 +31,13 @@ rally whoami --tool <you> --json
 rally enter --tool <you> [--tier frontier|executing|fast] --json   # --tier: first frontier agent auto-leads
 rally ack --tool <you>
 rally next --tool <you> --json
+rally inbox --tool <you> --json
+# For authorized shared edits only. Save data.say.fact.event_id as the claim ID.
+rally say claim --tool <you> --subject "<work lane>" --path <path> --json
 rally check before-write --tool <you> --path <path> --strict --json
+# After verification, include --ref <handoff-id> on assigned results.
 rally say artifact --tool <you> --subject "<what changed>" --uri <path> --evidence "<verification>" --json
+rally say release --tool <you> --ref <claim-id> --subject "done" --json
 rally room --json
 ```
 
@@ -140,34 +154,50 @@ self-locate (rally whoami)   # host runtime, room, lead, mission, ambiguity — 
               -> run next again
 ```
 
-Stop and ask when `next.requires_human` is true, when `next.actionable` is
-false, when a boundary check blocks, or when the work hits a real blocker.
+Pause the affected task when a check blocks. Continue unrelated authorized
+work. Ask for the specific missing decision when the coordinator cannot resolve
+it. An empty inbox alone does not require human intervention.
 
 ## Concrete Example
 
-Claude has finished planning a refactor and wants Codex to implement:
+One agent owns the parser. Another writes tests from the agreed interface.
+Both start at the same revision. The requester integrates the results.
+Use live identities and separate session leases. The variables below
+represent values the host obtains from structured responses.
 
 ```bash
-# Claude:
-rally say handoff --tool claude_code \
-  --target codex \
-  --subject "implement the auth refactor from issue AUTH-42" \
-  --summary "tests in tests/auth_test.rs should still pass" \
-  --json
+# Requester. Save data.say.fact.event_id as H.
+rally say handoff --tool "$LEAD" --target "$WORKER" --ack-within 10m \
+  --subject "Test empty input in tests/parser.rs only" \
+  --summary "Base $BASE. Expect an empty list. Return the test result." --json
 
-# Codex:
-rally whoami --tool codex --json
-rally enter --tool codex --json
-rally ack --tool codex
-rally next --tool codex --json
-# ... claims/checks, does the work, verifies ...
-rally say artifact --tool codex \
-  --subject "auth refactor implemented" \
-  --uri src/auth.rs \
-  --evidence "cargo test" \
-  --json
-rally next --tool codex --json
+# Worker. Read the actual assignment and check scope before accepting.
+rally inbox --tool "$WORKER" --json
+rally say handoff --tool "$WORKER" --target "$LEAD" --ref "$H" \
+  --handoff-state accepted --subject "Taking the empty input test" --deliver record --json
+# Save this claim's data.say.fact.event_id as CLAIM.
+rally say claim --tool "$WORKER" --subject "Empty input test" --path tests/parser.rs --json
+rally check before-write --tool "$WORKER" --path tests/parser.rs --strict --json
+# Proceed only after the claim and check succeed.
+rally status post --tool "$WORKER" --state working --file tests/parser.rs --intent "Testing empty input"
+# Write and run the test. Check the actual changed paths before release.
+rally check coordination --tool "$WORKER" --changed tests/parser.rs --strict --json
+# Require data.check.pass=true. Supply actual verification evidence.
+rally say artifact --tool "$WORKER" --ref "$H" --subject "$RESULT" \
+  --uri tests/parser.rs --evidence "$CHECK_AND_OUTPUT" --json
+rally say release --tool "$WORKER" --ref "$CLAIM" --subject "Test returned" --json
+
+# Requester. Inspect the exact result and rerun tests on the combined revision.
+rally replies --ref "$H" --progress-within 10m --json
 ```
+
+Use `data.capability_discovery.lifecycle` from enter/next when available.
+Send milestone updates as linked `accepted` replies with changed subjects.
+For a blocker, identify the decision needed and notify the requester.
+Reconcile existing effects and ownership before resuming. See
+[assignment lifecycle](docs/ASSIGNMENT-LIFECYCLE.md) for the optional
+paired-device path. The host invokes agents and validates authorization.
+Keep IDs outside model prose and verify the result independently.
 
 ## How Agents Wire This In
 

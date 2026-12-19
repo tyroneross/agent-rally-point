@@ -63,6 +63,14 @@ pane a human will attach to by name.
    `queued: true`; wait for a target-authored ACK before treating it as read.
    Only a confirmed target acknowledgement makes the session usable by peers.
 
+## Keep a launched worker accountable
+
+Confirm the worker’s checkout and edit scope before sending work. A separate worktree isolates edits but still shares the repository room. For assigned work, send one targeted `rally say handoff` to the resolved actor
+and retain `data.say.fact.event_id`. Check `rally replies --ref <id> --progress-within 10m --json`.
+A launched pane or successful write alone leaves receipt unconfirmed. Check
+accepted work, blockers and existing effects before any retry. Verify the
+returned evidence before reporting completion or retiring a session.
+
 ## Hand back to the user
 
 Report: the name (as it appears on their phone), the claude.ai session URL,

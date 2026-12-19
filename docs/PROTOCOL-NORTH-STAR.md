@@ -9,13 +9,11 @@ shapes. See the [product North Star](../NORTH_STAR.md) and
 
 ## Governing Thought
 
-Rally should be an agent coordination protocol for large fleets of local and cloud
-coding agents. The ledger is the durable proof layer inside that protocol, not
-the whole product.
+Rally should let agents across tools and devices finish a shared change faster while preserving every intended edit. The [product plan](../NORTH_STAR.md#priorities) prioritizes overlap detection and tested integration. Larger fleets are useful only if parallelism still saves time after coordination and rework.
 
-The protocol exists so thousands of agents, subagents, terminals, managed panes,
-cloud workers, and LLM tools can safely answer:
+A participant joining active work should be able to answer these questions.
 
+- Which revision and edits are shared, and who can apply the combined change?
 - Who is alive and reachable?
 - Who is working on what?
 - Who owns which resource scope?

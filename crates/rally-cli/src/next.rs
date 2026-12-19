@@ -869,7 +869,9 @@ fn suggested_commands(tool: &str, candidate: &NextCandidate) -> Vec<String> {
                 "rally say release --tool {tool_arg} --ref {} --subject \"lease expired; released\" --json",
                 shell_quote(&fact.event_id)
             ),
-            format!("rally status post --tool {tool_arg} --state working --json"),
+            format!(
+                r#"rally status post --tool {tool_arg} --state working --file "<path>" --intent "<current work>" --json"#
+            ),
         ];
     }
     let mut commands = executable_scopes(fact)
@@ -884,11 +886,12 @@ fn suggested_commands(tool: &str, candidate: &NextCandidate) -> Vec<String> {
     let tool_arg = shell_quote(tool);
     let event_arg = shell_quote(&fact.event_id);
     match candidate.action {
-        "respond_to_handoff" => commands.push(format!(
-            "rally say resolve --tool {tool} --ref {} --subject \"responded to handoff\" --json",
-            event_arg,
-            tool = tool_arg
-        )),
+        "respond_to_handoff" => {
+            // The same candidate covers both unread and accepted work. Never
+            // offer an unconditional terminal write for either state.
+            commands.insert(0, format!("rally inbox --tool {tool_arg} --json"));
+            commands.insert(1, format!("rally replies --ref {event_arg} --json"));
+        }
         "resolve_owned_blocker" => commands.push(format!(
             "rally say resolve --tool {tool} --ref {} --subject \"resolved blocker\" --json",
             event_arg,
@@ -937,9 +940,65 @@ fn backlog_id(fact: &Fact) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Keep routine polls small. Only expand the worker templates for a selected
+/// handoff addressed to this actor. Subjects are never used to construct argv.
+pub(crate) fn lifecycle_guide(
+    command: &str,
+    data: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    use serde_json::json;
+    let tool = match command {
+        "enter" => data["enter"]["tool"].as_str()?,
+        "next" => data["tool"].as_str()?,
+        _ => return None,
+    };
+    let next = &data["next"];
+    let mut guide = json!({
+        "inbox":["rally","inbox","--tool",tool,"--json"],
+        "listen":["rally","watch","--inbox","--tool",tool,"--json"],
+        "receive":"Use a stable session and distinct tool per worker. The host must consume inbox events. Check authority, scope and acceptance criteria before acting.",
+        "resume":"Inspect addressed_page and replies by event_id, including accepted work. Reconcile existing effects before retrying. Keep IDs outside model text.",
+        "verify":"The requester checks replies and independently verifies the evidence. Receipt, acceptance and completion are separate."
+    });
+    if command == "enter" {
+        guide["next"] = json!(["rally", "next", "--tool", tool, "--json"]);
+        guide["rules_ack"] = json!(["rally", "ack", "--tool", tool]);
+    }
+    if next["action"] == "respond_to_handoff"
+        && next["actionable"] == true
+        && next["fact"]["target"] == tool
+        && let Some(id) = next["target_event_id"].as_str()
+        && let Some(sender) = next["fact"]["tool"].as_str()
+    {
+        let unanswered = next["inbox"]["items"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["event_id"] == id));
+        guide["handoff"] = json!({
+            "event_id":id,
+            "first":if unanswered {"Review the matching inbox item. Use its ack_command only if accepting the work."}else{"Check replies before resuming. Do not repeat acceptance or completed work."},
+            "inspect":["rally","replies","--ref",id,"--json"],
+            "ownership":"Read in parallel. Claim each path in the shared room and check before every write. On overlap, stop editing and coordinate with the owner. Separate rooms need a common owner before writing.",
+            "usage":"Replace placeholders as individual arguments. Choose the applicable action only. Send checkpoints until verified work is ready to return, then release your claims.",
+            "argv_templates":{
+                "claim":["rally","say","claim","--tool",tool,"--path","<path>","--subject","<intent>","--json"],
+                "check":["rally","check","before-write","--tool",tool,"--path","<path>","--strict","--json"],
+                "working":["rally","status","post","--tool",tool,"--state","working","--file","<path>","--intent","<intent>","--json"],
+                "checkpoint":["rally","say","handoff","--tool",tool,"--ref",id,"--target",sender,"--handoff-state","accepted","--subject","<progress or decision needed>","--deliver","record","--json"],
+                "blocker":["rally","say","blocker","--tool",tool,"--subject","<decision needed>","--json"],
+                "blocked":["rally","status","post","--tool",tool,"--state","blocked","--blocked-ref","<blocker-id>","--json"],
+                "result":["rally","say","artifact","--tool",tool,"--ref",id,"--subject","<result>","--evidence","<check and outcome>","--json"],
+                "release":["rally","say","release","--tool",tool,"--ref","<claim-id>","--subject","<reason>","--json"],
+                "done":["rally","status","post","--tool",tool,"--state","done","--json"]
+            }
+        });
+    }
+    Some(guide)
+}
+
 fn completion_contract(action: &str, actionable: bool) -> CompletionContract {
     let record_kind = match action {
-        "respond_to_handoff" | "resolve_owned_blocker" | "claim_open_queue_item" => "resolve",
+        "respond_to_handoff" => "artifact",
+        "resolve_owned_blocker" | "claim_open_queue_item" => "resolve",
         "continue_or_release_claim" => "artifact_or_release",
         "release_or_renew_claim" => "release",
         "review_artifact" => "resolve",

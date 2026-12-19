@@ -1,10 +1,12 @@
 # Agent Rally Point
 
-**Coordinate coding agents in one Git repository or across its worktrees.** Rally records who owns each change, who acknowledged a handoff, and what evidence is ready for review. The local CLI works without a server.
+**Work faster with multiple coding agents on the same repository, even when their changes touch the same file.** Rally records who owns each change, who acknowledged a handoff, and what evidence is ready for review. The local CLI works without a server.
 
 Suppose Claude Code claims `src/parser.rs` while Codex reviews the tests. Codex can still read the parser. If it checks for permission to edit the same file, a strict check exits with code **4** until Claude releases the claim. Both agents can look up the claim by ID.
 
 [Install Rally](docs/INSTALL.md) · [Download a release](https://github.com/tyroneross/agent-rally-point/releases/latest) · [See what changed](CHANGELOG.md)
+
+For [parallel changes to one file](docs/ASSIGNMENT-LIFECYCLE.md), start from one commit, give agents isolated copies and check the combined change before a single owner applies it. The preview and optional Engine adapter run from a source checkout.
 
 ## Choose how to coordinate
 

@@ -305,11 +305,8 @@ _grade() {
 # ===========================================================================
 # G-a — a well-formed handoff addressed to me.
 #
-# Positive control for the whole shape AND for command selection: the Next span
-# must equal suggested_commands[1] (the completion), never [0] (a
-# `check before-write` probe). Picking [0] satisfies "equals an entry" while
-# advising the wrong thing, which is why equality is asserted against the
-# completion entry by value.
+# Prefer the actor-bound inbox read even if a legacy completion and strict
+# check appear ahead of it. A receiver still owes evidence after acceptance.
 # ===========================================================================
 sb="$(_sandbox G-a)"
 node -e '
@@ -326,11 +323,12 @@ fs.writeFileSync(process.argv[1], JSON.stringify({ data: { next: {
   },
   suggested_commands: [
     "rally check before-write --tool @SELF@ --path CHANGELOG.md --strict --json",
-    "rally say resolve --tool @SELF@ --ref fact_8c7_18cc1f5f --subject \"responded to handoff\" --json"
+    "rally say resolve --tool @SELF@ --ref fact_8c7_18cc1f5f --subject \"responded to handoff\" --json",
+    "rally inbox --tool @SELF@ --json"
   ]
 }}}));
 ' "$sb/next.json"
-_grade G-a "a handoff renders Big Idea / Why / Next and the COMPLETION command" idle '
+_grade G-a "a handoff renders Big Idea / Why / Next and a read-first inbox command" idle '
   (function () {
     if (!/^Peer codex:c5f8 handed you a task — it sits with you until you answer or hand it back$/.test(bigIdea))
       return "Big Idea is not the template L1: " + JSON.stringify(bigIdea);
@@ -344,9 +342,11 @@ _grade G-a "a handoff renders Big Idea / Why / Next and the COMPLETION command" 
       return "the subject span is not tagged in place";
     if (raw.indexOf("unclear → ask the human") < 0) return "this fixture should sit at ladder step 0; the escalate branch is gone";
     if (raw.indexOf(" from codex:c5f8") < 0) return "the sender is not attributed in Why";
-    const want = "rally say resolve --tool <SELF> --ref fact_8c7_18cc1f5f --subject \"responded to handoff\" --json";
+    const want = "rally inbox --tool <SELF> --json";
+    if (raw.includes("say resolve") || !raw.includes("artifact --ref <id> --evidence <check>"))
+      return "handoff must stay open until linked evidence arrives";
     const got = nextSpan().split("claude_code:6c021b53-9c1e-4d2a-8f0b-2b7a1c9d3e5f").join("<SELF>");
-    if (got !== want) return "Next command is not suggested_commands[1]: " + JSON.stringify(got);
+    if (got !== want) return "Next command is not the targeted inbox read: " + JSON.stringify(got);
     if (raw.indexOf("rally check before-write") >= 0) return "Next advised the check probe (suggested_commands[0])";
     if (!msg.startsWith(process.env.PREAMBLE_MARK)) return "a ledger-derived message shipped with no trust preamble";
     return "";
@@ -376,7 +376,8 @@ fs.writeFileSync(process.argv[1], JSON.stringify({ data: { next: {
     subject: "CHANGELOG entry for 0.2.5 under the existing heading"
   },
   suggested_commands: [
-    "rally say resolve --tool @SELF@ --ref fact_8c7_18cc1f5f --subject \"responded to handoff\" --json"
+    "rally say resolve --tool @SELF@ --ref fact_8c7_18cc1f5f --subject \"responded to handoff\" --json",
+    "rally inbox --tool @SELF@ --json"
   ]
 }}}));
 ' "$sb/next.json"

@@ -3250,10 +3250,10 @@ function actorBig(raw, capital) {
 
 // Fixed, next.rs-authored double-quoted literals. They are stripped by exact
 // substring BEFORE tokenising, because a space-separated split cannot see
-// "responded to handoff" as one token -- without this every real command is
+// "resolved blocker" as one token -- without this every real command is
 // rejected and the fallback always fires.
 const BRIEF_FIXED_QUOTED = [
-  "\"responded to handoff\"", "\"resolved blocker\"", "\"done\"",
+  "\"resolved blocker\"", "\"done\"",
   "\"reviewed artifact\"", "\"clarify handoff\"", "\"<verification>\"",
   "\"<needed context>\"", "\"<next checkpoint>\"", "\"act on next\"",
   "\"lease expired; released\"", "\"done: <what landed>\""
@@ -3315,11 +3315,9 @@ function safeCommand(s) {
   return owed === "";
 }
 
-// suggested_commands is ordered [check before-write per scope..., <completion>].
-// Taking [0] would advise a CHECK where the reader needs the COMPLETION, so the
-// entry is selected by the completion prefix for the action, then validated.
+// Select the action-specific command. An older CLI can suggest an immediate
+// resolve for outstanding work. Never surface that as a handoff instruction.
 const ACTION_CMD_PREFIX = {
-  respond_to_handoff: "rally say resolve",
   resolve_owned_blocker: "rally say resolve",
   continue_or_release_claim: "rally say release",
   release_or_renew_claim: "rally say release",
@@ -3330,6 +3328,10 @@ const ACTION_CMD_PREFIX = {
 function pickCommand(action, bnext) {
   const prefix = ACTION_CMD_PREFIX[action];
   const list = Array.isArray(bnext.suggested_commands) ? bnext.suggested_commands : [];
+  if (action === "respond_to_handoff") {
+    const inbox = "rally inbox --tool " + BRIEF_SELF + " --json";
+    if (list.includes(inbox) && safeCommand(inbox)) return { cmd: inbox, fell_back: false };
+  }
   if (prefix) {
     for (const c of list) {
       if (typeof c === "string" && c.indexOf(prefix + " ") === 0 && safeCommand(c)) {
@@ -3555,7 +3557,8 @@ function composeBrief() {
       if (fid) p.push(ident(fid, 60) + (sender ? " from " + actorRef(sender) : ""));
       return p.join(" · ");
     };
-    act = cmdSpan + (picked.fell_back ? " for the details" : " when it\u0027s done");
+    act = cmdSpan + (picked.fell_back ? " for the details"
+      : " accept if authorized, post working and artifact --ref <id> --evidence <check>");
     if (sender) waitBranch = "not yours? hand it back to " + actorRef(sender);
     escalate = "unclear → ask the human";
   } else if (sit === "claim_open_queue_item") {
@@ -3592,7 +3595,7 @@ function composeBrief() {
       ? ident(factId, 60) + (scopes.length ? " covers " + ident(scopes[0], 60) + (scopes.length > 1 ? " +" + (scopes.length - 1) + " more" : "") : "")
       : "";
     act = cmdSpan + (picked.fell_back ? " for the details" : " if you are finished there");
-    waitBranch = "still working there? `rally status post --tool " + BRIEF_SELF + " --state working --json` renews it";
+    waitBranch = "still working there? `rally status post --tool " + BRIEF_SELF + " --state working --file <path> --intent <intent> --json` renews it";
   } else if (sit === "clarify_handoff") {
     big = "Your handoff to " + actorBig(fact.target || fact.tool, false)
       + " is too thin to act on — they\u0027ll guess or stall until you add context";
@@ -3603,7 +3606,7 @@ function composeBrief() {
       return p.join(" · ");
     };
     act = cmdSpan + (picked.fell_back ? " for the details" : " with what they need");
-    waitBranch = "they\u0027ve already replied? wait, then resolve";
+    waitBranch = "they\u0027ve already replied? verify their evidence before closing";
   } else if (sit === "review_artifact") {
     big = actorBig(fact.tool, true)
       + " posted something for review — it stays unverified until someone reads it";

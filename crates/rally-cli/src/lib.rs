@@ -23874,6 +23874,9 @@ fn add_capability_discovery(command: &str, value: &mut Value) {
             "probe": "rally routes --probe <exact-actor> --tool <sender> --json",
             "policy": "Use the shared route projection; presence or queued delivery does not establish live prompt receipt. Installation requires explicit user approval."
         });
+        if let Some(guide) = next::lifecycle_guide(command, &value["data"]) {
+            value["data"]["capability_discovery"]["lifecycle"] = guide;
+        }
     }
 }
 

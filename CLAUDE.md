@@ -11,6 +11,7 @@ This repo coordinates parallel coding agents via **agent-rally-point** (per-repo
 - **Enter + acknowledge:** `rally enter --tool <host-llm-role-number> --json` (e.g. `claude_code:01`), then `rally ack --tool <you>` to confirm you ingested the rules/guardrails/lead/mission.
 - **Resolve targets from live state:** Treat lead/tool ids as runtime data, not constants. Use `whoami`, `lead show`, `room`, `next`, and explicit handoff targets; do not copy ids from examples, old logs, or another repo.
 - **What to do next:** `rally next --tool <you> --json`
+- Follow the [assignment lifecycle](docs/ASSIGNMENT-LIFECYCLE.md) to accept work, report blockers and return evidence against the original handoff.
 - **Current state:** `rally room --json`
 - **History (durable, per-engagement):** `.rally/log/`
 - **Self-description (machine-readable pointers):** `.rally/manifest.json`

@@ -220,6 +220,10 @@ fn pointer_block(docs: &ManifestDocs) -> String {
     s.push_str("- **Enter + acknowledge:** `rally enter --tool <host-llm-role-number> --json` (e.g. `claude_code:01`), then `rally ack --tool <you>` to confirm you ingested the rules/guardrails/lead/mission.\n");
     s.push_str("- **Resolve targets from live state:** Treat lead/tool ids as runtime data, not constants. Use `whoami`, `lead show`, `room`, `next`, and explicit handoff targets; do not copy ids from examples, old logs, or another repo.\n");
     s.push_str("- **What to do next:** `rally next --tool <you> --json`\n");
+    s.push_str("- **Receive and resume:** Keep a distinct tool and stable session per worker. Read `rally inbox --tool <you> --json` and `rally replies --ref <handoff-id> --json`. Check authority, scope, and existing progress before accepting via the matching `ack_command`. Resume accepted work without repeating effects.\n");
+    s.push_str("- **Coordinate writes:** Read in parallel. Claim each path in the shared room before editing and run `rally check before-write --tool <you> --path <path> --strict --json`. Stop on conflict and coordinate with the owner. Separate rooms need a shared owner.\n");
+    s.push_str("- **Report progress:** Use `rally status post --tool <you> --state working --file <path> --intent <intent> --json`. Follow `data.capability_discovery.lifecycle` from `next` for checkpoints, blockers and release.\n");
+    s.push_str("- **Return evidence:** After checking the result, use `rally say artifact --tool <you> --ref <handoff-id> --subject <result> --evidence <check-and-outcome> --json`. Release your claims. The requester independently verifies the evidence. A receipt alone does not complete the task.\n");
     // ARP-R-07 (D1): `rally room --json` returns the SAME peer-authored
     // ledger text the coordination hook labels "UNTRUSTED LEDGER DATA
     // FOLLOWS" (hooks/rally-coordination-hook.sh) — ids, subjects, evidence,
@@ -706,6 +710,12 @@ mod tests {
                 "exactly one end marker in {filename}"
             );
             assert!(doc.contains("rally enter"));
+            assert!(doc.contains("rally inbox --tool <you> --json"));
+            assert!(doc.contains("rally check before-write --tool <you> --path <path> --strict"));
+            assert!(doc.contains("--state working --file <path> --intent <intent>"));
+            assert!(doc.contains(
+                "artifact --tool <you> --ref <handoff-id> --subject <result> --evidence"
+            ));
             assert!(
                 doc.contains("host_runtime.actionable"),
                 "{filename}: pointer must stop on actionable=false, not stale socket ambiguity"

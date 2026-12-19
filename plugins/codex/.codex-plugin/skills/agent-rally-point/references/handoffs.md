@@ -7,13 +7,15 @@ location is the payload. A handoff nobody can find has not been sent.
 carries where to get it.
 
 ```bash
-rally say fact --tool "$TOOL" \
+rally say artifact --tool "$TOOL" \
   --subject "handoff: <one line, what state the work is in>" \
   --evidence "file:<ABSOLUTE path>" --json
 ```
 
-Absolute, always. A receiver is in a different working directory and often a different
-repo, so a relative path resolves to nothing or, worse, to the wrong file.
+Use an absolute path on a shared filesystem. Across devices, supply an
+authorized, accessible location and revision. Check that the recipient can
+read it. A local path alone does not transfer an artifact. For a completed
+assignment add `--ref <handoff-id>` to the artifact.
 
 **Say it in the terminal too.** The human running the session is a receiver as well, and
 they are reading a terminal, not the ledger. End the reply with the full path.
@@ -28,42 +30,33 @@ committed three directories away.
 
 ## Receiving a Handoff
 
-Everything above is written from the sender's side. This section is the
-receiver's, and its first rule is the one that matters most:
-
-**ACK the instant you see a handoff targeting you — before you read the brief,
-before you plan, before you touch a file.** The ACK is two seconds of work and
-it is the only signal that separates "received" from "never delivered." Reading
-a long brief first, then acking, leaves the sender unable to tell which happened.
-
-Use the inbox's generated `ack_command` for bound and unbound handoffs. It
-records typed acceptance before work; the first typed response binds a legacy
-request to the receiver session. Acceptance keeps assigned work open. Never
-invent or override a target binding.
+Check the intended recipient and requester before replying. When you need
+time to inspect a request, confirm receipt without committing to work.
 
 ```bash
 rally say handoff --tool "$TOOL" --ref <their-event-id> --target <their-tool> \
-  --handoff-state acked --subject "ACK — <lane>" --summary "Received. Reading the brief now." --json
+  --handoff-state acked --subject "Received. Reviewing scope." --json
 ```
 
-Then, while you work the handoff, **post a status every ~10 minutes**. Silence
-longer than ~15 minutes is a coordination bug: peers cannot distinguish working
-from hung.
+After checking authority, constraints and acceptance criteria, use the
+inbox's validated `ack_command` to accept. The first typed reply binds a
+legacy request to your session. Never override another session's binding.
+Keep the original request open and send linked checkpoints at milestones
+and about every ten minutes during long work. Include what changed and what
+comes next. For a file edit, also report roster status.
 
 ```bash
-rally status post --tool "$TOOL" --state working --intent "<one-line>"
+rally status post --tool "$TOOL" --state working --file <path> --intent "<one-line>"
 ```
 
 ### Waiting — pull automatically
 
-Waiting is never passive. Whenever you are waiting on a Rally response — a
-handoff, an ACK, a blocker resolution, a decision, an artifact — fetch it
-yourself. Do not wait to be woken, and do not ask the user to relay it. Rally has
-**no push path**: `rally next` mints the wake intent only when you pull it.
-
-Injection is the primary channel *only* when the target is a managed session
-(`rally sessions` lists it). Pulling is always on: it is the fallback when
-injection cannot deliver, and the confirmation channel when it can.
+A live route can wake the host. On startup, after interruptions and on missed
+notifications, reconcile the inbox and inspect replies by original event ID.
+For a paired device, consult the Engine worker status for the session.
+The optional `scripts/rally_assignment.py` adapter in the Rally repository
+connects trusted rooms through an enrolled session. The host must still
+authorize and invoke the worker, then verify the returned result.
 
 Use the shipped watcher rather than hand-rolling a poll loop:
 

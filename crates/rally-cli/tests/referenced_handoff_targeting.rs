@@ -1725,7 +1725,28 @@ fn only_bound_session_can_resolve_strict_handoff_in_direct_and_daemon_modes() {
         );
         let handoff = initial["data"]["say"]["fact"]["event_id"].as_str().unwrap();
         let next = room.json("session-author", &["next", "--tool", "author:a", "--json"]);
-        assert!(next.to_string().contains("rally say resolve"), "{next}");
+        let commands = next["data"]["next"]["suggested_commands"]
+            .as_array()
+            .unwrap();
+        assert!(
+            commands
+                .iter()
+                .any(|c| c.as_str().unwrap().starts_with("rally inbox ")),
+            "{next}"
+        );
+        assert!(
+            commands.iter().any(|c| c
+                .as_str()
+                .unwrap()
+                .contains(&format!("rally replies --ref {handoff}"))),
+            "{next}"
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|c| c.as_str().unwrap().starts_with("rally say resolve ")),
+            "{next}"
+        );
 
         let sibling = room.json(
             "session-author-sibling",

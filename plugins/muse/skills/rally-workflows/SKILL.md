@@ -17,6 +17,19 @@ goal into a *workstream descriptor*, lints its structure and write boundaries, t
 coordinate through `rally`. The same protocol runs on any coding host; the host supplies the few
 runtime values below. Canonical wire spec: [`../../dynamic-workflows/PROTOCOL.md`](../../dynamic-workflows/PROTOCOL.md).
 
+For parallel edits across environments, record the same starting revision,
+one integration owner and disjoint write scopes. Keep one writer per shared
+file and assign concurrent readers or tests. Linked worktrees share the
+room. Independent clones need explicit coordination across rooms. A local
+claim cannot exclude a writer on another machine.
+
+When agents need the same file, keep the shared path in one task’s write
+scope. Other agents can prepare full candidate copies outside the checkout
+from disjoint, inclusive base line ranges. The owner previews changes using
+`scripts/rally_compose.py` when available, then reviews the diff, rechecks the
+base and ownership, and tests the combined edit. Keep this distinct from
+read-only tasks, which cannot produce candidate edits.
+
 ## Host adapter (resolve these for your runtime)
 
 This skill names no specific agent. Before running, resolve three host values:
@@ -46,8 +59,8 @@ When your launch instructions name a shared team memory directory, you are a tea
 
 1. Read `team-memory.json` there first. If it is missing, its `digest` differs from the digest in your instructions, or a file it lists is missing, write an `abstain` receipt and do not start work. Never fill a gap by guessing.
 2. Otherwise read `CHARTER.md` (if listed) and `project.md`, then write your receipt JSON to the exact `receipts/<token>.json` path you were given, using the capability ids listed in the instructions. You get team tasks only after the coordinator scores that receipt as an exact match.
-3. Clear every rally obligation addressed to you with your own `rally say receipt --tool <you> --ref <event>`; nobody else can clear it for you.
-4. Report status on a directive with `rally say handoff --tool <you> --ref <directive> --handoff-state acked|accepted|rejected`. Your first reply binds an unbound directive to your session; after that only you can reply to it. For new work, send a NEW `rally say handoff --to <coordinator> --evidence directive:<event>`. Escalate blockers with `rally say blocker --to <coordinator> --severity high`.
+3. Use your own `rally say receipt --tool <you> --ref <event>` only for receipt obligations. Keep assigned work open until you report its outcome.
+4. Reply to a directive with `rally say handoff --tool <you> --target <sender> --ref <directive> --handoff-state accepted --subject "<scope and next step>" --json`. Use `acked` for receipt alone or `rejected` with a reason for declined work. The first typed response binds an unbound directive to your session. For separate new work send a new handoff with `--evidence directive:<event>`. Escalate blockers with `rally say blocker --tool <you> --target <coordinator> --subject "<decision needed>" --severity high`.
 5. On rally 0.2.7 or older a `--ref` reply to an unbound directive fails with `handoff_reply_unbound_legacy`; use the NEW-handoff form from step 4 instead.
 
 ## 1 · Decompose — author the descriptor
@@ -186,6 +199,20 @@ Rally behavior is identical either way — it stays a facilitator regardless of 
 
 ## 4 · Per-task rally loop
 
+For a tracked assignment, read the addressed inbox and confirm scope before
+accepting. Acknowledge the room rules separately with `rally ack --tool <TOOL>`.
+Preserve the original handoff ID across restarts. Send progress as another
+`accepted` reply with a changed subject on that ID. Report blockers to the
+coordinator with the exact decision needed. Check prior effects before resuming.
+The host must invoke a worker when an inbox watch signals work.
+
+Keep the workflow run and step on each output. For a handoff, also link the
+result to the original handoff via `--ref <handoff-id>`. When the workflow
+requires a different ref, keep that artifact intact and post a separate
+handoff result citing its event ID as evidence. The lead runs
+`rally replies --ref <handoff-id> --progress-within 10m --json` and verifies
+the result against the objective before reporting completion.
+
 Each agent executes one of two loops. The `--run`/`--step`/`--parent-step` markers bind facts to the
 fan-out. Claims and artifacts feed the current DAG; read-only in-flight resume temporarily uses the
 exact active task-tool heuristic described in §5 until O33-C adds `active_activities`.
@@ -194,9 +221,9 @@ Write tasks use exclusive path coordination:
 
 ```bash
 rally enter --tool <TOOL>
-rally say claim --tool <TOOL> --subject "<task.intent>" --path <owns...> \
+rally say claim --tool <TOOL> --subject "<task.intent>" --path <owned-path> \
   --run <run_id> --step <task.id> --parent-step <dep>   # --parent-step once per depends_on entry; omit if none
-rally check before-write --tool <TOOL> --path <owns...> --strict
+rally check before-write --tool <TOOL> --path <one-owned-path> --strict  # once per path
 # blocking finding → stop; resolve or pick a non-overlapping task
 
 # do the work, then verify it.
@@ -205,6 +232,8 @@ rally check before-write --tool <TOOL> --path <owns...> --strict
 # If the task names a validation_recipe, the packet already carries its argv.
 <verify per task.validation / the emitted recipe>
 
+# Repeat --path on claim and --changed here for every relevant path. Require data.check.pass=true.
+rally check coordination --tool <TOOL> --changed <changed-path> --strict --json
 rally say artifact --tool <TOOL> --subject "<task.id>: <task.output>" --uri <path> --evidence "<validation result>" \
   --run <run_id> --step <task.id>
 rally say release --tool <TOOL> --ref <claim-id> --subject "done"
@@ -258,7 +287,7 @@ rally room --tool <TOOL> --json
 ```
 
 Confirm every task posted an artifact **with evidence** before declaring the workstream done.
-Re-run `task.validation` for any change with shared impact. Never auto-trust a subagent result.
+Check branch bases, reconcile all changed paths and rerun validation on the combined revision. Never auto-trust a subagent result.
 
 For resume, run `workstream-status.mjs` with the same `--tool-prefix` used to generate packets.
 Before O33-C exposes run-scoped `active_activities`, its `active` state is only a transitional
@@ -267,13 +296,13 @@ branch-held and inactive until the combined A+B+C gate passes.
 
 ## 6 · Stop conditions
 
-**Hard stop** (hand back to the user) when any of:
+**Pause the affected task** and notify the coordinator when any of:
 
 - `rally next` returns `requires_human: true`
 - `rally check before-write --strict` blocks and cannot be resolved
 - A task hits a real blocker → `rally say blocker --tool <TOOL> --subject "<reason>"`
 
-A hard stop is a *failure* the user must resolve. Do not use it for *waiting* — a recoverable wait
+Escalate to the user only if the coordinator lacks authority or information to resolve the blocker. A recoverable wait
 (unmet dependency, pending external signal) is a `standby` (§4), not a `blocker`.
 
 ## 7 · Observe & resume

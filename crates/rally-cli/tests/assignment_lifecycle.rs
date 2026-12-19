@@ -273,3 +273,102 @@ fn unavailable_route_requires_explicit_local_intent() {
         1
     );
 }
+
+#[test]
+fn worker_guide_preserves_assignment_through_progress_until_evidence() {
+    let s = ChannelSandbox::spawn();
+    let actor = "fixture:r";
+    let sent = run(
+        &s,
+        "sender",
+        &[
+            "say",
+            "handoff",
+            "--tool",
+            "fixture:s",
+            "--target",
+            actor,
+            "--subject",
+            "review $(touch trap)",
+            "--deliver",
+            "local",
+        ],
+    );
+    let id = sent["say"]["fact"]["event_id"].as_str().unwrap();
+    let enter = run(&s, "receiver", &["enter", "--tool", actor]);
+    assert_eq!(
+        enter["capability_discovery"]["lifecycle"]["next"],
+        serde_json::json!(["rally", "next", "--tool", actor, "--json"])
+    );
+    run(&s, "receiver", &["ack", "--tool", actor]);
+    let read = || run(&s, "receiver", &["next", "--tool", actor]);
+    let next = read();
+    let guide = &next["capability_discovery"]["lifecycle"]["handoff"];
+    assert_eq!(guide["event_id"], id);
+    assert!(!guide.to_string().contains("touch trap"));
+    assert!(guide["first"].as_str().unwrap().contains("ack_command"));
+    assert!(
+        !next["next"]["suggested_commands"]
+            .to_string()
+            .contains("resolve")
+    );
+    assert_eq!(next["next"]["completion"]["record_kind"], "artifact");
+    let invoke = |action: &str, reference: &str| {
+        let argv = guide["argv_templates"][action].as_array().unwrap();
+        let args: Vec<_> = argv[1..argv.len() - 1]
+            .iter()
+            .map(|v| match v.as_str().unwrap() {
+                "<path>" => "review.txt",
+                "<claim-id>" | "<blocker-id>" => reference,
+                "<intent>" => "review file",
+                "<progress or decision needed>" => "review started",
+                "<result>" => "review complete",
+                "<check and outcome>" => "checked review.txt",
+                "<reason>" => "finished",
+                "<decision needed>" => "confirm scope",
+                arg => arg,
+            })
+            .collect();
+        run(&s, "receiver", &args)
+    };
+    invoke("checkpoint", "");
+    let resume = read();
+    assert_eq!(resume["next"]["inbox"]["accepted_open"], 1);
+    assert!(
+        resume["capability_discovery"]["lifecycle"]["handoff"]["first"]
+            .as_str()
+            .unwrap()
+            .contains("resuming")
+    );
+    let claim = invoke("claim", "");
+    invoke("check", "");
+    invoke("working", "");
+    let blocker = invoke("blocker", "");
+    let bid = blocker["say"]["fact"]["event_id"].as_str().unwrap();
+    invoke("blocked", bid);
+    run(
+        &s,
+        "receiver",
+        &[
+            "say",
+            "resolve",
+            "--tool",
+            actor,
+            "--ref",
+            bid,
+            "--subject",
+            "scope confirmed",
+        ],
+    );
+    invoke("result", "");
+    invoke(
+        "release",
+        claim["say"]["fact"]["event_id"].as_str().unwrap(),
+    );
+    let result = run(&s, "sender", &["replies", "--ref", id]);
+    assert_eq!(
+        result["replies"]["rows"][0]["assignment"]["next_action"],
+        "verify_evidence"
+    );
+    assert!(read()["capability_discovery"]["lifecycle"]["handoff"].is_null());
+}

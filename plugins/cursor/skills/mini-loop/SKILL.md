@@ -20,6 +20,12 @@ Use it per task inside a Rally Flow fan-out (the per-task loop in `rally-workflo
 each task is checked against **its own** `validation` and `output` contract before it posts an
 artifact, so a wrong-but-plausible result gets caught at the task, not at integration.
 
+For a tracked handoff, preserve its ID and scope throughout the loop. Check
+for prior work and a changed base before restarting. Verify that the actual diff stays within the claimed paths and preserves other agents’ edits. Report progress or a blocker to the requester
+on that assignment. Return the checked output with the actual validation result
+and any remaining limits. The requester independently verifies the evidence.
+Neither an ACK nor a model repeating the expected text proves completion.
+
 ## The loop
 
 Run these four steps for the single task you were handed. The task packet gives you `intent`,

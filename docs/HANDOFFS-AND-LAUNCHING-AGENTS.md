@@ -5,6 +5,8 @@ Practical guide for handing a build off to a fresh agent session and launching
 managed agents into a Rally room. Distilled from a live run (2026-05-31 Easy
 Terminal redesign).
 
+See the [assignment lifecycle](ASSIGNMENT-LIFECYCLE.md) for same-file proposals and the optional cross-device adapter.
+
 ## TL;DR
 
 ```bash
