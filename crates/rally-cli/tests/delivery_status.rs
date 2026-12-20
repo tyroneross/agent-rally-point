@@ -378,3 +378,86 @@ fn a_dry_run_reports_itself_and_writes_nothing() {
         "a dry run must not write a wake fact"
     );
 }
+
+/// A ledger-only inject names the exact Directive it queued on its wake fact
+/// (`directive_seq:<n>`), and that seq is the Deliver directive actually in the
+/// target's inbox. Easy Terminal's router reads this to tell "queued, nobody
+/// wrote to a pane" from a live inject; without it every Deliver directive
+/// looks delivered and the recipient is never woken (wake-test case 3).
+#[test]
+fn a_ledger_only_wake_names_the_directive_it_queued() {
+    let sandbox = ChannelSandbox::spawn();
+    let target = unique_name("absent-target");
+    let envelope = sandbox.rally_json(&[
+        "inject",
+        &target,
+        "--json",
+        "--text",
+        "which directive is this?",
+        "--tool",
+        "sender:01",
+    ]);
+    let inject = &envelope["data"]["inject"];
+    let seq = inject["directive_seq"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("ledger path must report its directive seq: {inject}"));
+
+    let facts = wake_facts(&sandbox.rally_dir());
+    assert_eq!(facts.len(), 1, "one wake fact: {facts:?}");
+    assert_eq!(
+        recorded_reason(&facts[0]).as_deref(),
+        Some("queued_no_managed_session")
+    );
+    let named: Vec<&str> = facts[0]["evidence"]
+        .as_array()
+        .expect("evidence array")
+        .iter()
+        .filter_map(|e| e.as_str()?.strip_prefix("directive_seq:"))
+        .collect();
+    assert_eq!(
+        named,
+        vec![seq.to_string().as_str()],
+        "exactly one exact attempt reference: {}",
+        facts[0]
+    );
+
+    let inbox = fs::read_dir(sandbox.rally_dir().join("inbox"))
+        .expect("inbox dir")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+        .flat_map(|p| {
+            fs::read_to_string(p)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .filter_map(|l| serde_json::from_str::<Value>(&l).ok())
+        .find(|d| d["seq"].as_u64() == Some(seq))
+        .unwrap_or_else(|| panic!("directive seq {seq} must exist in the inbox"));
+    assert_eq!(inbox["to"].as_str(), Some(target.as_str()));
+    assert_eq!(inbox["kind"].as_str(), Some("deliver"));
+}
+
+/// A dry run queues nothing, so its wake fact must not name an attempt.
+#[test]
+fn a_dry_run_wake_names_no_directive() {
+    let sandbox = ChannelSandbox::spawn();
+    let envelope = sandbox.rally_json(&[
+        "inject",
+        "claude_code",
+        "--json",
+        "--dry-run",
+        "--text",
+        "plan only",
+        "--tool",
+        "sender:01",
+    ]);
+    let wake = &envelope["data"]["inject"]["wake_intent"];
+    let text = wake.to_string();
+    assert!(
+        !text.contains("directive_seq:"),
+        "dry run must not name an attempt: {wake}"
+    );
+}
