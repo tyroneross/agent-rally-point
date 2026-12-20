@@ -13,6 +13,7 @@ either direction fails before it can pass a release.
 from __future__ import annotations
 
 import importlib.util
+import runpy
 import stat
 import subprocess
 import sys
@@ -181,6 +182,12 @@ class ConformanceTest(unittest.TestCase):
 
 
 class RealRepoTest(unittest.TestCase):
+    def test_public_inventory_matches_command_table_before_build(self):
+        checker = load_checker_module()
+        commands = checker.load_command_table(ROOT / "crates/rally-cli/src/cli.rs")
+        inventory = runpy.run_path(str(ROOT / "scripts/check-public-workflows.py"))["load_inventory"]()
+        self.assertCountEqual(inventory.elements(), commands)
+
     def test_repo_docs_conform_against_table_derived_stub(self):
         """The real repo's docs/skills/hooks/config scan clean.
 

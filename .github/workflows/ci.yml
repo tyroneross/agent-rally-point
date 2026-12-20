@@ -64,6 +64,9 @@ jobs:
       # and CI rustfmt/clippy agree — a moving toolchain drifts rustfmt output and
       # makes the fmt gate flaky. Keep this pin in lockstep with rust-toolchain.toml
       # and scripts/run-quality-gate.sh's RALLY_QG_TOOLCHAIN default.
+      - name: Check documented commands against source before compiling
+        run: python3 tests/scripts/test_check_command_conformance.py RealRepoTest
+
       - name: Install Rust toolchain (pinned)
         uses: dtolnay/rust-toolchain@1.95.0
         with:

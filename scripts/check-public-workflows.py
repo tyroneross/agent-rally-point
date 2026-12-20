@@ -17,10 +17,7 @@ def require(ok, label):
         sys.exit("FAIL " + label)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bin", type=Path, required=True)
-    binary = parser.parse_args().bin.resolve(strict=True)
+def load_inventory():
     inventory = Counter()
     for line in (ROOT / "docs/PUBLIC-WORKFLOWS.md").read_text().splitlines():
         if not line.startswith("| ") or line.startswith("| Workflow |"):
@@ -31,6 +28,14 @@ def main():
         for name in (source, test):
             path = (ROOT / name).resolve()
             require(ROOT in path.parents and path.is_file(), f"missing public file {name}")
+    return inventory
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bin", type=Path, required=True)
+    binary = parser.parse_args().bin.resolve(strict=True)
+    inventory = load_inventory()
     help_text = subprocess.check_output([binary, "--help"], text=True)
     advertised = set(re.findall(r"^  rally ([a-z][a-z-]*)\b", help_text, re.M)) - {"help"}
     require(advertised == set(inventory), f"help/inventory mismatch {sorted(advertised ^ set(inventory))}")

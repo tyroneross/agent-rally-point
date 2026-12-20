@@ -13,6 +13,7 @@ For one feature across several tools, use the [assignment lifecycle](ASSIGNMENT-
 | Identity and participation | whoami enter ack hooks hook | crates/rally-cli/src/hooks_config.rs | crates/rally-cli/tests/init_consumer_repo.rs | Settings explain their source. Explicit user off wins. |
 | Work ownership | check claims claims-refresh owners self-exit-check | crates/rally-cli/src/claim_authority.rs | crates/rally-cli/tests/claim_lifecycle_authority.rs | An active exclusive claim prevents a conflicting strict write. |
 | Messaging | say inbox replies retract | crates/rally-cli/src/lib.rs | crates/rally-cli/tests/inbox_multi_tool.rs | Reading a handoff does not acknowledge it. |
+| Same-machine stream | local-stream | crates/rally-cli/src/local_stream.rs | crates/rally-cli/tests/local_stream.rs | Direct messages replay in order. Conflicting retries fail and replies stay tied to the original message. |
 | Automatic handoffs | delivery | crates/rally-cli/src/delivery_local.rs | tests/scripts/test_delivery_local.sh | The worker delivers addressed work to an eligible managed session. |
 | Coordination | room next status watch recent lead mission board backlog decisions artifacts risks dag wake-due | crates/rally-cli/src/lib.rs | crates/rally-cli/tests/cli_guardrails.rs | Local room state and projections remain accessible. |
 | History and diagnostics | retrospective rotate migrate-legacy check-ci | crates/rally-cli/src/store.rs | crates/rally-cli/src/lib.rs | Preserve the ledger and distinguish errors from empty results. |
@@ -30,10 +31,11 @@ For one feature across several tools, use the [assignment lifecycle](ASSIGNMENT-
 
 ## Reproduce
 
-Run from the source root with the pinned Rust toolchain, Git and Python 3.9 or later. Fetch locked dependencies once before offline checks. Record the checkout SHA and the version of the tested binary.
+Run from a clean checkout of the revision under review with the pinned Rust toolchain, Git and Python 3.9 or later. Fetch locked dependencies once before offline checks. Record the checkout SHA and the version of the tested binary.
 
 ```sh
 git rev-parse HEAD
+python3 tests/scripts/test_check_command_conformance.py RealRepoTest
 cargo fetch --locked
 cargo build --locked --offline -p rally-cli
 python3 scripts/check-public-workflows.py --bin target/debug/rally
