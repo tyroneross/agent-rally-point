@@ -44,6 +44,8 @@ Start with recommendations to the lead. Compare work remaining on the critical p
 
 **Acceptance.** Recommend one worker for a fully serial chain. Test on unseen tasks with independent work, tightly coupled changes and constrained hardware. Compare recommendations against serial and fixed-width runs. Require repeatable time savings within quality and cost limits. Demonstrate at least one case where fewer workers finish sooner. Reassess after a dependency clears or resources change. Automatic changes to staffing require a separate policy decision.
 
+The [first delivery benchmark](docs/research/2026-12-19-delivery-benchmark.md) covers four proposals for one file with scripted coordination. Extend it to independent coding sessions, dependent changes, retries and cross-device recovery.
+
 ## How to measure success
 
 Use **elapsed time from assignment to a tested, integrated change**. For comparable runs, divide serial elapsed time by parallel elapsed time to report speedup. For independent tasks also report completed, accepted work per hour.

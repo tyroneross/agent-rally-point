@@ -82,6 +82,7 @@ jobs:
         run: |
           python3 tests/scripts/test_rally_compose.py
           python3 tests/scripts/test_rally_assignment.py
+          python3 tests/scripts/test_rally_delivery_bench.py
 
       - name: Docs-vs-CI claims lint
         run: python3 tests/scripts/test_docs_ci_claims.py

@@ -6,6 +6,8 @@ Rally remains a local, durable coordination protocol. Host names are metadata;
 handoff state and receiver identity determine receipt. A terminal transports a
 notification. Only a receiver-authored response proves acknowledgement.
 
+The [delivery benchmark](research/2026-12-19-delivery-benchmark.md) includes measured model time, coordination, composition and final checks on two Macs.
+
 ## Available interfaces
 
 | Capability | Interface | Reliability boundary |

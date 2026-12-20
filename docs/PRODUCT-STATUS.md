@@ -26,6 +26,8 @@
 | [Worktree planning](../crates/rally-cli/src/worktree_plan.rs) is read-only. The [composition helper](../scripts/rally_compose.py) previews complete proposals against explicit line ranges. [Tests](../tests/scripts/test_rally_compose.py) check refusal cases. | The owner chooses ranges, tests the result and applies it. Make preview and combined verification accessible through a supported workflow. Compare proposed boundaries with authorized scope before allowing edits. |
 | [Two-Mac trials](ASSIGNMENT-LIFECYCLE.md#what-the-two-mac-trial-demonstrated) included two agents editing different functions, a competing claim and independent review. Each combined fixture passed 40,602 checks. | One comparison measured 53 seconds parallel and 93 seconds serial with different skill setup. It excluded integration and review. Establish a matched baseline through final verification before claiming a delivery speedup. |
 
+The [installed benchmark pilot](research/2026-12-19-delivery-benchmark.md) subsequently measured 1, 2 and 4 concurrent model requests through integration. Autonomous coding performance and optimal staffing remain open.
+
 ## Independent review and decisions
 
 Fable 5.2 independently inspected the baseline source, tests and plans. It did not execute tests or review every skill. Its proposed order was a matched benchmark, a CLI composition preview with tests, advisory team sizing, live host qualification and shared authority across clones.
