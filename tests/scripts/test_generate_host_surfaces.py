@@ -614,8 +614,13 @@ class GenerateHostSurfacesTests(unittest.TestCase):
                     if resolved.suffix.lower() == ".md" and resolved not in visited:
                         pending.append(resolved)
             self.assertEqual(unresolved, [])
-            self.assertEqual(len(visited), 14)
-            self.assertEqual(local_edges, 22)
+            self.assertIn(artifact / "skills/rally-session-handoff/SKILL.md", visited)
+            self.assertIn(
+                artifact / "skills/rally-session-handoff/references/recall-comparison.md",
+                visited,
+            )
+            self.assertEqual(len(visited), 16)
+            self.assertEqual(local_edges, 23)
 
     def test_packaged_workflow_commands_run_from_empty_consumer_repo(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -20,6 +20,7 @@
   "skills": [
     "./skills/agent-rally-point",
     "./skills/mini-loop",
+    "./skills/rally-session-handoff",
     "./skills/rally-workflows"
   ],
   "hooks": "./hooks/cursor.json"
