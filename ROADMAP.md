@@ -1,6 +1,8 @@
 <!-- SPDX-FileCopyrightText: 2026 Tyrone Ross, Jr | SPDX-License-Identifier: Apache-2.0 -->
 # Rally product roadmap
 
+[Local main integration plan](docs/plans/2026-12-19-local-main.md) · [Preferred process](docs/PREFERRED-PROCESS.md) · [North Star history](docs/NORTH-STAR-HISTORY.md)
+
 **Ship faster by enabling multiple agents to coordinate and work in parallel on the same codebase, across any LLM, any editor, and any environment.**
 
 The [North Star](NORTH_STAR.md) sets the goal. This plan defines what to build and how to decide whether it helps. The [implementation assessment](docs/PRODUCT-STATUS.md) separates available behavior from gaps. Priorities describe the order of investment. They carry no release dates.
