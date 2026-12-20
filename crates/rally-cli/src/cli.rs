@@ -1037,6 +1037,7 @@ pub(crate) const COMMANDS: &[&str] = &[
     "retrospective",
     "rotate",
     "status",
+    "local-stream",
     "watch",
     "migrate-legacy",
     "doctor",

@@ -25080,6 +25080,8 @@ fn help_text() -> String {
         "",
         "  rally status --global [--json]",
         "  rally delivery --json  # Run automatic delivery in an enrolled room",
+        "  rally local-stream --tool <id> [--messages|--listen|--consume|--receipts]",
+        "    exchange same-machine messages and receipts over JSON lines. See rally local-stream --help for frames.",
         "  rally watch [--tool <id>] [--interval <secs=5>] [--max-interval <secs=300>] [--on-activity <cmd>]",
         "              [--once] [--duration-hours <h>] [--json] [--print-launchd] [--print-systemd]",
         "              [--poll] [--ack-file <path>]",
