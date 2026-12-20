@@ -6,7 +6,7 @@
 - **Parallel by default.** Start independent work together. The lead chooses team size based on dependencies, capacity and the cost of coordination.
 - **Clean integration.** Preview overlapping proposals and have one owner apply and test the combined result.
 
-The local CLI works without a server. See the [North Star](NORTH_STAR.md), [current capabilities](docs/PRODUCT-STATUS.md) and [roadmap](ROADMAP.md).
+The local CLI works without a server. See the [North Star](NORTH_STAR.md) · [Change history](docs/NORTH-STAR-HISTORY.md) · [Preferred process](docs/PREFERRED-PROCESS.md), [current capabilities](docs/PRODUCT-STATUS.md) and [roadmap](ROADMAP.md).
 
 Suppose Claude Code claims `src/parser.rs` while Codex reviews the tests. Codex can still read the parser. If it checks for permission to edit the same file, a strict check exits with code **4** until Claude releases the claim. Both agents can look up the claim by ID.
 

@@ -1,5 +1,7 @@
 # AGENTS.md
 
+Read [the canonical North Star](NORTH_STAR.md) and [preferred process](docs/PREFERRED-PROCESS.md). The owner-approved wording takes precedence over older project summaries. Record even incremental changes in [the version history](docs/NORTH-STAR-HISTORY.md) with explicit owner approval.
+
 This file is read by coding agents on entry. The rally pointer below tells agents where to coordinate and which deeper docs to load.
 
 <!-- rally:start -->

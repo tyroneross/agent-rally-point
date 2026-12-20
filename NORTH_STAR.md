@@ -5,26 +5,36 @@
 
 **Ship faster by enabling multiple agents to coordinate and work in parallel on the same codebase, across any LLM, any editor, and any environment.**
 
-This is the product goal. The [implementation assessment](docs/PRODUCT-STATUS.md) shows what works today and where an operator still coordinates the work.
+## How Rally makes this possible
 
-## One team across tools
+### 1. One team across tools
 
-- **Cross-environment teamwork.** Agents work together across models, applications, devices and locations.
-- **Shared awareness.** Each agent can see who owns the work, what changed and what peers plan to change.
-- **Direct coordination.** Agents exchange instructions, share progress, resolve blockers and hand off work without a person relaying messages.
+*Neon + Fable*
 
-## Parallel by default
+- **Cross-environment teamwork.** Agents work together regardless of model, application, device or location.
+- **Shared awareness.** Every agent knows who is working on what, what has changed and what is coming next.
+- **Direct coordination.** Agents exchange instructions, share progress, resolve blockers and hand off work independently.
 
-- **Speed through coordination.** Start independent work as soon as it is ready.
-- **Early warning.** Alert affected agents before overlapping plans lead to wasted effort.
-- **Adaptive concurrency.** Use as many agents as help the team finish sooner within its quality and resource limits.
-- **Minimal interruption.** Let unrelated work continue while agents resolve an overlap.
+### 2. Parallel by default
 
-## Clean integration
+*Fable + Codex*
 
-- **Same-file collaboration.** Let agents contribute to the same file without losing one another’s work.
-- **Conflict resolution.** Agree on boundaries early and recover when unexpected conflicts arise.
-- **Combined verification.** Test the complete change against the shared goal.
+- **Speed through coordination.** Independent work starts immediately.
+- **Early warning.** Agents discover potential conflicts before investing significant effort.
+- **Adaptive concurrency.** Put as many agents to work as can productively accelerate delivery.
+- **Minimal interruption.** Coordination affects only the agents and work involved.
+
+### 3. Clean integration
+
+*Neon + Codex*
+
+- **Same-file collaboration.** Multiple agents can contribute to the same file without losing each other’s work.
+- **Conflict resolution.** Agents coordinate overlapping changes and recover from unexpected conflicts.
+- **Combined verification.** Contributions come together into one tested, working result.
+
+## Applying the goal
+
+Choose concurrency based on actual delivery time, quality, dependencies, hardware, software and coordination costs. The [implementation assessment](docs/PRODUCT-STATUS.md) distinguishes current behavior from the goal.
 
 For example, two agents can work on different functions of a pricing module from the same revision. They test their changes in isolation. One integration owner checks the proposed edits against the agreed boundaries and tests the combined behavior. When both need to change the same lines, they coordinate before either replaces the other’s work.
 
@@ -54,3 +64,5 @@ A busy room should surface the work and decisions relevant to the current agent 
 Broader host support and larger rooms are design targets. Claims about a given host, delivery route, or fleet size depend on evidence from that setup. The current trust model covers trusted local agents under one operator. Easy Terminal is one host for managed sessions and delivery. Other hosts can use the same room protocol.
 
 [Current product and setup](README.md) · [Architecture](docs/RALLY_ARCHITECTURE.md) · [Protocol design](docs/PROTOCOL-NORTH-STAR.md) · [Trust model](docs/security/TRUST-MODEL.md)
+
+[Preferred process](docs/PREFERRED-PROCESS.md) · [Version history](docs/NORTH-STAR-HISTORY.md) · [Roadmap](ROADMAP.md)
