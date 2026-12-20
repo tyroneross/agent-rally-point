@@ -1182,3 +1182,98 @@ impl<T> TapMut for T {
         self
     }
 }
+
+/// A dry run says, per candidate, whether cleanup would remove it and which
+/// rule covers each leftover. A previous `--apply` reaped nothing and gave no
+/// reason until it had run.
+#[test]
+fn dry_run_names_the_rule_for_each_leftover_and_says_what_would_be_retained() {
+    if !git_available() {
+        return;
+    }
+    let (repo, _repo_guard) = tmp_dir("dry-run-leftovers");
+    init_repo(&repo);
+    fs::write(
+        repo.join(".gitignore"),
+        ".rally/\n.DS_Store\nvendor/\nnotes/\n",
+    )
+    .unwrap();
+    fixture_git(&repo, &["add", ".gitignore"]);
+    fixture_git(&repo, &["commit", "-m", "ignore"]);
+    fs::create_dir_all(repo.join(".rally")).unwrap();
+    fs::write(
+        repo.join(".rally/config.json"),
+        r#"{"worktree_cleanup": {"disposable_paths": ["vendor/zed", ".bookmark", "my folder"]}}"#,
+    )
+    .unwrap();
+    let merged_worktree = |session_id: &str| {
+        let wt = make_rally_worktree(&repo, session_id);
+        let file = format!("{session_id}.txt");
+        fs::write(wt.join(&file), b"work").unwrap();
+        fixture_git(&wt, &["add", &file]);
+        fixture_git(&wt, &["commit", "-m", "work"]);
+        merge_branch_into_main(&repo, &format!("rally/{session_id}"));
+        wt
+    };
+    let clean = merged_worktree("codex-clean-01");
+    fs::write(clean.join(".DS_Store"), b"finder").unwrap();
+    fs::create_dir_all(clean.join("vendor/zed")).unwrap();
+    fs::write(clean.join("vendor/zed/lib.rs"), b"fetched").unwrap();
+    let kept = merged_worktree("codex-kept-01");
+    fs::write(kept.join(".DS_Store"), b"finder").unwrap();
+    fs::create_dir_all(kept.join("notes")).unwrap();
+    fs::write(kept.join("notes/keep.md"), b"notes").unwrap();
+    let dirty = merged_worktree("codex-dirty-01");
+    fs::write(dirty.join("untracked.txt"), b"work").unwrap();
+
+    let report = rally_cli::worktree_gc::run_gc(rally_cli::worktree_gc::GcConfig {
+        repo_root: repo.clone(),
+        apply: false,
+        ttl_secs: 3600,
+        now_ts: None,
+        presence_facts: vec![],
+        managed_owners: Some(vec![]),
+        git_bin: "git".to_string(),
+        backend_liveness_probe: None,
+    })
+    .unwrap();
+    assert_eq!(report.candidates.len(), 3);
+    let note = |wt: &Path| {
+        report
+            .warnings
+            .iter()
+            .find(|line| line.contains(wt.to_str().unwrap()))
+            .unwrap_or_else(|| panic!("no dry-run note for {wt:?}: {:?}", report.warnings))
+            .clone()
+    };
+    let clean_note = note(&clean);
+    assert!(
+        clean_note.contains("would be removed: 2 disposable leftover(s)")
+            && clean_note.contains("host-cache 1")
+            && clean_note.contains("configured 1"),
+        "{clean_note}"
+    );
+    let kept_note = note(&kept);
+    assert!(
+        kept_note.contains("would be retained: 1 gitignored path(s) not disposable: notes/keep.md"),
+        "{kept_note}"
+    );
+    assert!(
+        note(&dirty).contains("would be retained: uncommitted or untracked files"),
+        "{}",
+        note(&dirty)
+    );
+    // A rejected entry is reported once, before anything is removed.
+    for entry in ["\".bookmark\"", "\"my folder\""] {
+        let hits = report
+            .warnings
+            .iter()
+            .filter(|line| line.contains("ignored worktree_cleanup") && line.contains(entry))
+            .count();
+        assert_eq!(hits, 1, "{entry}: {:?}", report.warnings);
+    }
+    assert!(
+        clean.exists() && kept.exists() && dirty.exists(),
+        "a dry run removes nothing"
+    );
+}

@@ -262,6 +262,39 @@ fn repo_config_path(repo_root: &Path) -> PathBuf {
     repo_root.join(".rally").join("config.json")
 }
 
+/// `worktree_cleanup.disposable_paths` from the repo's own
+/// `.rally/config.json`: extra gitignored paths that worktree cleanup may
+/// discard (a vendored fetch, for example). Repo-scoped on purpose: a
+/// user-level list would widen deletion in every repo on the machine. Returns
+/// the valid entries and, separately, the ones rejected as malformed.
+pub(crate) fn worktree_disposable_paths(repo_root: &Path) -> (Vec<String>, Vec<String>) {
+    let value = read_config_value(&repo_config_path(repo_root)).unwrap_or_else(|_| json!({}));
+    let mut accepted = Vec::new();
+    let mut rejected = Vec::new();
+    let entries = value
+        .get("worktree_cleanup")
+        .and_then(|section| section.get("disposable_paths"))
+        .and_then(Value::as_array);
+    for entry in entries.into_iter().flatten() {
+        match entry
+            .as_str()
+            .and_then(crate::run_worktree::valid_disposable_entry)
+        {
+            Some(path) => {
+                if !accepted.contains(&path) {
+                    accepted.push(path);
+                }
+            }
+            None => rejected.push(
+                entry
+                    .as_str()
+                    .map_or_else(|| entry.to_string(), str::to_string),
+            ),
+        }
+    }
+    (accepted, rejected)
+}
+
 fn user_config_path() -> Option<PathBuf> {
     env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/rally/config.json"))
 }
