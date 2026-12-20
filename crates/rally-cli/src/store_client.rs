@@ -1524,20 +1524,31 @@ mod tests {
         let (socket, _socket_root) = unique_socket("stale-socket-node");
         let listener = UnixListener::bind(&socket).unwrap();
         drop(listener);
-        assert!(socket.exists(), "closed UnixListener leaves socket inode on disk");
+        assert!(
+            socket.exists(),
+            "closed UnixListener leaves socket inode on disk"
+        );
 
         let holder = crate::test_temp_root::TempRoot::new("route-state-refused");
         let rally_dir = holder.join(".rally");
         std::fs::create_dir_all(&rally_dir).unwrap();
-        std::fs::write(rally_dir.join(ADDR_FILENAME), format!("{}\n", socket.display())).unwrap();
+        std::fs::write(
+            rally_dir.join(ADDR_FILENAME),
+            format!("{}\n", socket.display()),
+        )
+        .unwrap();
 
-        let probed = probe_identity_within(&rally_dir, "/repo", Duration::from_millis(200)).unwrap();
+        let probed =
+            probe_identity_within(&rally_dir, "/repo", Duration::from_millis(200)).unwrap();
         assert!(probed.is_none());
         let state = daemon_route_state(&rally_dir);
         assert!(
             state.contains("last probe failed without routing:"),
             "expected immediate probe failure detail, got: {state}"
         );
-        assert!(!state.contains("paid the full"), "unexpected timeout claim: {state}");
+        assert!(
+            !state.contains("paid the full"),
+            "unexpected timeout claim: {state}"
+        );
     }
 }

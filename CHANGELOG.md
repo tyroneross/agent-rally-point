@@ -7,6 +7,8 @@ All notable changes to Agent Rally Point are documented here.
 
 ## Unreleased
 
+Rally now points ledger-only wakeups to the queued directive, distinguishes a refused daemon connection from a timeout and supports selecting one expired lease. Fresh sessions can recover work from a handoff. See the [decisions and evidence](docs/DECISIONS.md).
+
 ### Added — a repository can name gitignored paths that worktree cleanup may discard
 
 Worktree cleanup (`rally stop`, `rally worktree gc --apply`) retains a merged

@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Tyrone Ross, Jr | SPDX-License-Identifier: Apache-2.0 -->
 # Rally product roadmap
 
-[Local main integration plan](docs/plans/2026-12-19-local-main.md) · [Preferred process](docs/PREFERRED-PROCESS.md) · [North Star history](docs/NORTH-STAR-HISTORY.md)
+[Product decisions](docs/DECISIONS.md) · [Integration evidence and open work](docs/plans/2026-12-19-local-main.md) · [Preferred process](docs/PREFERRED-PROCESS.md) · [North Star history](docs/NORTH-STAR-HISTORY.md)
 
 **Ship faster by enabling multiple agents to coordinate and work in parallel on the same codebase, across any LLM, any editor, and any environment.**
 

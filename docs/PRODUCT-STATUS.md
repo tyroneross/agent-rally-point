@@ -1,7 +1,9 @@
 <!-- SPDX-FileCopyrightText: 2026 Tyrone Ross, Jr | SPDX-License-Identifier: Apache-2.0 -->
 # What Rally can do today
 
-**Rally can coordinate parallel work and protect a shared destination.** A lead still chooses how many agents to use, reconciles separate rooms and verifies the integrated result. This assessment covers local source at `17cb658` on 2026-12-19. It does not certify installed versions. The [roadmap](../ROADMAP.md) defines the next acceptance tests.
+**Rally can coordinate parallel work and protect a shared destination.** A lead still chooses how many agents to use, reconciles separate rooms and verifies the integrated result. The December 19 integration record covers source through `64ce5da`. The two Macs ran the standalone CLI built at `e59b60c`. The [roadmap](../ROADMAP.md) defines the next acceptance tests.
+
+**December 19, 2026.** Two assignments produced the expected combined file in 7.5 seconds using four model responses. The harness transferred assignments over SSH and mapped IDs between rooms. See [integration evidence](plans/2026-12-19-local-main.md) and [what to test next](DECISIONS.md).
 
 ## One team across tools
 

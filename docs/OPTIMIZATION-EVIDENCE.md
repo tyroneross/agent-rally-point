@@ -8,6 +8,8 @@ notification. Only a receiver-authored response proves acknowledgement.
 
 The [delivery benchmark](research/2026-12-19-delivery-benchmark.md) includes measured model time, coordination, composition and final checks on two Macs.
 
+The [December 19 integration run](plans/2026-12-19-local-main.md#reconciliation-evidence-and-remaining-decisions) checked that both assignments contributed to the exact final file. SSH bridged separate rooms. Test native pickup separately before attributing delivery to Rally alone.
+
 ## Available interfaces
 
 | Capability | Interface | Reliability boundary |
