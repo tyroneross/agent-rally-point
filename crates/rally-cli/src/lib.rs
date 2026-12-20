@@ -6729,6 +6729,16 @@ fn command_doctor(args: DoctorArgs) -> Result<Output> {
         args.repair_ledger,
         args.schema_floor,
     ];
+    if args.claim_id.is_some()
+        && (args.orphan_claim.is_some()
+            || !args.reap_stale
+            || existing_modes.iter().filter(|enabled| **enabled).count() != 1)
+    {
+        return Err(RallyError::Usage(
+            "--claim-id requires --reap-stale and cannot be combined with another doctor mode"
+                .to_string(),
+        ));
+    }
     if let Some(claim_id) = args.orphan_claim.as_deref() {
         if args.migrate_db_only
             || args.engagement.is_some()
@@ -6841,7 +6851,10 @@ fn command_doctor(args: DoctorArgs) -> Result<Output> {
         return Ok(Output::new(args.json, text, body));
     }
     if args.reap_stale {
-        let data = reaper::run_reap_stale(args.apply)?;
+        let data = match args.claim_id.as_deref() {
+            Some(claim_id) => reaper::run_reap_claim(claim_id, args.apply)?,
+            None => reaper::run_reap_stale(args.apply)?,
+        };
         // D7: a reap whose durable appends failed used to answer `ok: true`,
         // exit 0, `applied: true` — the report claimed a room state the ledger
         // did not hold. The failure count is the thing to fail on, not the
@@ -25041,8 +25054,8 @@ fn help_text() -> String {
         "  rally artifacts [--json]   # recent artifacts",
         "",
         "  rally lead show|handoff|assign|relinquish [--json]  # lead title; the seat gates room-wide claims, the room freeze, and its own transfer",
-        "  rally doctor [--canonical-paths] [--prune-rooms] [--reap-stale] [--sweep-corrupt] [--apply] [--json]",
-        "    read-only until --apply; --reap-stale closes over-TTL presence, claims, and leads",
+        "  rally doctor [--canonical-paths] [--prune-rooms] [--reap-stale [--claim-id <id>]] [--sweep-corrupt] [--apply] [--json]",
+        "    read-only until --apply; --reap-stale closes stale claims, handoffs, and lead leases; --claim-id selects one active claim with an expired lease",
         "  rally worktree gc [--apply] [--json]   # sweep-reap leftover per-agent worktrees",
         "  rally daemon serve|start|stop|status [--json]  # per-repo rallyd store daemon",
         "  rally claims-refresh --tool <tool> --lane <lane> --manifest <path> [--json]",

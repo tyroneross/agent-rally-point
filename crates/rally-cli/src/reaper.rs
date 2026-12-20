@@ -225,6 +225,19 @@ pub(crate) fn run_reap_stale(apply: bool) -> Result<ReapReport> {
     run_reap_stale_in_room_as(&room, apply, &crate::SystemActor::invoking_process())
 }
 
+/// Reap one explicitly selected claim. The selector is deliberately narrower
+/// than the general doctor pass: it requires a parseable expired lease and
+/// returns before handoff or lead cleanup can run.
+pub(crate) fn run_reap_claim(claim_id: &str, apply: bool) -> Result<ReapReport> {
+    let room = RoomStore::open()?;
+    run_reap_stale_claim_in_room_as(
+        &room,
+        claim_id,
+        apply,
+        &crate::SystemActor::invoking_process(),
+    )
+}
+
 /// Default auto-reap interval: **0 — OFF**. Opt in with
 /// `coordination.auto_reap_interval_secs` or `RALLY_AUTO_REAP_INTERVAL_SECS`.
 ///
@@ -538,12 +551,40 @@ pub(crate) fn run_reap_stale_in_room_with_mode_as(
     run_reap_stale_in_room_with_budget(room, apply, mode, budget, actor)
 }
 
+fn run_reap_stale_claim_in_room_as(
+    room: &RoomStore,
+    claim_id: &str,
+    apply: bool,
+    actor: &crate::SystemActor,
+) -> Result<ReapReport> {
+    let budget = apply.then(reap_apply_budget).flatten();
+    run_reap_stale_in_room_with_budget_selected(
+        room,
+        apply,
+        ReapMode::Full,
+        budget,
+        actor,
+        Some(claim_id),
+    )
+}
+
 fn run_reap_stale_in_room_with_budget(
     room: &RoomStore,
     apply: bool,
     mode: ReapMode,
     budget: Option<std::time::Duration>,
     actor: &crate::SystemActor,
+) -> Result<ReapReport> {
+    run_reap_stale_in_room_with_budget_selected(room, apply, mode, budget, actor, None)
+}
+
+fn run_reap_stale_in_room_with_budget_selected(
+    room: &RoomStore,
+    apply: bool,
+    mode: ReapMode,
+    budget: Option<std::time::Duration>,
+    actor: &crate::SystemActor,
+    selected_claim_id: Option<&str>,
 ) -> Result<ReapReport> {
     // The clock starts BEFORE the projection, not before the append loop. The
     // opening `snapshot()` is a full ledger read and is the same cost the
@@ -578,8 +619,34 @@ fn run_reap_stale_in_room_with_budget(
         .then(crate::claim_authority::no_lease_max_age_days)
         .flatten();
 
+    if let Some(claim_id) = selected_claim_id {
+        let selected = snapshot
+            .active_claims
+            .iter()
+            .find(|claim| claim.event_id == claim_id)
+            .ok_or_else(|| RallyError::Usage(format!("no active claim with id {claim_id}")))?;
+        let lease = selected
+            .evidence
+            .iter()
+            .find_map(|item| item.strip_prefix("lease_expires_at:"))
+            .and_then(|raw| rally_time::parse(raw).ok())
+            .ok_or_else(|| {
+                RallyError::Usage(format!(
+                    "claim {claim_id} has no parseable lease; exact reaping requires an expired lease"
+                ))
+            })?;
+        if lease > now {
+            return Err(RallyError::Usage(format!(
+                "claim {claim_id} lease has not expired"
+            )));
+        }
+    }
+
     // --- Evaluate each active claim ---
     for claim in &snapshot.active_claims {
+        if selected_claim_id.is_some_and(|selected| claim.event_id != selected) {
+            continue;
+        }
         let (legacy_owner_eligible, _size) = snapshot.claim_reclaim_eligible(claim, &coord);
         // Snapshot claims already carry their effective durable renewal. Read
         // that lease directly: the resource-conflict index deliberately omits
@@ -812,7 +879,7 @@ fn run_reap_stale_in_room_with_budget(
     // session is externally observed dead. Handoff expiry and lead relinquish
     // remain deliberate operator actions in Full mode; they have different
     // authority signals and must not consume this pass's cap or time budget.
-    if mode == ReapMode::LeaseOnly {
+    if mode == ReapMode::LeaseOnly || selected_claim_id.is_some() {
         return Ok(ReapReport {
             claims_reaped,
             handoffs_expired: Vec::new(),
@@ -3685,6 +3752,56 @@ mod tests {
                 .any(|c| c.event_id == claim.event_id),
             "reaped claim must leave active_claims"
         );
+    }
+
+    #[test]
+    fn exact_reap_closes_only_selected_expired_claim() {
+        let (root, _guard) = unique_root("exact-expired-claim");
+        let room = RoomStore::open_at(root.clone()).unwrap();
+        let expired = past_ts(3600);
+        let selected = append_claim_with_lease(&room, "selected-expired", "owner-a", &expired);
+        let other = append_claim_with_lease(&room, "other-expired", "owner-b", &expired);
+
+        let report = run_reap_stale_claim_in_room_as(
+            &room,
+            &selected.event_id,
+            true,
+            &crate::SystemActor::invoking_process(),
+        )
+        .unwrap();
+
+        assert_eq!(report.claims_reaped.len(), 1);
+        assert_eq!(report.claims_reaped[0].claim_id, selected.event_id);
+        assert!(report.handoffs_expired.is_empty());
+        assert!(report.lead_relinquished.is_none());
+        let active = room.snapshot().unwrap().active_claims;
+        assert!(
+            !active
+                .iter()
+                .any(|claim| claim.event_id == selected.event_id)
+        );
+        assert!(active.iter().any(|claim| claim.event_id == other.event_id));
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn exact_reap_rejects_unexpired_or_unknown_claim_ids() {
+        let (root, _guard) = unique_root("exact-expired-claim-validation");
+        let room = RoomStore::open_at(root.clone()).unwrap();
+        let future = past_ts(-3600);
+        let claim = append_claim_with_lease(&room, "future-lease", "owner", &future);
+
+        let unexpired =
+            run_reap_stale_claim_in_room_as(&room, &claim.event_id, true, &test_actor())
+                .unwrap_err();
+        assert!(unexpired.to_string().contains("lease has not expired"));
+        let unknown = run_reap_stale_claim_in_room_as(&room, "missing-claim", true, &test_actor())
+            .unwrap_err();
+        assert!(unknown.to_string().contains("no active claim"));
+        assert_eq!(room.snapshot().unwrap().active_claims.len(), 1);
+
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]
