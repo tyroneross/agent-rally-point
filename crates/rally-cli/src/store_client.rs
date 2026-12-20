@@ -62,6 +62,24 @@ const FACTS_PAGE_BYTES: usize = 4 * 1024 * 1024;
 /// hold the daemon's own copy of it.
 const ADDR_FILENAME: &str = "rallyd.sock.addr";
 
+std::thread_local! {
+    static LAST_PROBE_ERROR: std::cell::RefCell<Option<(PathBuf, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+fn record_probe_error(socket: &Path, detail: Option<String>) {
+    LAST_PROBE_ERROR.with(|slot| {
+        *slot.borrow_mut() = detail.map(|d| (socket.to_path_buf(), d));
+    });
+}
+
+fn last_probe_error_for(socket: &Path) -> Option<String> {
+    LAST_PROBE_ERROR.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|(s, d)| (s == socket).then(|| d.clone()))
+    })
+}
+
 /// Describe the daemon discovery pointer as it stands right now, WITHOUT
 /// probing.
 ///
@@ -86,11 +104,18 @@ pub(crate) fn daemon_route_state(rally_dir: &Path) -> String {
         return format!("{ADDR_FILENAME} present but empty");
     }
     if socket.exists() {
-        format!(
-            "{ADDR_FILENAME} -> {} (socket file present, so every probe paid the full {}ms probe timeout)",
-            socket.display(),
-            PROBE_TIMEOUT.as_millis()
-        )
+        if let Some(detail) = last_probe_error_for(&socket) {
+            format!(
+                "{ADDR_FILENAME} -> {} (socket file present; last probe failed without routing: {detail})",
+                socket.display()
+            )
+        } else {
+            format!(
+                "{ADDR_FILENAME} -> {} (socket file present, so every probe paid the full {}ms probe timeout)",
+                socket.display(),
+                PROBE_TIMEOUT.as_millis()
+            )
+        }
     } else {
         format!(
             "{ADDR_FILENAME} -> {} (socket file MISSING — the pointer is stale: the daemon exited without clearing it, or the socket was removed underneath it)",
@@ -325,14 +350,29 @@ pub(crate) fn probe_identity_within(
     }
     let req = StoreRequest::new(None, StoreOp::Ping);
     let reply = match round_trip(&socket, &req, per_attempt, true) {
-        Ok(reply) => reply,
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+        Ok(reply) => {
+            record_probe_error(&socket, None);
+            reply
+        }
+        Err(e)
+            if e.kind() == ErrorKind::PermissionDenied
+                || matches!(e.raw_os_error(), Some(1 | 13)) =>
+        {
+            record_probe_error(&socket, Some(format!("permission denied ({e})")));
             return Err(RallyError::Command(format!(
-                "daemon-socket-permission-denied: a rallyd socket exists at {} but Unix socket access was denied ({e}). If running inside an agent sandbox, run outside the sandbox or stop the host daemon (`rally daemon stop`) before retrying.",
+                "daemon-socket-permission-denied: a rallyd socket exists at {} but Unix socket access was denied ({e}). If running inside an agent sandbox, rerun outside the sandbox or allow Unix-socket access to this path; do not stop the shared host daemon.",
                 socket.display()
             )));
         }
-        Err(_) => return Ok(None),
+        Err(e) => {
+            let detail = if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                None
+            } else {
+                Some(e.to_string())
+            };
+            record_probe_error(&socket, detail);
+            return Ok(None);
+        }
     };
     match reply {
         StoreResponse::Ok(StoreOk::Pong {
@@ -1477,5 +1517,27 @@ mod tests {
         );
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn daemon_route_state_reports_immediate_refusal_instead_of_claiming_timeout() {
+        let (socket, _socket_root) = unique_socket("stale-socket-node");
+        let listener = UnixListener::bind(&socket).unwrap();
+        drop(listener);
+        assert!(socket.exists(), "closed UnixListener leaves socket inode on disk");
+
+        let holder = crate::test_temp_root::TempRoot::new("route-state-refused");
+        let rally_dir = holder.join(".rally");
+        std::fs::create_dir_all(&rally_dir).unwrap();
+        std::fs::write(rally_dir.join(ADDR_FILENAME), format!("{}\n", socket.display())).unwrap();
+
+        let probed = probe_identity_within(&rally_dir, "/repo", Duration::from_millis(200)).unwrap();
+        assert!(probed.is_none());
+        let state = daemon_route_state(&rally_dir);
+        assert!(
+            state.contains("last probe failed without routing:"),
+            "expected immediate probe failure detail, got: {state}"
+        );
+        assert!(!state.contains("paid the full"), "unexpected timeout claim: {state}");
     }
 }
