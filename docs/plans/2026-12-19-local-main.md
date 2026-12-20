@@ -28,3 +28,15 @@ This is the December 19 integration baseline. Check the current Git history befo
 For every checkout, verify its common Git directory, revision, branch, ownership, local changes and ignored assets. Back up unique work and verify recoverability. Release only inactive checkouts with proven integration or an explicit archive disposition. Retain active work, unresolved source and unique evidence with a reason. Do not force-delete branches or overwrite local edits.
 
 Report the takeaway first. Separate committed source, installed version, observed agent behavior and remaining uncertainty. Roll back a failed install from its backup. Revert a faulty integration with a new commit that preserves later work. Keep publication separate from local integration.
+
+## Reconciliation evidence and remaining decisions
+
+The first pass reduced 27 registered checkouts to the primary checkout. The original branch tips were bundled before cleanup. Clean merged branches were closed. Nine divergent branches from that inventory keep their local refs and can be reopened with `git worktree add <new-path> <branch>`. Git tips without a registered checkout were outside this inventory.
+
+- The wake sequence, socket diagnostic, exact expiry selection, scoped cleanup and fresh-session handoff landed. Equivalent multi-inbox, ignore-rule isolation, Studio alias and daemon paging work was reconciled against newer implementations.
+- `bl/comms-lane-a` is an ancestor of `integrate/comms-lane-a-1012`. Evaluate the latter once against room defaults and existing callers. Check `bl/comms-lane-b` and `bl/comms-lane-c` against hook sanitization and message parsing before changing the shared format.
+- `fix/reaper-batched-close-1022` conflicts with newer revalidation under the store lock. Pair a renewal during cleanup with a retracted close before adopting batching. Check `fix/claim-renewal-on-activity-1022` against deliberate abandonment and proven file activity.
+- `feat/short-call-1202` and `bl/handoff-liveness-20260913` overlap newer routing and delivery semantics. Exercise the unavailable-host case before porting new behavior.
+- `worktree-agent-a99ed68647005bbcb` changes the watchdog response contract. Verify existing consumers can distinguish a missing answer from a normal refusal before changing it.
+
+A cross-device fixture used four Claude Haiku 5.5 responses with concurrency two. The harness passed two assignments through SSH to a separate Studio room, recorded the mapping of original and remote IDs, and checked the final file byte for byte. The 7.5-second run proves the scripted path. Independent agent discovery and native cross-device delivery require separate evidence.
