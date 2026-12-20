@@ -1,6 +1,12 @@
 # Agent Rally Point
 
-**Work faster with multiple coding agents on the same repository, even when their changes touch the same file.** Rally records who owns each change, who acknowledged a handoff, and what evidence is ready for review. The local CLI works without a server.
+**Ship faster by enabling multiple agents to coordinate and work in parallel on the same codebase, across any LLM, any editor, and any environment.**
+
+- **One team across tools.** See who owns work, send instructions and track a handoff through its verified result. Live delivery depends on host support.
+- **Parallel by default.** Start independent work together. The lead chooses team size based on dependencies, capacity and the cost of coordination.
+- **Clean integration.** Preview overlapping proposals and have one owner apply and test the combined result.
+
+The local CLI works without a server. See the [North Star](NORTH_STAR.md), [current capabilities](docs/PRODUCT-STATUS.md) and [roadmap](ROADMAP.md).
 
 Suppose Claude Code claims `src/parser.rs` while Codex reviews the tests. Codex can still read the parser. If it checks for permission to edit the same file, a strict check exits with code **4** until Claude releases the claim. Both agents can look up the claim by ID.
 
