@@ -64,6 +64,33 @@ restarts. A failed or interrupted call emits `uncertain`. Inspect replies,
 claims and actual changes, then reconcile that ID manually. Other work can
 continue. Keep the journal intact. Separate machines do not share this lock.
 
+### Restart a worker at login on macOS
+
+From the trusted checkout root, use the installed host and the worker’s
+existing stable `RALLY_SESSION_ID`. Stop its foreground process first. Choose
+a trusted executable outside the checkout. It must accept the JSON contract
+above and enforce authority before acting. Use a private wrapper for options.
+A login worker can spend model credits and edit files while you are away.
+
+```sh
+rally-continue --service install --tool agent:02 --sender lead:01 -- /absolute/path/to/your-client
+rally-continue --service status --tool agent:02
+```
+
+The per-user LaunchAgent starts immediately, restarts after exit and loads
+when you sign in after reboot. It runs with a restricted PATH and the pinned
+session ID. Use absolute paths for dependencies and keep credentials out of
+arguments. Status shows the process ID, job label, property list and private
+log path. A running process alone tells you nothing about task completion.
+Inspect the log for uncertain IDs and verify their replies before acting.
+
+To stop automatic starts, run the following from the same checkout before
+moving it or changing clients. This preserves the journal and logs.
+
+```sh
+rally-continue --service uninstall --tool agent:02
+```
+
 ## Work in parallel on one codebase
 
 Give each concurrent agent its own identity and each overlapping edit one

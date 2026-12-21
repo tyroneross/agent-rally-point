@@ -6,7 +6,7 @@
 - **Parallel by default.** Start independent work together. The lead chooses team size based on dependencies, capacity and the cost of coordination.
 - **Clean integration.** Preview overlapping proposals and have one owner apply and test the combined result.
 
-**Bring your own decision engine.** You choose who decides what happens next. Build Loop, another agent, or your own plugin can use the [same Rally CLI](docs/ANY-AGENT-ONBOARDING.md) to coordinate work across models. Agents can also coordinate directly. An optional [foreground host](docs/ANY-AGENT-ONBOARDING.md#resume-work-when-a-claim-clears) wakes your client when work arrives or a competing claim clears.
+**Bring your own decision engine.** You choose who decides what happens next. Build Loop, another agent, or your own plugin can use the [same Rally CLI](docs/ANY-AGENT-ONBOARDING.md) to coordinate work across models. Agents can also coordinate directly. An optional [continuation host](docs/ANY-AGENT-ONBOARDING.md#resume-work-when-a-claim-clears) wakes your client when work arrives or a competing claim clears. On macOS, [enroll a worker](docs/ANY-AGENT-ONBOARDING.md#restart-a-worker-at-login-on-macos) to resume after a crash or login.
 
 The local CLI works without a server. Check [current capabilities](docs/PRODUCT-STATUS.md) before relying on live delivery across hosts.
 

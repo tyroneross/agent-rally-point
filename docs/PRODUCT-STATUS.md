@@ -5,6 +5,12 @@
 
 **December 19, 2026.** Two assignments produced the expected combined file in 7.5 seconds using four model responses. The harness transferred assignments over SSH and mapped IDs between rooms. See [integration evidence](plans/2026-12-19-local-main.md) and [what to test next](DECISIONS.md).
 
+## December 21, 2026 · macOS host recovery
+
+An [opt-in login worker](ANY-AGENT-ONBOARDING.md#restart-a-worker-at-login-on-macos) recovered on both Macs after the host was killed while waiting for a claim. A scripted lead released the claim during the outage. Each replacement process resumed the same ID, returned one result, passed 125 independent checks and left no claims. A separate interruption after a client recorded a side effect produced an uncertain ID, zero replays and successful pickup of another assignment.
+
+The tests removed their temporary LaunchAgents. Startup after user login is configured. Neither Mac was rebooted. Verify the next real login before claiming reboot recovery.
+
 ## December 21, 2026 · Automatic continuation
 
 The [optional host](ANY-AGENT-ONBOARDING.md#resume-work-when-a-claim-clears) restarted a terminated inbox watcher and invoked a custom client when the original claim cleared. A separate verifier passed 125 clamp cases in each successful run. Each returned evidence under the original ID with no claims left open.

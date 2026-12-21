@@ -112,25 +112,45 @@ def watch(args, db):
         delay = min(delay * 2, 60)
 
 
+def checkout_id(key, root):
+    return f"{key}:{Path.cwd().stat().st_ino}:{root.stat().st_ino}"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tool", required=True)
-    parser.add_argument("--sender", required=True)
+    parser.add_argument("--sender")
+    parser.add_argument("--service", choices=("install", "status", "uninstall"),
+                        help="manage an opt-in macOS login worker")
     parser.add_argument("client", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.client[:1] == ["--"]:
         args.client.pop(0)
-    if not args.client or not Path(args.client[0]).is_absolute():
-        parser.error("supply -- /absolute/path/to/trusted-client [args...]")
-    if not os.environ.get("RALLY_SESSION_ID", "").strip():
-        parser.error("set a stable RALLY_SESSION_ID for this worker")
+    if args.service in ("status", "uninstall"):
+        if args.sender or args.client:
+            parser.error("only --tool is needed for status or uninstall")
+    else:
+        if not args.sender or not args.client or not Path(args.client[0]).is_absolute():
+            parser.error("supply --sender TOOL -- /absolute/path/to/trusted-client [args...]")
+        if not os.environ.get("RALLY_SESSION_ID", "").strip():
+            parser.error("set a stable RALLY_SESSION_ID for this worker")
     root = subprocess.check_output(["git", "rev-parse", "--path-format=absolute",
                                     "--git-common-dir"], text=True).strip()
     key = hashlib.sha256(json.dumps([str(Path(root).resolve()), args.tool]).encode()).hexdigest()
+    pin = os.environ.pop("RALLY_CONTINUE_ROOT", None)
+    if pin and pin != checkout_id(key, Path(root)):
+        parser.error("checkout changed since enrollment")
     directory = Path.home() / ".rally-continue"
     directory.mkdir(mode=0o700, exist_ok=True)
     if directory.is_symlink() or directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o077:
         parser.error("expected a private, owner-only ~/.rally-continue directory")
+    if args.service:
+        import rally_continue_service
+        try:
+            print(json.dumps(rally_continue_service.manage(args, key, directory, checkout_id(key, Path(root)))))
+        except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+            parser.error(str(error))
+        return
     with (directory / (key + ".lock")).open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

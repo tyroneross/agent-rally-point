@@ -101,3 +101,55 @@ else:
         self.assertEqual(self.event(second, "handled")["event_id"], fresh)
         self.assertCountEqual(self.calls.read_text().splitlines(), [
             failed+" open", ref+" open", ref+" claim_cleared", fresh+" open", fresh+" claim_cleared"])
+
+
+class LoginServiceTest(unittest.TestCase):
+    def test_enrollment_and_rollback(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import plistlib
+
+        sys.path.insert(0, str(ROOT / "scripts"))
+        self.addCleanup(sys.path.pop, 0)
+        import rally_continue_service as service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            (home / "Library").mkdir()
+            repo = home / "checkout"
+            (repo / ".rally").mkdir(parents=True)
+            (repo / ".git").mkdir()
+            client = home / "worker"
+            client.touch(mode=0o700)
+            args = SimpleNamespace(service="install", client=[str(client)],
+                                   tool="agent:01", sender="lead:01")
+            def manage():
+                return service.manage(args, "test", home, "pinned")
+
+            with patch.object(service.sys, "platform", "darwin"), \
+                    patch.object(service.os, "getuid", return_value=501), \
+                    patch.object(service, "trusted"), patch.object(Path, "home", return_value=home), \
+                    patch.object(Path, "cwd", return_value=repo), \
+                    patch.object(service.shutil, "which", return_value=str(client)), \
+                    patch.dict(os.environ, RALLY_SESSION_ID="worker", PRIVATE_TEST="secret"), \
+                    patch.object(service, "launch") as launch:
+                launch.side_effect = [None, ValueError("failed bootstrap"), None]
+                with self.assertRaisesRegex(ValueError, "failed bootstrap"):
+                    manage()
+                self.assertFalse(list(home.rglob("*.plist")))
+                launch.side_effect = None
+                launch.return_value = None
+                result = manage()
+                plist = Path(result["plist"])
+                config = plistlib.loads(plist.read_bytes())
+                self.assertTrue(config["RunAtLoad"] and config["KeepAlive"])
+                self.assertEqual(config["EnvironmentVariables"]["RALLY_CONTINUE_ROOT"], "pinned")
+                self.assertNotIn("PRIVATE_TEST", config["EnvironmentVariables"])
+                self.assertEqual(config["ProgramArguments"][-1], str(client))
+                with self.assertRaisesRegex(ValueError, "Already enrolled"):
+                    manage()
+                args.service = "uninstall"
+                launch.return_value = f"path = {plist}\n"
+                manage()
+                launch.assert_called_with("bootout", service.DOMAIN + "/" + result["label"])
+                self.assertFalse(plist.exists())
