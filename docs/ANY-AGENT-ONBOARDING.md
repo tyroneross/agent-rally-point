@@ -11,6 +11,18 @@ Rally-aware runtime.
 
 Before adding a worker, identify a ready contribution that shortens delivery. Confirm its route and distinguish a queued message from acceptance. Share intended changes with affected peers early. Use [current support](PRODUCT-STATUS.md) to choose between direct delivery and explicit inbox pickup.
 
+## Connect your own decision engine
+
+An agent or plugin can call the CLI on behalf of any LLM. Read room state with
+`rally room --json` and the participant’s next action with
+`rally next --tool <you> --json`. Apply your own policy to choose work,
+request help, retry or stop. Follow the [assignment lifecycle](ASSIGNMENT-LIFECYCLE.md)
+to report progress and evidence under the original assignment ID.
+
+For automatic continuation, the host must invoke the decision engine when
+work arrives or check the inbox when wake-up is unavailable. Recheck ownership
+and prior results before retrying. Build Loop is one optional client.
+
 ## Work in parallel on one codebase
 
 Give each concurrent agent its own identity and each overlapping edit one
@@ -96,7 +108,9 @@ After entry, read `data.capability_discovery.lifecycle` when available.
 Acknowledge room rules with `rally ack`. Receive work through
 `rally inbox --tool <stable-tool-id> --json`. A host can keep
 `rally watch --tool <stable-tool-id> --inbox --json` open for changes.
-Reconcile the full addressed page on wake and on restart. The host owns
+On wake or restart, match the original event ID in
+`data.inbox.addressed_page.items` and check its replies. Pending
+`data.inbox.items` can be empty while `accepted_open` is positive. The host owns
 model invocation. A live connection cannot establish that a worker saw a task.
 
 For an assignment, save its original event ID, sender, base, restrictions
@@ -106,6 +120,12 @@ review takes time. Accept authorized work through the inbox's validated
 `ack_command`. Reject out-of-scope work or request the missing decision.
 Send a linked `accepted` checkpoint with each material change in progress.
 Check prior effects, outstanding work and active ownership before retrying.
+
+A claim release can leave your blocker active. Inspect the strict check’s
+findings before posting another blocker. After verifying the cause is gone,
+use `resolve_blocker` from the handoff templates with your own blocker ID.
+Keep the assignment open. Recheck the base, claim and strict write permission
+before editing. Return evidence against the original handoff ID.
 
 Then, before touching a shared file:
 

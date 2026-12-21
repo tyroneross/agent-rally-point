@@ -2,6 +2,12 @@
 
 The [North Star](../NORTH_STAR.md) governs product direction. Record every owner-approved wording change in [North Star history](NORTH-STAR-HISTORY.md). The [preferred process](PREFERRED-PROCESS.md) describes how to build and test each increment.
 
+## December 20, 2026 · Users choose the decision engine
+
+Rally Point coordinates agents across models and hosts. Users can delegate planning, prioritization, retries and stopping decisions to Build Loop, another agent or a custom plugin. They can also let peers coordinate directly. This implements the existing North Star.
+
+Keep the public coordination contract independent of any planner, model provider or private Rally Engine service. The Build Loop policy for contributors to this repository applies only to development here. Every integration must respect the same claims, permissions and evidence requirements.
+
 ## December 19, 2026 · Integration decisions
 
 Two assignments produced the expected combined file in 7.5 seconds using four model responses. The harness transferred assignments over SSH and mapped IDs between rooms. See the [integration record](plans/2026-12-19-local-main.md) for scope and limitations.

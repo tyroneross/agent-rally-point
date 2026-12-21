@@ -5,6 +5,22 @@
 
 **December 19, 2026.** Two assignments produced the expected combined file in 7.5 seconds using four model responses. The harness transferred assignments over SSH and mapped IDs between rooms. See [integration evidence](plans/2026-12-19-local-main.md) and [what to test next](DECISIONS.md).
 
+## December 21, 2026 · Decision engine pilot
+
+Three clients returned a correct repair under the original handoff ID. Each left the file unchanged while another actor held it. A separate verifier checked 125 combinations of values and bounds, including reversed bounds, per result. The fixture used one worker and a scripted lead per room.
+
+| Client | Observed outcome | Reported uncached input tokens |
+|---|---|---:|
+| Direct Codex on MacBook Pro with user config ignored | Reported a blocker first, accepted after release and returned evidence | 55,622 |
+| Codex with Build Loop on Mac Studio | Accepted before blocking, posted progress and returned evidence | 84,009 |
+| Custom Python client with local Qwen on MacBook Pro | Resumed accepted work and resolved its own blocker through the new CLI templates | Not comparable |
+
+The Codex runs used installed Rally `3271edc` and ordinary generated guidance. A script launched a fresh turn after release. Counts sum reported input less cached input across two turns. Hosts and configurations differed. One trial cannot isolate Build Loop cost. The custom client used the development build, a fixed repair policy and an exact reviewed source check.
+
+**Failures that changed the test.** A short-lived lead lost release authority. We reran with stable per-actor sessions. The first plugin missed accepted work in an empty pending list, then posted a duplicate blocker because its own earlier blocker still stopped writes. The [onboarding guide](ANY-AGENT-ONBOARDING.md) explains how to reconcile both.
+
+**Cross-device check.** With a Studio room and MacBook inference, the harness ended an SSH inbox watch, released the claim offline and opened a new watch. The same accepted ID survived. One result passed all 125 checks, with zero accepted tasks or claims left open. The harness initiated reconnect and validated model output. Independent room synchronization, unattended restart and simultaneous edits remain separate tests.
+
 ## One team across tools
 
 | Available evidence | Remaining gap |

@@ -957,7 +957,7 @@ pub(crate) fn lifecycle_guide(
         "inbox":["rally","inbox","--tool",tool,"--json"],
         "listen":["rally","watch","--inbox","--tool",tool,"--json"],
         "receive":"Use a stable session and distinct tool per worker. The host must consume inbox events. Check authority, scope and acceptance criteria before acting.",
-        "resume":"Inspect addressed_page and replies by event_id, including accepted work. Reconcile existing effects before retrying. Keep IDs outside model text.",
+        "resume":"Pending items can be empty with accepted_open > 0. Match inbox.addressed_page.items and replies by original event_id. Reconcile existing effects before retrying. Keep IDs outside model text.",
         "verify":"The requester checks replies and independently verifies the evidence. Receipt, acceptance and completion are separate."
     });
     if command == "enter" {
@@ -979,13 +979,15 @@ pub(crate) fn lifecycle_guide(
             "inspect":["rally","replies","--ref",id,"--json"],
             "ownership":"Read in parallel. Claim each path in the shared room and check before every write. On overlap, stop editing and coordinate with the owner. Separate rooms need a common owner before writing.",
             "usage":"Replace placeholders as individual arguments. Choose the applicable action only. Send checkpoints until verified work is ready to return, then release your claims.",
+            "unblock":"Inspect strict check findings before posting another blocker. Once the cause is gone, resolve only your own blocker by blocker ID, never the handoff. Recheck base, claim and strict write permission before editing.",
             "argv_templates":{
                 "claim":["rally","say","claim","--tool",tool,"--path","<path>","--subject","<intent>","--json"],
                 "check":["rally","check","before-write","--tool",tool,"--path","<path>","--strict","--json"],
                 "working":["rally","status","post","--tool",tool,"--state","working","--file","<path>","--intent","<intent>","--json"],
                 "checkpoint":["rally","say","handoff","--tool",tool,"--ref",id,"--target",sender,"--handoff-state","accepted","--subject","<progress or decision needed>","--deliver","record","--json"],
-                "blocker":["rally","say","blocker","--tool",tool,"--subject","<decision needed>","--json"],
+                "blocker":["rally","say","blocker","--tool",tool,"--ref",id,"--subject","<decision needed>","--json"],
                 "blocked":["rally","status","post","--tool",tool,"--state","blocked","--blocked-ref","<blocker-id>","--json"],
+                "resolve_blocker":["rally","say","resolve","--tool",tool,"--ref","<blocker-id>","--subject","<reason>","--json"],
                 "result":["rally","say","artifact","--tool",tool,"--ref",id,"--subject","<result>","--evidence","<check and outcome>","--json"],
                 "release":["rally","say","release","--tool",tool,"--ref","<claim-id>","--subject","<reason>","--json"],
                 "done":["rally","status","post","--tool",tool,"--state","done","--json"]

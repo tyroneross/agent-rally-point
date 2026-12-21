@@ -344,22 +344,19 @@ fn worker_guide_preserves_assignment_through_progress_until_evidence() {
     invoke("check", "");
     invoke("working", "");
     let blocker = invoke("blocker", "");
+    assert_eq!(blocker["say"]["fact"]["ref"], id);
     let bid = blocker["say"]["fact"]["event_id"].as_str().unwrap();
     invoke("blocked", bid);
-    run(
-        &s,
-        "receiver",
-        &[
-            "say",
-            "resolve",
-            "--tool",
-            actor,
-            "--ref",
-            bid,
-            "--subject",
-            "scope confirmed",
-        ],
+    let blocked = read();
+    let lifecycle = &blocked["capability_discovery"]["lifecycle"];
+    assert_eq!(
+        lifecycle["handoff"]["argv_templates"]["resolve_blocker"],
+        guide["argv_templates"]["resolve_blocker"]
     );
+    let resolved = invoke("resolve_blocker", bid);
+    assert_eq!(resolved["say"]["fact"]["ref"], bid);
+    invoke("check", "");
+    invoke("working", "");
     invoke("result", "");
     invoke(
         "release",
