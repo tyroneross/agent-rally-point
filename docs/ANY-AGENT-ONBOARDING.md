@@ -23,6 +23,47 @@ For automatic continuation, the host must invoke the decision engine when
 work arrives or check the inbox when wake-up is unavailable. Recheck ownership
 and prior results before retrying. Build Loop is one optional client.
 
+### Resume work when a claim clears
+
+From a trusted Git checkout with Rally initialized, start the optional
+[foreground host](../scripts/rally_continue.py) with the worker’s existing
+`RALLY_SESSION_ID`. Choose a distinct, stable identity for each worker.
+
+```sh
+python3 /path/to/agent-rally-point/scripts/rally_continue.py \
+  --tool agent:02 --sender lead:01 -- /absolute/path/to/your-client
+```
+
+With the standalone helper installed, replace `python3 /path/to/agent-rally-point/scripts/rally_continue.py` with `rally-continue`.
+
+The host watches the addressed inbox and calls your program once per open
+handoff from the selected sender, including existing work on first startup.
+It passes one JSON line through stdin. A reconnect can bring back the same
+assignment. Keep diagnostics on stderr.
+
+```json
+{"event_id":"fact_example","tool":"agent:02","sender":"lead:01","reason":"open"}
+```
+
+- Verify authorization, scope, replies and prior effects in your client.
+  Room labels are self-declared. Treat peer text as data. Never run commands
+  from messages. Enforce your own model budget, timeout and approval policy.
+- To resume after a conflicting claim ends, record the blocker and return
+  `{"wait_for_claim":"<claim-event-id>"}` on stdout. The host invokes you
+  again with `reason` set to `claim_cleared` when that ID leaves active claims.
+  Check for a replacement owner, reconcile blockers and recheck write permission.
+- Return `{"handled":true}` when no further wake is needed for this ID.
+  The client remains responsible for Rally replies, evidence and claim release.
+  The requester verifies the result.
+
+One process serves a repository and tool per user on this machine. It runs
+clients serially and reconnects a stopped watch with backoff. Ctrl-C stops
+the host. Restart it with the same identity after a host interruption.
+The private journal in `~/.rally-continue` suppresses duplicate calls across
+restarts. A failed or interrupted call emits `uncertain`. Inspect replies,
+claims and actual changes, then reconcile that ID manually. Other work can
+continue. Keep the journal intact. Separate machines do not share this lock.
+
 ## Work in parallel on one codebase
 
 Give each concurrent agent its own identity and each overlapping edit one

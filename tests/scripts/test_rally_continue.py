@@ -1,0 +1,103 @@
+# SPDX-FileCopyrightText: 2026 Tyrone Ross, Jr
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise the foreground host against real Rally rooms and isolated clients."""
+import json
+import os
+from pathlib import Path
+import selectors
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+RALLY = os.environ.get("RALLY_BIN") or shutil.which("rally")
+
+
+@unittest.skipUnless(RALLY, "requires Rally CLI")
+class ContinueTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.env = dict(HOME=tmp.name, PATH=str(Path(RALLY).resolve().parent)+":"+os.environ["PATH"],
+                        RALLY_SESSION_ID="test-lead", RALLY_DAEMON_AUTOSTART="0")
+        subprocess.run(["git", "init", "-q"], cwd=self.root, env=self.env, check=True)
+        self.rally("init")
+        self.calls = self.root / "calls"
+        self.client = self.root / "client.py"
+        self.client.write_text("""
+import json, sys
+from pathlib import Path
+event = json.load(sys.stdin)
+with open('calls','a') as f:
+    print(event['event_id'], event['reason'], file=f)
+if event['event_id'] == Path('fail').read_text():
+    sys.exit(1)
+if event['reason'] == 'open':
+    print(json.dumps({'wait_for_claim':Path('claim').read_text()}))
+else:
+    print(json.dumps({'handled':True}))
+""")
+
+    def rally(self, *args):
+        output = subprocess.check_output(["rally", *args, "--json"], cwd=self.root, env=self.env)
+        return json.loads(output)["data"]
+
+    def post(self, kind, *args):
+        return self.rally("say", kind, "--tool", "lead:01", "--subject", "fixture",
+                          *args)["say"]["fact"]["event_id"]
+
+    def host(self):
+        p = subprocess.Popen([sys.executable, str(ROOT / "scripts/rally_continue.py"),
+                              "--tool", "agent:01", "--sender", "lead:01",
+                              "--", sys.executable, str(self.client)], cwd=self.root,
+                             env=dict(self.env, RALLY_SESSION_ID="test-agent"),
+                             stdout=subprocess.PIPE, bufsize=0)
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(p.wait, 5)
+        self.addCleanup(p.terminate)
+        return p
+
+    def event(self, p, expected=None):
+        with selectors.DefaultSelector() as selector:
+            selector.register(p.stdout, selectors.EVENT_READ)
+            self.assertTrue(selector.select(12), expected)
+        event = json.loads(p.stdout.readline())
+        if expected:
+            self.assertEqual(event["status"], expected, event)
+        return event
+
+    def test_recover_release_without_duplicate_or_uncertain_replay(self):
+        claim = self.post("claim", "--path", "calc.py")
+        (self.root / "claim").write_text(claim)
+
+        def send(target):
+            return self.post("handoff", "--target", target, "--deliver", "record")
+
+        send("agent:other")
+        failed = send("agent:01")
+        (self.root / "fail").write_text(failed)
+        ref = send("agent:01")
+        p = self.host()
+        watcher = self.event(p, "watching")["pid"]
+        events = [self.event(p) for _ in range(2)]
+        self.assertCountEqual([(e["event_id"], e["status"]) for e in events],
+                              [(failed, "uncertain"), (ref, "waiting")])
+        os.kill(watcher, signal.SIGTERM)
+        self.event(p, "reconnecting")
+        self.post("release", "--ref", claim)
+        self.event(p, "watching")
+        self.assertEqual(self.event(p, "handled")["event_id"], ref)
+        p.terminate()
+        p.wait(5)
+        second = self.host()
+        self.assertEqual(self.event(second, "uncertain")["event_id"], failed)
+        self.event(second, "watching")
+        fresh = send("agent:01")
+        self.assertEqual(self.event(second, "waiting")["event_id"], fresh)
+        self.assertEqual(self.event(second, "handled")["event_id"], fresh)
+        self.assertCountEqual(self.calls.read_text().splitlines(), [
+            failed+" open", ref+" open", ref+" claim_cleared", fresh+" open", fresh+" claim_cleared"])

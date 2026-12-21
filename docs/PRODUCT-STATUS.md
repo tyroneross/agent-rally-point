@@ -5,6 +5,19 @@
 
 **December 19, 2026.** Two assignments produced the expected combined file in 7.5 seconds using four model responses. The harness transferred assignments over SSH and mapped IDs between rooms. See [integration evidence](plans/2026-12-19-local-main.md) and [what to test next](DECISIONS.md).
 
+## December 21, 2026 · Automatic continuation
+
+The [optional host](ANY-AGENT-ONBOARDING.md#resume-work-when-a-claim-clears) restarted a terminated inbox watcher and invoked a custom client when the original claim cleared. A separate verifier passed 125 clamp cases in each successful run. Each returned evidence under the original ID with no claims left open.
+
+| Room | Model location | Result |
+|---|---|---|
+| MacBook Pro | Local Qwen2.5 Coder 7B | Passed |
+| MacBook Pro | Mac Studio Qwen2.5 Coder 1.5B over SSH | Reconnected, then rejected an incorrect candidate before writing. Operator released the remaining claim. |
+| MacBook Pro | Mac Studio Qwen3 4B over SSH | Passed in a fresh room |
+| Mac Studio | Local Qwen3 4B | Passed with CLI source `dda68e3`. Earlier `3271edc` lacked the linked blocker template and the client stopped. |
+
+The scripted lead released a claim during the outage. The host handled reconnect and redispatch. The fixture checked proposed source against a reviewed implementation or allowed syntax before execution. This tests a single room per run and a specific client. It does not demonstrate autonomous recovery of a crashed host, arbitrary agent compatibility or synchronization of independent rooms. The [integration test](../tests/scripts/test_rally_continue.py) also covers a client failure, a second assignment and duplicate suppression after host restart.
+
 ## December 21, 2026 · Decision engine pilot
 
 Three clients returned a correct repair under the original handoff ID. Each left the file unchanged while another actor held it. A separate verifier checked 125 combinations of values and bounds, including reversed bounds, per result. The fixture used one worker and a scripted lead per room.
