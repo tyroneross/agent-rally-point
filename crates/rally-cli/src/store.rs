@@ -6022,6 +6022,27 @@ impl RoomStore {
         }
     }
 
+    /// The first `limit` distinct event ids starting with `prefix`, in byte
+    /// order. An index range read under a briefly held room lock; routed stores
+    /// read the same local `facts.db` read-only, so no wire op is needed. Without
+    /// proof that the index is current, the answer comes from a complete scan.
+    pub(crate) fn event_ids_with_prefix(&self, prefix: &str, limit: usize) -> Result<Vec<String>> {
+        let repo_root = match self {
+            RoomStore::Direct(d) => &d.repo_root,
+            RoomStore::Routed(r) => r.repo_root(),
+        };
+        if let Some(ids) = indexed_event_ids_with_prefix(&repo_root.join(".rally"), prefix, limit) {
+            return Ok(ids);
+        }
+        let ids: BTreeSet<String> = self
+            .facts()?
+            .into_iter()
+            .map(|fact| fact.event_id)
+            .filter(|id| id.starts_with(prefix))
+            .collect();
+        Ok(ids.into_iter().take(limit).collect())
+    }
+
     /// Every fact of the named kinds (see [`select_facts_of_kinds`]). Routed
     /// stores ask the daemon; an oversized reply falls back to the paged
     /// full load with the same selection.
@@ -7686,36 +7707,12 @@ impl DirectRoomStore {
     /// Stage 0: see [`DerivedDbProof`]. O(#segments) stats plus one 4 KB tail
     /// read per segment; `None` sends every caller down its full path.
     fn derived_db_proof(&self) -> Option<DerivedDbProof> {
-        let live = read_segment_files(&self.log_dir).ok()?;
-        let archived = replay_archive_segments(&self.archive_dir).ok()?;
-        let cache = read_reconcile_cache(&self.facts_db_path)?;
-        let seg_fp = segments_fingerprint(&live, &archived);
-        let db_fp = fingerprint_db(&self.facts_db_path);
-        let wal_fp = fingerprint_wal(&self.facts_db_path);
-        if !reconcile_cache_matches(&cache, &seg_fp, &db_fp, &wal_fp) {
-            return None;
-        }
-        // Tails stay authoritative (I1): the last row of every segment must sit
-        // at or below the sidecar's high-water, or the sidecar is not trusted.
-        let mut tails_max = 0_i64;
-        for path in live.iter().chain(archived.iter()) {
-            tails_max = tails_max.max(segment_tail_seq(path)?);
-        }
-        if tails_max > cache.canonical_max_seq {
-            return None;
-        }
-        // The sidecar's database half must match the LIVE database, not just
-        // its file fingerprint: a self-consistent sidecar can outlive a rewound
-        // or replaced facts.db (the "never advance a lie" rule). The indexed
-        // count/high-water read is O(log n).
-        let connection = derived_index::open(&self.facts_db_path).ok()?;
-        if !derived_index::indexes_present(&connection) {
-            return None;
-        }
-        let live_db = derived_index::stats(&connection).ok()?;
-        drop(connection);
-        (live_db.count == cache.db_count && live_db.max_seq == cache.db_max_seq)
-            .then_some(DerivedDbProof { cache })
+        derived_db_proof_at(
+            &self.log_dir,
+            &self.archive_dir,
+            &self.facts_db_path,
+            derived_index::open,
+        )
     }
 
     /// True only when the derived event-id index exists and has no row for
@@ -9652,17 +9649,25 @@ mod derived_index {
     /// Open an existing `facts.db` without creating it. The busy timeout is a
     /// fraction of the watchdog budget, like the factstr pool's.
     pub(super) fn open(path: &Path) -> Result<Connection> {
+        open_with(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+    }
+
+    /// For a process that does not own the database: it can neither write rows
+    /// nor checkpoint the WAL when it closes.
+    pub(super) fn open_read_only(path: &Path) -> Result<Connection> {
+        open_with(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    }
+
+    fn open_with(path: &Path, access: OpenFlags) -> Result<Connection> {
         let budgets = crate::retry_budget::budgets_for(crate::watchdog_remaining());
         let busy = if budgets.busy_timeout.is_zero() {
             Duration::from_millis(1)
         } else {
             budgets.busy_timeout
         };
-        let connection = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|error| sql_error("open facts.db index connection", error))?;
+        let connection =
+            Connection::open_with_flags(path, access | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+                .map_err(|error| sql_error("open facts.db index connection", error))?;
         connection
             .busy_timeout(busy)
             .map_err(|error| sql_error("set facts.db busy timeout", error))?;
@@ -9783,6 +9788,29 @@ mod derived_index {
              WHERE json_extract(payload,'$.event_id') = ?1",
             Some(event_id),
         )
+    }
+
+    /// The upper bound is the prefix followed by the greatest code point, so
+    /// this is a range over the event-id index with no LIKE/GLOB wildcards.
+    pub(super) fn event_ids_with_prefix(
+        connection: &Connection,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        connection
+            .prepare(
+                "SELECT DISTINCT json_extract(payload,'$.event_id') AS id \
+                 FROM events INDEXED BY rally_events_event_id \
+                 WHERE json_extract(payload,'$.event_id') >= ?1 \
+                   AND json_extract(payload,'$.event_id') < ?1 || char(1114111) \
+                 ORDER BY id LIMIT ?2",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map(params![prefix, limit as i64], |row| row.get(0))?
+                    .collect()
+            })
+            .map_err(|error| sql_error("query facts.db event-id prefix", error))
     }
 
     pub(super) fn facts_by_event_type(
@@ -14242,6 +14270,64 @@ fn reconcile_segments_and_db(
 #[derive(Clone, Debug)]
 struct DerivedDbProof {
     cache: ReconcileCache,
+}
+
+/// Body of [`DirectRoomStore::derived_db_proof`]; the caller holds the room lock.
+fn derived_db_proof_at(
+    log_dir: &Path,
+    archive_dir: &Path,
+    facts_db_path: &Path,
+    open: fn(&Path) -> Result<rusqlite::Connection>,
+) -> Option<DerivedDbProof> {
+    let live = read_segment_files(log_dir).ok()?;
+    let archived = replay_archive_segments(archive_dir).ok()?;
+    let cache = read_reconcile_cache(facts_db_path)?;
+    let seg_fp = segments_fingerprint(&live, &archived);
+    let db_fp = fingerprint_db(facts_db_path);
+    let wal_fp = fingerprint_wal(facts_db_path);
+    if !reconcile_cache_matches(&cache, &seg_fp, &db_fp, &wal_fp) {
+        return None;
+    }
+    // Tails stay authoritative (I1): the last row of every segment must sit
+    // at or below the sidecar's high-water, or the sidecar is not trusted.
+    let mut tails_max = 0_i64;
+    for path in live.iter().chain(archived.iter()) {
+        tails_max = tails_max.max(segment_tail_seq(path)?);
+    }
+    if tails_max > cache.canonical_max_seq {
+        return None;
+    }
+    // The sidecar's database half must match the LIVE database, not just
+    // its file fingerprint: a self-consistent sidecar can outlive a rewound
+    // or replaced facts.db (the "never advance a lie" rule). The indexed
+    // count/high-water read is O(log n).
+    let connection = open(facts_db_path).ok()?;
+    if !derived_index::indexes_present(&connection) {
+        return None;
+    }
+    let live_db = derived_index::stats(&connection).ok()?;
+    drop(connection);
+    (live_db.count == cache.db_count && live_db.max_seq == cache.db_max_seq)
+        .then_some(DerivedDbProof { cache })
+}
+
+/// Index half of [`RoomStore::event_ids_with_prefix`]. `None` means "not
+/// proven", never "no match".
+fn indexed_event_ids_with_prefix(
+    room_dir: &Path,
+    prefix: &str,
+    limit: usize,
+) -> Option<Vec<String>> {
+    let facts_db_path = room_dir.join("facts.db");
+    let _guard = acquire_room_mutation_lock(room_dir).ok()?;
+    derived_db_proof_at(
+        &room_dir.join(LOG_DIRNAME),
+        &room_dir.join(ARCHIVE_DIRNAME),
+        &facts_db_path,
+        derived_index::open_read_only,
+    )?;
+    let connection = derived_index::open_read_only(&facts_db_path).ok()?;
+    derived_index::event_ids_with_prefix(&connection, prefix, limit).ok()
 }
 
 /// What a canonical append hands its projection so the post-append sidecars
@@ -24664,6 +24750,42 @@ mod ledger_tests {
         for id in ["fact_pt_0", "fact_pt_4", "fact_absent"] {
             assert_eq!(got(id), expect(id), "fallback lookup for {id}");
         }
+    }
+
+    /// Prefix lookup answers from the event-id index without loading a fact,
+    /// and falls back to a complete scan (never to "none") without the index.
+    #[test]
+    fn event_ids_with_prefix_reads_the_index_and_matches_a_full_scan() {
+        let (root, _guard) = unique_root("event-id-prefix");
+        let store = DirectRoomStore::open_direct_at(root.clone()).unwrap();
+        for id in ["fact_a_1", "fact_a_2", "fact_a_3", "fact_b_1", "fact%a_1"] {
+            store
+                .append_fact(&make_fact(id, FactKind::Decision, "", "s"))
+                .unwrap();
+        }
+        let store = RoomStore::Direct(store);
+        let cases: [(&str, &[&str]); 5] = [
+            ("fact_a_", &["fact_a_1", "fact_a_2"]),
+            ("fact_b", &["fact_b_1"]),
+            ("fact%", &["fact%a_1"]),
+            ("fact_absent", &[]),
+            ("FACT_A", &[]),
+        ];
+        history_probe::reset();
+        for (prefix, want) in cases {
+            assert_eq!(store.event_ids_with_prefix(prefix, 2).unwrap(), want);
+        }
+        assert_eq!(history_probe::counts().facts_materialized, 0);
+
+        let connection = derived_index::open(&root.join(".rally/facts.db")).unwrap();
+        connection
+            .execute_batch("DROP INDEX rally_events_event_id;")
+            .unwrap();
+        drop(connection);
+        for (prefix, want) in cases {
+            assert_eq!(store.event_ids_with_prefix(prefix, 2).unwrap(), want);
+        }
+        assert!(history_probe::counts().facts_materialized > 0);
     }
 
     #[test]

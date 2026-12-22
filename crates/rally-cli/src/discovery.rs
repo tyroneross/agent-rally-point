@@ -349,8 +349,7 @@ pub(crate) fn locate(event_id: &str) -> Result<LocateData> {
             break;
         }
     }
-    // Only a miss pays for reading the ledgers, and an exact id in any room
-    // wins over a prefix in an earlier one.
+    // An exact id in any room wins over a prefix in an earlier one.
     let mut candidates = BTreeSet::new();
     if hit.is_none() && !event_id.is_empty() {
         let mut home = None;
@@ -359,10 +358,9 @@ pub(crate) fn locate(event_id: &str) -> Result<LocateData> {
             let Some(store) = try_open_indexed_room(room)? else {
                 continue;
             };
-            for fact in store.facts()? {
-                if fact.event_id.starts_with(event_id) && candidates.insert(fact.event_id) {
-                    home = home.or(Some(room));
-                }
+            for id in store.event_ids_with_prefix(event_id, MAX_LOCATE_CANDIDATES)? {
+                candidates.insert(id);
+                home = home.or(Some(room));
             }
         }
         if candidates.len() == 1
