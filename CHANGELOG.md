@@ -20,6 +20,11 @@ nothing. A path release from another session of the same tool id names the
 owning session instead of calling your own id a peer. Ownership rules are
 unchanged.
 
+`rally stop`, managed task completion and `rally check liveness --enforce` were
+refused the same way when a live peer shared the run, which left the claims
+open; they now release them. `--ref-standby` belongs to `rally say wake` and is
+refused on a release.
+
 ### Changed — `rally locate` accepts a unique id prefix and reports misses
 
 `data.locate` gains `found` and `ambiguous`, plus `candidates` (up to 10 full

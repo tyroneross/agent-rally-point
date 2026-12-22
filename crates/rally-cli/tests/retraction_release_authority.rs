@@ -521,6 +521,63 @@ fn release_by_ref_refuses_a_path_held_by_a_different_claim() {
     ws.cleanup();
 }
 
+/// `--ref-standby` names the standby a wake acknowledges. On a release it slipped
+/// past the only-the-named-claim rule and closed every claim of the run.
+#[test]
+fn release_refuses_ref_standby() {
+    let ws = Workspace::new("release-ref-standby");
+    let first = claim_in_run(&ws, "lane:01", "s-one", "src/one.rs", "s1");
+    claim_in_run(&ws, "lane:01", "s-one", "src/two.rs", "s1");
+
+    let v = release(
+        &ws,
+        "s-one",
+        "lane:01",
+        &["--ref-standby", &first, "--run", "RUN"],
+    );
+    assert_eq!(v["ok"], Value::Bool(false), "{v}");
+    let err = error_text(&v);
+    assert!(err.contains("--ref <claim-id>"), "names the flag: {err}");
+    assert_eq!(ws.active_claim_owners().len(), 2, "nothing was released");
+    ws.cleanup();
+}
+
+/// A ref that is not a claim must be reported as that, not as a claim that
+/// lacks the path.
+#[test]
+fn release_by_ref_says_when_the_ref_is_not_a_claim() {
+    let ws = Workspace::new("release-ref-risk");
+    ws.claim_as("worker:01", "s-one", "src/held.rs");
+    let risk = ws.json_as_session(
+        "s-one",
+        &[
+            "say",
+            "risk",
+            "--tool",
+            "worker:01",
+            "--subject",
+            "r",
+            "--json",
+        ],
+    );
+    let risk = risk["data"]["say"]["fact"]["event_id"].as_str().unwrap();
+
+    let v = release(
+        &ws,
+        "s-one",
+        "worker:01",
+        &["--ref", risk, "--path", "src/held.rs"],
+    );
+    assert_eq!(v["ok"], Value::Bool(false), "{v}");
+    let err = error_text(&v);
+    assert!(
+        err.contains("is not an active claim") && !err.contains("part of claim"),
+        "{err}"
+    );
+    assert_eq!(ws.active_claim_owners().len(), 1);
+    ws.cleanup();
+}
+
 /// A second session of one tool label still may not take the first's claim,
 /// but the refusal must not call the caller's own label a peer.
 #[test]

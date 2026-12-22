@@ -190,6 +190,16 @@ pub(crate) fn is_lineage_or_marker_scope(raw: &str) -> bool {
         || raw.starts_with("depends:")
 }
 
+/// `scope` without lineage markers. They reserve nothing, and a release that
+/// carries one also closes every other claim of the same run.
+pub(crate) fn without_lineage(scope: &[String]) -> Vec<String> {
+    scope
+        .iter()
+        .filter(|entry| !is_lineage_or_marker_scope(entry))
+        .cloned()
+        .collect()
+}
+
 /// Every resource type a claim scope may name, in the order the README lists
 /// them. Rendered into the rejection message so a refused caller reads the
 /// legal vocabulary instead of going to find the docs.

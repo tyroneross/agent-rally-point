@@ -319,6 +319,54 @@ fn liveness_enforce_filters_one_target_and_never_releases_an_unselected_peer() {
     workspace.cleanup();
 }
 
+/// The silent owner's claim shares only a fan-out run with a live peer's.
+#[test]
+fn liveness_enforce_releases_a_silent_owner_that_shares_a_run_with_a_live_peer() {
+    let workspace = Workspace::new("liveness-run");
+    for (tool, session, path) in [
+        ("peer:a", "peer-a-session", "src/a.rs"),
+        ("peer:b", "peer-b-session", "src/b.rs"),
+    ] {
+        let claim = workspace.json_as_session(
+            session,
+            &[
+                "say",
+                "claim",
+                "--tool",
+                tool,
+                "--path",
+                path,
+                "--run",
+                "RUN",
+                "--subject",
+                "lane",
+                "--json",
+                "--timeout-ms",
+                "30000",
+            ],
+        );
+        assert_eq!(claim["ok"], true, "{claim}");
+    }
+    workspace.age_tool_facts(&["peer:a"]);
+
+    let enforced = workspace.json_as_session(
+        "operator-session",
+        &[
+            "check",
+            "liveness",
+            "--tool",
+            "peer:a",
+            "--actor",
+            "operator:01",
+            "--enforce",
+            "--json",
+        ],
+    );
+    assert_eq!(enforced["ok"], true, "liveness enforce failed: {enforced}");
+    assert_eq!(workspace.active_claim_tools(), vec!["peer:b".to_string()]);
+    workspace.cleanup();
+}
+
 #[test]
 fn liveness_enforce_requires_an_explicit_actor_and_exact_target() {
     let workspace = Workspace::new("liveness-explicit-authority");

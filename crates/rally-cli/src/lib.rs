@@ -4389,6 +4389,12 @@ fn command_say(args: SayArgs) -> Result<Output> {
     // Merge lineage into scope (before external-intake check, which runs later).
     scope.extend(lineage_scope);
 
+    if kind == FactKind::Release && args.ref_standby.is_some() {
+        return Err(RallyError::Usage(
+            "--ref-standby acknowledges a standby on `rally say wake`; to release a claim use --ref <claim-id>"
+                .to_string(),
+        ));
+    }
     if kind == FactKind::Release
         && let Some(ref_id) = args.ref_id.as_deref()
     {
@@ -5104,8 +5110,13 @@ fn refuse_release_of_a_second_claim(
     if resources().next().is_none() {
         return Ok(());
     }
-    // An unknown or closed ref is refused, with its own message, by the append.
-    let Some(named) = room.facts_by_event_id(ref_id)?.into_iter().next() else {
+    // A ref that is unknown, closed or not a claim is refused, with its own
+    // message, by the append.
+    let Some(named) = room
+        .facts_by_event_id(ref_id)?
+        .into_iter()
+        .find(|fact| fact.kind == FactKind::Claim)
+    else {
         return Ok(());
     };
     let outside: Vec<&String> = resources().filter(|s| !named.scope.contains(s)).collect();
@@ -9264,7 +9275,7 @@ fn command_check(args: CheckArgs) -> Result<Output> {
                         tool: Some(release_actor.clone()),
                         role: None,
                         subject: format!("liveness conflict-out: release {} claim", sq_tool),
-                        scope: claim.scope.clone(),
+                        scope: resource_scope::without_lineage(&claim.scope),
                         created_at: now_string(),
                         summary: Some(format!(
                             "{} released by liveness conflict-out (unacknowledged + idle)",
@@ -14319,7 +14330,7 @@ fn release_managed_session_claims(
                 "self-release on managed session completion: {}",
                 claim.event_id
             ),
-            scope: claim.scope.clone(),
+            scope: resource_scope::without_lineage(&claim.scope),
             created_at: now_string(),
             summary: None,
             evidence: Vec::new(),

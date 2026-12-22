@@ -8332,6 +8332,79 @@ esac
     );
 }
 
+/// Stopping a managed lane must release its claims even when a live peer works
+/// in the same fan-out run.
+#[test]
+fn stop_releases_a_managed_claim_in_a_run_shared_with_a_live_peer() {
+    let _run_guard = serialize_rally_run();
+    let workspace = Workspace::new("rally-stop-shared-run");
+    let fake_tmux = workspace.cwd.join("fake-tmux-stop-run.sh");
+    write_executable(
+        &fake_tmux,
+        r#"#!/bin/sh
+case "$1" in
+  new-session) exit 0 ;;
+  list-panes) echo "no server running on /tmp/rally-test" >&2; exit 1 ;;
+  kill-session) echo "can't find session: $3" >&2; exit 1 ;;
+  *) exit 0 ;;
+esac
+"#,
+    );
+    let fake_tmux = fake_tmux.to_string_lossy().to_string();
+    let run = workspace.json(&[
+        "run",
+        "claude",
+        "--json",
+        "--name",
+        "lane",
+        "--backend",
+        "tmux",
+        "--tmux-bin",
+        &fake_tmux,
+    ]);
+    let session = &run["data"]["run"]["session"];
+    let session_id = session["session_id"].as_str().unwrap();
+    let tool = session["tool"].as_str().unwrap();
+    for (tool, lease, path) in [
+        (tool, session_id, "src/lane.rs"),
+        ("peer:01", "peer-session", "src/peer.rs"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_rally"))
+            .current_dir(&workspace.cwd)
+            .env("HOME", &workspace.home)
+            .env("RALLY_HOOKS", "off")
+            .env("RALLY_SESSION_ID", lease)
+            .envs((lease == session_id).then_some(("RALLY_MANAGED_SESSION_MODE", "persistent")))
+            .args([
+                "say",
+                "claim",
+                "--tool",
+                tool,
+                "--path",
+                path,
+                "--run",
+                "RUN",
+                "--subject",
+                "lane",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    let stop = workspace.json(&["stop", session_id, "--json", "--tmux-bin", &fake_tmux]);
+    assert_eq!(stop["ok"], true, "{stop:#}");
+    let room = workspace.json(&["room", "--json"]);
+    let owners: Vec<_> = room["data"]["room"]["active_claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|claim| claim["tool"].as_str().unwrap())
+        .collect();
+    assert_eq!(owners, ["peer:01"]);
+}
+
 /// A successful Git provision followed by a refused record append must never
 /// start a backend, silently delete the checkout, or report an active agent.
 #[test]
