@@ -594,7 +594,7 @@ fn authorize_claim_removal(
 /// the export is enough for the owner to reproduce it. Any other lease shape
 /// (process, terminal, tmux, managed) cannot be recreated by an export; that
 /// owner must release it or the lease must run out.
-fn same_label_release_remedy(owner_session: &str, caller_session: &str) -> String {
+pub(crate) fn same_label_release_remedy(owner_session: &str, caller_session: &str) -> String {
     let parent_id = owner_session
         .strip_prefix("sess:parent:")
         .and_then(|rest| rest.strip_suffix("#live"))

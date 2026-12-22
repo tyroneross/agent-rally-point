@@ -4389,6 +4389,22 @@ fn command_say(args: SayArgs) -> Result<Output> {
     // Merge lineage into scope (before external-intake check, which runs later).
     scope.extend(lineage_scope);
 
+    if kind == FactKind::Release
+        && let Some(ref_id) = args.ref_id.as_deref()
+    {
+        refuse_release_of_a_second_claim(&room, ref_id, &scope)?;
+        // `--ref` alone decides what closes. A release's own scope closes every
+        // claim sharing any entry, `run:`/`step:` markers included, so keep the
+        // caller's entries as evidence, as many as fit the bound.
+        let free = rally_protocol::ledger::MAX_EVIDENCE_ITEMS.saturating_sub(evidence.len());
+        evidence.extend(
+            std::mem::take(&mut scope)
+                .into_iter()
+                .take(free)
+                .map(|entry| format!("release_scope:{entry}")),
+        );
+    }
+
     // #6 source-grounding: at claim, snapshot content hashes of all claimed file
     // paths and store them as `claimhash:<rel>=<hash>` in evidence.
     let repo_root_for_grounding = repo_root().ok();
@@ -5072,6 +5088,49 @@ fn protocol_evidence<'a>(fact: &'a Fact, name: &str) -> Option<&'a str> {
         .find_map(|entry| entry.strip_prefix(&prefix))
 }
 
+/// Refuse `say release --ref A` when a named path is not part of A but is held
+/// by another active claim: the command names two claims, and closing either
+/// one silently would be a guess. A path nobody else holds is harmless.
+fn refuse_release_of_a_second_claim(
+    room: &RoomStore,
+    ref_id: &str,
+    scope: &[String],
+) -> Result<()> {
+    let resources = || {
+        scope
+            .iter()
+            .filter(|s| !resource_scope::is_lineage_or_marker_scope(s))
+    };
+    if resources().next().is_none() {
+        return Ok(());
+    }
+    // An unknown or closed ref is refused, with its own message, by the append.
+    let Some(named) = room.facts_by_event_id(ref_id)?.into_iter().next() else {
+        return Ok(());
+    };
+    let outside: Vec<&String> = resources().filter(|s| !named.scope.contains(s)).collect();
+    if outside.is_empty() {
+        return Ok(());
+    }
+    let snapshot = room.snapshot()?;
+    for entry in outside {
+        if let Some(other) = snapshot
+            .active_claims
+            .iter()
+            .find(|c| c.event_id != ref_id && c.scope.contains(entry))
+        {
+            return Err(RallyError::Usage(format!(
+                "release refused: {entry} is not part of claim {ref_id}; it is held by claim {} \
+                 (owner {}). Nothing was released. Drop the path to release {ref_id}, or name \
+                 the other claim with --ref if it is yours.",
+                other.event_id,
+                other.tool.as_deref().unwrap_or("<unknown>"),
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn resolve_referenced_handoff_binding(
     room: &RoomStore,
     tool: &str,
@@ -5461,21 +5520,30 @@ fn command_release_by_path(
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        let live_hint = if blocking_live.is_empty() {
-            String::new()
-        } else {
-            let owners: Vec<String> = blocking_live
-                .iter()
-                .filter_map(|c| c.tool.clone())
-                .collect();
-            format!(
+        // The caller's own label held by another session is not a peer.
+        let (siblings, peers): (Vec<&Fact>, Vec<&Fact>) = blocking_live
+            .into_iter()
+            .partition(|c| c.tool.as_deref() == Some(tool));
+        let mut live_hint = String::new();
+        for claim in siblings {
+            let owner_session = claim.from_session_id.as_deref().unwrap_or("<none>");
+            live_hint.push_str(&format!(
+                "\nNote: claim {} on those paths belongs to another {tool} session \
+                 (claim from_session_id={owner_session}; caller from_session_id={caller_session}). {}",
+                claim.event_id,
+                write_authority::same_label_release_remedy(owner_session, &caller_session)
+            ));
+        }
+        if !peers.is_empty() {
+            let owners: Vec<String> = peers.iter().filter_map(|c| c.tool.clone()).collect();
+            live_hint.push_str(&format!(
                 "\nNote: those paths are claimed by peer(s) [{}] that are not \
                  takeover-eligible; an authorized takeover release is only \
                  permitted once an owner has been totally silent >2h (a 15m idle \
                  window is advisory only, not enough to reclaim a claim).",
                 owners.join(", ")
-            )
-        };
+            ));
+        }
         return Err(RallyError::Usage(format!(
             "rally say release: no live claim by {tool} matches paths [{paths}]; nothing to release.\n{tool}'s open claims:\n{listing}{live_hint}",
             paths = want_paths.join(", ")
@@ -5516,7 +5584,9 @@ fn command_release_by_path(
     let mut union_scope: Vec<String> = Vec::new();
     for (_id, _subj, sc, _owner) in &match_meta {
         for s in sc {
-            if !union_scope.contains(s) {
+            // Lineage markers reserve nothing; carrying them would also close
+            // every other claim of the same run.
+            if !resource_scope::is_lineage_or_marker_scope(s) && !union_scope.contains(s) {
                 union_scope.push(s.clone());
             }
         }

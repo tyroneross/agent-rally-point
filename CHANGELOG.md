@@ -9,6 +9,17 @@ All notable changes to Agent Rally Point are documented here.
 
 Rally now points ledger-only wakeups to the queued directive, distinguishes a refused daemon connection from a timeout and supports selecting one expired lease. Fresh sessions can recover work from a handoff. See the [decisions and evidence](docs/DECISIONS.md).
 
+### Fixed — `rally say release --ref` closes only the claim it names
+
+Releasing your own claim with `--ref <claim> --run <id>`, or by `--path` when the
+claim carried `--run`, was refused with another lane's claim id, because the
+release also covered every claim in the same run. Only the named claim closes
+now; the run and step are kept in the release's evidence as `release_scope:`.
+Naming a path that a different active claim holds is refused and releases
+nothing. A path release from another session of the same tool id names the
+owning session instead of calling your own id a peer. Ownership rules are
+unchanged.
+
 ### Added — a repository can name gitignored paths that worktree cleanup may discard
 
 Worktree cleanup (`rally stop`, `rally worktree gc --apply`) retains a merged

@@ -179,7 +179,7 @@ fn canonical_path(raw: &str) -> String {
     }
 }
 
-fn is_lineage_or_marker_scope(raw: &str) -> bool {
+pub(crate) fn is_lineage_or_marker_scope(raw: &str) -> bool {
     raw == "external-intake"
         || raw == "backlog-item"
         || raw.starts_with("run:")
