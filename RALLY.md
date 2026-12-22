@@ -300,6 +300,10 @@ applied in `data.recent.filter`; each row's fact is at `data.recent.rows[].fact`
 one line per row: time, kind, author → target, subject, id. Facts older than
 about 8.6 days are archived and hidden unless `--include-archived`.
 
+`locate` accepts a full event id or a unique prefix. A miss still exits 0 with
+`ok: true`, so check `data.locate.found`. When a prefix matches several events,
+`found` is `false`, `ambiguous` is `true` and `candidates` lists up to 10 full ids.
+
 `locate` also reports reply status for a handoff, a blocker, or an addressed
 requires-ack artifact, in `data.locate.reply`: `state` (handoff: `pending`,
 `acked`, `accepted`, `rejected`, `done`, `expired`; blocker: `open`,

@@ -6293,8 +6293,13 @@ struct LocateEnvelope {
 
 fn command_locate(args: LocateArgs) -> Result<Output> {
     let data = discovery::locate(&args.event_id)?;
-    let found = data.located.is_some();
-    let mut text = format!("locate event={} found={}", args.event_id, found);
+    let mut text = format!("locate event={} found={}", args.event_id, data.found);
+    if data.ambiguous {
+        text.push_str(&format!(
+            "\nambiguous prefix; use a full id: {}",
+            data.candidates.join(", ")
+        ));
+    }
     if let Some(fact) = data.located.as_ref().and_then(|r| r.fact.as_ref()) {
         let who = match (&fact.tool, &fact.target) {
             (Some(tool), Some(target)) => format!("{tool} → {target}"),
@@ -25102,7 +25107,7 @@ fn help_text() -> String {
         "  rally inbox --tool <tool> [--limit <n>] [--json]",
         "    open obligations addressed to <tool>; read-only, and cleared only by an ack <tool> itself authors",
         "    follow each item's ack_command; accepting a handoff keeps its work open. Age, cursor, decay, and reaper expiry never remove one.",
-        "  rally locate <event-id> [--json]",
+        "  rally locate <event-id|unique-prefix> [--json]  # a miss is ok:true with data.locate.found=false; ambiguous=true lists candidates",
         "  rally replies --ref <event-id> [--ref <event-id> ...] [--progress-within 10m] [--json]  # one current-room read; missing ids may belong to another room",
         "  rally recent [--all] [--limit <n>] [--json]",
         "  rally migrate-legacy [--json]  # one-shot replay of legacy ~/.agent-rally-point/apps/<slug>/changes.jsonl into this repo ledger",

@@ -901,6 +901,65 @@ fn locate_is_identical_direct_and_routed_for_hit_and_miss() {
     );
 }
 
+/// Agents hold shortened ids. A unique prefix resolves; an ambiguous or absent
+/// one says so in fields a script can read, in both store modes. The exit
+/// contract stays `ok:true`, which the published schema pins.
+#[test]
+fn locate_resolves_unique_prefixes_and_reports_absent_and_ambiguous() {
+    let room = Room::new("locate-prefix");
+    let first = room.say_risk("peer-one", "first");
+    let second = room.say_risk("peer-one", "second");
+    let shared = first
+        .bytes()
+        .zip(second.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    // Facts one process writes share all but the trailing clock digits.
+    let unique = &first[..first.len() - 2];
+    let ambiguous = &first[..shared];
+
+    let check = |mode: &str| {
+        let exact = room.json(&["locate", &first, "--json"])["data"]["locate"].clone();
+        assert_eq!(exact["found"], true, "{mode}: {exact}");
+        assert_eq!(exact["ambiguous"], false, "{mode}: {exact}");
+
+        let hit = room.json(&["locate", unique, "--json"])["data"]["locate"].clone();
+        assert_eq!(hit["found"], true, "{mode}: {hit}");
+        assert_eq!(hit["event_id"], unique, "{mode}: echoes the request");
+        assert_eq!(
+            hit["located"]["fact"]["event_id"],
+            first.as_str(),
+            "{mode}: {hit}"
+        );
+
+        let many = room.json(&["locate", ambiguous, "--json"]);
+        assert_eq!(many["ok"], true, "{mode}: {many}");
+        let many = &many["data"]["locate"];
+        assert_eq!(many["found"], false, "{mode}: {many}");
+        assert_eq!(many["ambiguous"], true, "{mode}: {many}");
+        assert!(many["located"].is_null(), "{mode}: never a guess: {many}");
+        let candidates = many["candidates"].as_array().unwrap();
+        for id in [&first, &second] {
+            assert!(
+                candidates.contains(&Value::from(id.as_str())),
+                "{mode}: {many}"
+            );
+        }
+
+        let miss = room.json(&["locate", "fact_absent_0000", "--json"]);
+        assert_eq!(miss["ok"], true, "{mode}: {miss}");
+        let miss = &miss["data"]["locate"];
+        assert_eq!(miss["found"], false, "{mode}: {miss}");
+        assert_eq!(miss["ambiguous"], false, "{mode}: {miss}");
+    };
+
+    check("direct");
+    let mut daemon = Daemon::start(&room)
+        .unwrap_or_else(|e| panic!("routed locate control requires rallyd: {e}"));
+    check("routed");
+    daemon.stop();
+}
+
 /// `rally locate` reply status (bounded `ReplyFacts` read) is identical in
 /// both store modes and follows the handoff from pending to done.
 #[test]

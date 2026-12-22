@@ -20,6 +20,12 @@ nothing. A path release from another session of the same tool id names the
 owning session instead of calling your own id a peer. Ownership rules are
 unchanged.
 
+### Changed — `rally locate` accepts a unique id prefix and reports misses
+
+`data.locate` gains `found` and `ambiguous`, plus `candidates` (up to 10 full
+ids) for an ambiguous prefix. A miss still exits 0 with `ok: true` and
+`located: null`.
+
 ### Added — a repository can name gitignored paths that worktree cleanup may discard
 
 Worktree cleanup (`rally stop`, `rally worktree gc --apply`) retains a merged

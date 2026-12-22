@@ -39,6 +39,21 @@
             "event_id": {
               "type": "string"
             },
+            "found": {
+              "type": "boolean",
+              "description": "Exactly one event matched the id or prefix. Absent from older binaries."
+            },
+            "ambiguous": {
+              "type": "boolean",
+              "description": "The prefix matches several events; located is null."
+            },
+            "candidates": {
+              "type": "array",
+              "description": "Up to 10 full ids an ambiguous prefix matches.",
+              "items": {
+                "type": "string"
+              }
+            },
             "located": {
               "type": [
                 "object",

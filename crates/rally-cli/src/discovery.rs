@@ -2,7 +2,7 @@ use rally_time::TimestampExt as _;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -52,7 +52,15 @@ pub(crate) struct LocatedRecord {
 
 #[derive(Clone, Debug, JsonSchema, Serialize)]
 pub(crate) struct LocateData {
+    /// The id or prefix as requested; `located.fact.event_id` is the full id.
     pub(crate) event_id: String,
+    /// Exactly one event matched. A miss is still `ok:true`: check this.
+    pub(crate) found: bool,
+    /// The prefix matches several events, so none is returned.
+    pub(crate) ambiguous: bool,
+    /// Full ids an ambiguous prefix matches, at most [`MAX_LOCATE_CANDIDATES`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) candidates: Vec<String>,
     pub(crate) located: Option<LocatedRecord>,
     /// Reply status when the located fact is a handoff, a blocker, or an
     /// addressed requires-ack artifact: who answered, how, and when.
@@ -328,24 +336,49 @@ fn refresh_room_index_at(
     write_room_index_at(path, &index)
 }
 
+const MAX_LOCATE_CANDIDATES: usize = 10;
+
 pub(crate) fn locate(event_id: &str) -> Result<LocateData> {
     let current = repo_root()?;
     let mut warnings = Vec::new();
     let rooms = known_rooms_with_current(&current, &mut warnings)?;
-    for room in rooms {
-        if let Some((record, reply)) = locate_in_room(&room, event_id, &mut warnings)? {
-            return Ok(LocateData {
-                event_id: event_id.to_string(),
-                located: Some(record),
-                reply,
-                warnings,
-            });
+    let mut hit = None;
+    for room in &rooms {
+        hit = locate_in_room(room, event_id, &mut warnings)?;
+        if hit.is_some() {
+            break;
         }
     }
+    // Only a miss pays for reading the ledgers, and an exact id in any room
+    // wins over a prefix in an earlier one.
+    let mut candidates = BTreeSet::new();
+    if hit.is_none() && !event_id.is_empty() {
+        let mut home = None;
+        for room in &rooms {
+            // The exact pass already warned about rooms that are missing.
+            let Some(store) = try_open_indexed_room(room)? else {
+                continue;
+            };
+            for fact in store.facts()? {
+                if fact.event_id.starts_with(event_id) && candidates.insert(fact.event_id) {
+                    home = home.or(Some(room));
+                }
+            }
+        }
+        if candidates.len() == 1
+            && let (Some(room), Some(full_id)) = (home, candidates.pop_first())
+        {
+            hit = locate_in_room(room, &full_id, &mut warnings)?;
+        }
+    }
+    let (located, reply) = hit.unzip();
     Ok(LocateData {
         event_id: event_id.to_string(),
-        located: None,
-        reply: None,
+        found: located.is_some(),
+        ambiguous: !candidates.is_empty(),
+        candidates: candidates.into_iter().take(MAX_LOCATE_CANDIDATES).collect(),
+        located,
+        reply: reply.flatten(),
         warnings,
     })
 }

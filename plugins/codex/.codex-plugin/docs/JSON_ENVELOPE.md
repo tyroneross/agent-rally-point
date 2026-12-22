@@ -162,7 +162,7 @@ is a derived cache rather than a canonical store.
 | `next` | `next: NextResult` | `tool`, `role`, `paths`, `wake_intent?`, `room` |
 | `check` | `check: { phase, tool, path?, allow, mode, findings, agent_visible }` | — |
 | `watchdog` | transport exception: `{ watchdog_timeout: boolean, reason, elapsed_ms }` | — |
-| `locate` | `locate: { event_id, located?, warnings }` | — |
+| `locate` | `locate: { event_id, found, ambiguous, candidates?, located?, reply?, warnings }`; a miss is `ok: true` with `found: false` | — |
 | `replies` | `replies: { repo_root, rows: [{ event_id, found, fact?, reply?, reply_fact?, completion_status? }] }` | Current-room canonical batch; no file ownership or merge authorization |
 | `recent` | `recent: { all, limit, rows, warnings }` | — |
 | `retrospective` | `retrospective: { output_path, action, engagements, total_facts, total_engagements }` | — |
