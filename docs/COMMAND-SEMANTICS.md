@@ -102,7 +102,7 @@ therefore receive distinct operation identities.
 | `rally inject` | yes | yes | yes | no | Writes a directive and may deliver through ptyd/tmux/cmux; `--handoff` waits for target-authored evidence. |
 | `rally attach` | no | yes | yes | no | Attaches to a managed runtime surface when supported by that backend. |
 | `rally capture` | no | yes | yes | no | Reads managed session output through the backend. Treat as runtime-touching even though it does not mutate the ledger. |
-| `rally stop` | yes | yes | yes | no | Stops/tombstones a managed session. |
+| `rally stop` | yes | yes | yes | no | Stops/tombstones a managed session and releases its claims. When the target cannot be verified and is not confirmed gone, only the registration closes and the claims stay. |
 | `rally adopt` | yes | yes | yes | no | Registers an already-running tmux/cmux target as managed. |
 
 ## Inspection And Maintenance

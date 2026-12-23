@@ -1944,8 +1944,8 @@ fn rally_stop_tombstones_session_when_backend_stop_fails() {
             .as_array()
             .unwrap()
             .iter()
-            .all(|claim| claim["event_id"] != claim_id),
-        "explicit stop must release a normalized managed-session claim: {room:#}"
+            .any(|claim| claim["event_id"] == claim_id),
+        "a worker that may still be running keeps its claim: {room:#}"
     );
 }
 
@@ -8332,6 +8332,150 @@ esac
     );
 }
 
+/// A tmux double whose pane `%1` runs `pane_pid`. The pane turns unverifiable while
+/// `$0.copy-mode` exists and disappears with its server while `$0.gone` exists.
+fn stateful_tmux(workspace: &Workspace, pane_pid: u32) -> String {
+    let path = workspace.cwd.join("fake-tmux-stateful.sh");
+    write_executable(
+        &path,
+        &format!(
+            r#"#!/bin/sh
+if [ -f "$0.gone" ]; then echo "no server running on /tmp/rally-test" >&2; exit 1; fi
+mode=0; [ -f "$0.copy-mode" ] && mode=1
+case "$1" in
+  display-message) printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' '%1' '{pane_pid}' '202' '/tmp/rally-test.sock' '0' "$mode" '0' '0' ;;
+  list-panes) echo 'rally-session @1 %1' ;;
+esac
+exit 0
+"#
+        ),
+    );
+    path.to_string_lossy().into_owned()
+}
+
+/// Launch a managed lane on `tmux`; returns its session id and tool.
+fn run_lane(workspace: &Workspace, tmux: &str, name: &str) -> (String, String) {
+    let run = workspace.json(&[
+        "run",
+        "claude",
+        "--json",
+        "--name",
+        name,
+        "--backend",
+        "tmux",
+        "--tmux-bin",
+        tmux,
+    ]);
+    let session = &run["data"]["run"]["session"];
+    (
+        session["session_id"].as_str().unwrap().to_string(),
+        session["tool"].as_str().unwrap().to_string(),
+    )
+}
+
+fn claim_for_lane(workspace: &Workspace, session_id: &str, tool: &str, scope: &[&str]) {
+    let mut args = vec![
+        "say",
+        "claim",
+        "--json",
+        "--tool",
+        tool,
+        "--subject",
+        "lane",
+    ];
+    args.extend_from_slice(scope);
+    workspace.json_with_session_mode(session_id, Some("persistent"), &args);
+}
+
+fn claim_owners(workspace: &Workspace) -> Vec<String> {
+    workspace.json(&["room", "--json"])["data"]["room"]["active_claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|claim| claim["tool"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A pane in copy mode cannot be verified, so nothing is stopped: the worker is
+/// still running and must keep what it owns.
+#[test]
+fn stop_keeps_the_claims_of_a_worker_it_did_not_stop() {
+    let _run_guard = serialize_rally_run();
+    let workspace = Workspace::new("rally-stop-copy-mode");
+    let tmux = stateful_tmux(&workspace, std::process::id());
+    let (session_id, tool) = run_lane(&workspace, &tmux, "lane");
+    claim_for_lane(&workspace, &session_id, &tool, &["--path", "src/lane.rs"]);
+
+    fs::write(format!("{tmux}.copy-mode"), "").unwrap();
+    let stop = workspace.json(&["stop", &session_id, "--json", "--tmux-bin", &tmux]);
+    assert_eq!(claim_owners(&workspace), [tool]);
+    let output = stop["data"]["stop"]["output"].as_str().unwrap();
+    assert!(output.contains("backend was not stopped"), "{output}");
+    assert!(output.contains("claims"), "says what it kept: {output}");
+
+    let rival = workspace.output(&[
+        "say",
+        "claim",
+        "--json",
+        "--tool",
+        "rival:01",
+        "--path",
+        "src/lane.rs",
+        "--subject",
+        "take over",
+    ]);
+    assert!(!rival.status.success(), "the file is still owned");
+}
+
+/// The tmux server no longer lists the pane, but its process still runs (for
+/// example, the caller reached a different server).
+#[test]
+fn stop_keeps_claims_while_the_pane_process_is_alive() {
+    let _run_guard = serialize_rally_run();
+    let workspace = Workspace::new("rally-stop-live-pid");
+    let tmux = stateful_tmux(&workspace, std::process::id());
+    let (session_id, tool) = run_lane(&workspace, &tmux, "lane");
+    claim_for_lane(&workspace, &session_id, &tool, &["--path", "src/lane.rs"]);
+    fs::write(format!("{tmux}.gone"), "").unwrap();
+    workspace.json(&["stop", &session_id, "--json", "--tmux-bin", &tmux]);
+    assert_eq!(claim_owners(&workspace), [tool]);
+}
+
+/// The counterpart: a pane confirmed gone, process included, frees its claims.
+#[test]
+fn stop_releases_the_claims_of_a_worker_confirmed_gone() {
+    let _run_guard = serialize_rally_run();
+    let workspace = Workspace::new("rally-stop-confirmed-gone");
+    let mut exited = Command::new("true").spawn().unwrap();
+    exited.wait().unwrap();
+    let tmux = stateful_tmux(&workspace, exited.id());
+    let (session_id, tool) = run_lane(&workspace, &tmux, "lane");
+    claim_for_lane(&workspace, &session_id, &tool, &["--path", "src/lane.rs"]);
+    fs::write(format!("{tmux}.gone"), "").unwrap();
+    workspace.json(&["stop", &session_id, "--json", "--tmux-bin", &tmux]);
+    assert!(claim_owners(&workspace).is_empty());
+}
+
+/// Two lanes read one shared resource. Stopping the first must free its own
+/// claims, the second of which overlaps the first, and leave the peer's alone.
+#[test]
+fn stop_releases_claims_that_share_a_read_resource_with_a_live_peer() {
+    let _run_guard = serialize_rally_run();
+    let workspace = Workspace::new("rally-stop-shared-read");
+    let tmux = workspace.observable_tmux_stub();
+    let (session_id, tool) = run_lane(&workspace, &tmux, "lane");
+    let shared = "shared_read:file:common.rs";
+    for path in ["src/lane.rs", "src/lane2.rs"] {
+        let scope = ["--path", path, "--scope", shared];
+        claim_for_lane(&workspace, &session_id, &tool, &scope);
+    }
+    let peer = ["--path", "src/peer.rs", "--scope", shared];
+    claim_for_lane(&workspace, "peer-session", "peer:01", &peer);
+
+    workspace.json(&["stop", &session_id, "--json", "--tmux-bin", &tmux]);
+    assert_eq!(claim_owners(&workspace), ["peer:01"]);
+}
+
 /// Stopping a managed lane must release its claims even when a live peer works
 /// in the same fan-out run.
 #[test]
@@ -8405,6 +8549,13 @@ esac
         .map(|claim| claim["tool"].as_str().unwrap())
         .collect();
     assert_eq!(owners, ["peer:01"]);
+    let recent = workspace.json(&["recent", "--kind", "release", "--json"]);
+    let rows = recent["data"]["recent"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{recent:#}");
+    assert!(
+        !rows[0]["fact"].to_string().contains("run:RUN"),
+        "nobody placed this release in the run: {recent:#}"
+    );
 }
 
 /// A successful Git provision followed by a refused record append must never
@@ -8549,13 +8700,6 @@ fn run_worktree_failure_in_commitless_repo_leaves_no_active_session() {
         .arg("init")
         .arg("-q")
         .current_dir(&cwd)
-    let recent = workspace.json(&["recent", "--kind", "release", "--json"]);
-    let rows = recent["data"]["recent"]["rows"].as_array().unwrap();
-    assert_eq!(rows.len(), 1, "{recent:#}");
-    assert!(
-        !rows[0]["fact"].to_string().contains("run:RUN"),
-        "nobody placed this release in the run: {recent:#}"
-    );
         .status()
         .unwrap();
     assert!(init.success());

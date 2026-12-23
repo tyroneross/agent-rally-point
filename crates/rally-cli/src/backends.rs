@@ -1551,6 +1551,21 @@ impl BackendRunner {
         }
     }
 
+    /// The backend answered that this session is gone and, for a bound tmux
+    /// pane, its process has exited too. A probe that fails or reaches another
+    /// tmux server confirms nothing.
+    pub(crate) fn confirmed_gone(&self, session: &ManagedSession) -> bool {
+        let binding = session.tmux_binding.as_ref();
+        let target = binding.map_or(&session.target, |bound| &bound.pane);
+        self.liveness(std::slice::from_ref(target)) == [SessionLiveness::Stale]
+            && binding.is_none_or(|bound| {
+                bound
+                    .pane_pid
+                    .parse()
+                    .is_ok_and(|pane_pid| !pid_is_alive(pane_pid))
+            })
+    }
+
     /// design-3 liveness arm: probe `pane.list` and map each session target
     /// (a daemon pane id) to Live (listed) / Stale (daemon answered, pane gone)
     /// / Unknown (daemon unreachable — never a false Stale).

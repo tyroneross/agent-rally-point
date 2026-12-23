@@ -6352,6 +6352,9 @@ fn command_locate(args: LocateArgs) -> Result<Output> {
             "\nambiguous: not confirmed as the only match; candidates: {}",
             data.candidates.join(", ")
         ));
+        for warning in &data.warnings {
+            text.push_str(&format!("\nwarning: {}", warning.message));
+        }
     }
     if let Some(fact) = data.located.as_ref().and_then(|r| r.fact.as_ref()) {
         let who = match (&fact.tool, &fact.target) {
@@ -6394,9 +6397,6 @@ struct RepliesEnvelope {
 }
 
 fn command_replies(args: RepliesArgs) -> Result<Output> {
-        for warning in &data.warnings {
-            text.push_str(&format!("\nwarning: {}", warning.message));
-        }
     let window = args
         .progress_within
         .as_deref()
@@ -13984,7 +13984,7 @@ fn command_session_action(args: SessionActionArgs) -> Result<Output> {
                         ));
                     } else {
                         stop_disposition = Some(format!(
-                            "worktree={} branch={} removed=false reason=target_unverified; backend was not stopped",
+                            "worktree={} branch={} removed=false reason=target_unverified; backend was not stopped; its claims are retained unless it is confirmed gone",
                             path.display(),
                             branch
                         ));
@@ -13992,8 +13992,11 @@ fn command_session_action(args: SessionActionArgs) -> Result<Output> {
                 }
                 // Explicit operator stop keeps the historical compatibility
                 // fallback for sessionless same-tool claims. Session-stamped
-                // sibling claims still retain their own ownership.
-                if let Ok(room) = RoomStore::open() {
+                // sibling claims still retain their own ownership. A worker
+                // that may still be running keeps its claims.
+                if (death_confirmed || backend_runner.confirmed_gone(&session))
+                    && let Ok(room) = RoomStore::open()
+                {
                     release_managed_session_claims(&room, &session, "stop-release", true)?;
                 }
                 remove_session_record(&session.session_id)?;
@@ -14010,7 +14013,7 @@ fn command_session_action(args: SessionActionArgs) -> Result<Output> {
                     let _ = backends::kill_tmux_session(&tmux_bin_for_self_kill, &own);
                 }
             }
-            (commands, stop_disposition.or_else(|| stop_without_target.then(|| "Registration closed; target identity could not be verified, so the backend was not stopped and any worktree/task files were retained.".to_string())))
+            (commands, stop_disposition.or_else(|| stop_without_target.then(|| "Registration closed; target identity could not be verified, so the backend was not stopped. Any worktree/task files are retained, and so are its claims unless the backend is confirmed gone.".to_string())))
         }
     };
     let output_text = output.clone();
@@ -14363,14 +14366,14 @@ fn release_managed_session_claims(
             allow_legacy_tool_fallback,
         )
     }) {
-        let release = Fact {
-            from_session_id: Some(release_session_id.clone()),
-            schema: FACT_SCHEMA.to_string(),
         let mut evidence = Vec::new();
         resource_scope::record_release_scope(
             &mut evidence,
             resource_scope::without_lineage(&claim.scope),
         );
+        let release = Fact {
+            from_session_id: Some(release_session_id.clone()),
+            schema: FACT_SCHEMA.to_string(),
             event_id: stable_operation_id(
                 operation,
                 &format!("{}:{}", session.session_id, claim.event_id),
