@@ -37,6 +37,32 @@ def addressed(tool, page):
         page = read("inbox", "--tool", tool, "--before", str(before))["inbox"]["addressed_page"]
 
 
+def assignment(args, ref):
+    rows = read("replies", "--ref", ref)["replies"]["rows"]
+    if len(rows) != 1:
+        return None
+    row = rows[0]
+    if (row["event_id"] == ref and row["fact"]["tool"] == args.sender
+            and row["fact"]["target"] == args.tool):
+        return row["assignment"]
+    return None
+
+
+def recover(args, db, ref, **details):
+    # An artifact may already have closed the inbox item before the client died.
+    # Never ask the execution client to repeat an interrupted invocation.
+    try:
+        current = assignment(args, ref)
+    except (KeyError, ValueError, OSError, subprocess.CalledProcessError):
+        current = None
+    if current and current["diagnosis"] in ("result_reported", "late_result"):
+        with db:
+            db.execute("UPDATE wakes SET state='handled' WHERE ref=? AND state='uncertain'", (ref,))
+        report("result_found", event_id=ref, next_action="verify_evidence")
+    else:
+        report("uncertain", event_id=ref, next_action="inspect_effects", **details)
+
+
 def reconcile(args, db, page):
     active = None
     for fact in addressed(args.tool, page):
@@ -56,18 +82,19 @@ def reconcile(args, db, page):
                 continue
 
         # A buffered watch page may predate the last invocation.
-        rows = read("replies", "--ref", ref)["replies"]["rows"]
-        if len(rows) != 1 or rows[0]["event_id"] != ref:
-            continue
-        row = rows[0]
-        if (row["fact"]["tool"] != args.sender or row["fact"]["target"] != args.tool
-                or row["assignment"]["diagnosis"] not in ("awaiting_ack", "accepted")):
+        current = assignment(args, ref)
+        diagnosis = current["diagnosis"] if current else None
+        review = diagnosis in ("ack_overdue", "acknowledged", "progress_overdue")
+        if not review and diagnosis not in ("awaiting_ack", "accepted"):
             continue
         # Commit before invoking. An uncertain side effect requires reconciliation.
         with db:
             db.execute("INSERT OR REPLACE INTO wakes VALUES (?, 'uncertain', NULL)", (ref,))
         request = dict(event_id=ref, tool=args.tool, sender=args.sender,
                        reason="claim_cleared" if previous else "open")
+        if review:
+            request.update(reason="reconcile", diagnosis=diagnosis, retry_allowed=False,
+                           next_action=current["next_action"])
         try:
             child = subprocess.run(args.client, input=json.dumps(request)+"\n", text=True,
                                    stdout=subprocess.PIPE, check=True)
@@ -81,7 +108,7 @@ def reconcile(args, db, page):
             else:
                 raise ValueError("invalid or repeated decision")
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
-            report("uncertain", event_id=ref, error=type(error).__name__)
+            recover(args, db, ref, error=type(error).__name__)
             continue
         with db:
             db.execute("UPDATE wakes SET state=?,dependency=? WHERE ref=?", (state, dependency, ref))
@@ -158,8 +185,8 @@ def main():
             parser.error("another host is active for this repository and tool")
         db = sqlite3.connect(directory / (key + ".sqlite"))
         db.execute("CREATE TABLE IF NOT EXISTS wakes(ref TEXT PRIMARY KEY,state TEXT,dependency TEXT)")
-        for ref, in db.execute("SELECT ref FROM wakes WHERE state='uncertain'"):
-            report("uncertain", event_id=ref)
+        for ref, in db.execute("SELECT ref FROM wakes WHERE state='uncertain'").fetchall():
+            recover(args, db, ref)
         watch(args, db)
 
 

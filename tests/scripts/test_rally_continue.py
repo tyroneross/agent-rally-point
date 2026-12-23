@@ -70,6 +70,39 @@ else:
             self.assertEqual(event["status"], expected, event)
         return event
 
+    def test_reconcile_open_diagnoses_and_interrupted_result(self):
+        from types import SimpleNamespace
+        import sqlite3
+        from unittest.mock import patch
+        sys.path.insert(0, str(ROOT / "scripts"))
+        self.addCleanup(sys.path.pop, 0)
+        import rally_continue as host
+
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE wakes(ref TEXT PRIMARY KEY, state TEXT, dependency TEXT)")
+        args = SimpleNamespace(tool="worker", sender="lead", client=["client"])
+        states = ("ack_overdue", "acknowledged", "progress_overdue", "expired", "result_reported")
+        page = {"items": [dict(event_id=s, kind="handoff", target="worker", tool="lead")
+                          for s in states]}
+        def lookup(args, ref):
+            return dict(diagnosis=ref, next_action="inspect")
+
+        with patch.object(host, "assignment", lookup), patch.object(host, "report"), \
+                patch.object(host.subprocess, "run") as client:
+            client.return_value.stdout = '{"handled":true}'
+            host.reconcile(args, db, page)
+            host.reconcile(args, db, page)
+            requests = [json.loads(c.kwargs["input"]) for c in client.call_args_list]
+            self.assertEqual([r["diagnosis"] for r in requests], list(states[:3]))
+            self.assertTrue(all(r["reason"] == "reconcile" and not r["retry_allowed"]
+                                for r in requests))
+            db.execute("INSERT INTO wakes VALUES ('result_reported','uncertain',NULL)")
+            host.recover(args, db, "result_reported")
+            self.assertEqual(db.execute("SELECT state FROM wakes WHERE ref='result_reported'").fetchone(),
+                             ("handled",))
+            self.assertEqual(client.call_count, 3)
+
     def test_recover_release_without_duplicate_or_uncertain_replay(self):
         claim = self.post("claim", "--path", "calc.py")
         (self.root / "claim").write_text(claim)
