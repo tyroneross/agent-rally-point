@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import selectors
 import signal
 import sqlite3
 import subprocess
@@ -35,6 +36,61 @@ def addressed(tool, page):
             raise ValueError("inbox cursor did not advance")
         before = cursor
         page = read("inbox", "--tool", tool, "--before", str(before))["inbox"]["addressed_page"]
+
+
+def stop_group(child):
+    # The decision program can launch its own model or verifier.
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+        try:
+            child.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    child.wait()
+
+
+def invoke(args, request):
+    """Accept progress frames followed by one final decision. Bound silent clients."""
+    with subprocess.Popen(args.client, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          start_new_session=True) as child, selectors.DefaultSelector() as selector:
+        try:
+            child.stdin.write((json.dumps(request) + "\n").encode())
+            child.stdin.close()
+            selector.register(child.stdout, selectors.EVENT_READ)
+            deadline = time.monotonic() + args.idle_seconds
+            pending = b""
+            decision = None
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    raise subprocess.TimeoutExpired(args.client, args.idle_seconds)
+                chunk = os.read(child.stdout.fileno(), 4096)
+                pending += chunk
+                while b"\n" in pending or (not chunk and pending):
+                    line, _, pending = pending.partition(b"\n")
+                    if not line.strip():
+                        continue
+                    if decision is not None:
+                        raise ValueError("multiple decisions")
+                    frame = json.loads(line)
+                    if isinstance(frame, dict) and len(frame) == 1 and frame.get("progress") is True:
+                        deadline = time.monotonic() + args.idle_seconds
+                    else:
+                        decision = frame
+                if len(pending) > 65536:
+                    raise ValueError("oversize client frame")
+                if not chunk:
+                    code = child.wait(timeout=max(0, deadline - time.monotonic()))
+                    if code:
+                        raise subprocess.CalledProcessError(code, args.client)
+                    return decision
+        except BaseException:
+            if child.returncode is None:
+                stop_group(child)
+            raise
 
 
 def assignment(args, ref):
@@ -96,9 +152,7 @@ def reconcile(args, db, page):
             request.update(reason="reconcile", diagnosis=diagnosis, retry_allowed=False,
                            next_action=current["next_action"])
         try:
-            child = subprocess.run(args.client, input=json.dumps(request)+"\n", text=True,
-                                   stdout=subprocess.PIPE, check=True)
-            reply = json.loads(child.stdout)
+            reply = invoke(args, request)
             if isinstance(reply, dict) and len(reply) == 1 and reply.get("handled") is True:
                 state, dependency = "handled", None
             elif (isinstance(reply, dict) and set(reply) == {"wait_for_claim"}
@@ -107,7 +161,7 @@ def reconcile(args, db, page):
                 state, dependency = "waiting", reply["wait_for_claim"]
             else:
                 raise ValueError("invalid or repeated decision")
-        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
             recover(args, db, ref, error=type(error).__name__)
             continue
         with db:
@@ -147,10 +201,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tool", required=True)
     parser.add_argument("--sender")
+    parser.add_argument("--idle-seconds", type=int, default=900,
+                        help="maximum silence between decision client progress frames (default 900)")
     parser.add_argument("--service", choices=("install", "status", "uninstall"),
                         help="manage an opt-in macOS login worker")
     parser.add_argument("client", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if not 1 <= args.idle_seconds <= 2147483:
+        parser.error("--idle-seconds must be a positive interval supported by the selector")
     if args.client[:1] == ["--"]:
         args.client.pop(0)
     if args.service in ("status", "uninstall"):

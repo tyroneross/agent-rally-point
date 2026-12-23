@@ -70,6 +70,25 @@ else:
             self.assertEqual(event["status"], expected, event)
         return event
 
+    def test_idle_limit_resets_only_on_progress(self):
+        from types import SimpleNamespace
+        sys.path.insert(0, str(ROOT / "scripts"))
+        self.addCleanup(sys.path.pop, 0)
+        import rally_continue as host
+
+        args = SimpleNamespace(client=[sys.executable, str(self.client)], idle_seconds=1)
+        self.client.write_text("""
+import time
+for _ in range(3):
+    time.sleep(.45)
+    print('{"progress":true}', flush=True)
+print('{"handled":true}')
+""")
+        self.assertEqual(host.invoke(args, {}), {"handled": True})
+        self.client.write_text("import time; time.sleep(30)")
+        with self.assertRaises(subprocess.TimeoutExpired):
+            host.invoke(args, {})
+
     def test_reconcile_open_diagnoses_and_interrupted_result(self):
         from types import SimpleNamespace
         import sqlite3
@@ -89,11 +108,11 @@ else:
             return dict(diagnosis=ref, next_action="inspect")
 
         with patch.object(host, "assignment", lookup), patch.object(host, "report"), \
-                patch.object(host.subprocess, "run") as client:
-            client.return_value.stdout = '{"handled":true}'
+                patch.object(host, "invoke") as client:
+            client.return_value = {"handled": True}
             host.reconcile(args, db, page)
             host.reconcile(args, db, page)
-            requests = [json.loads(c.kwargs["input"]) for c in client.call_args_list]
+            requests = [c.args[1] for c in client.call_args_list]
             self.assertEqual([r["diagnosis"] for r in requests], list(states[:3]))
             self.assertTrue(all(r["reason"] == "reconcile" and not r["retry_allowed"]
                                 for r in requests))
@@ -155,7 +174,7 @@ class LoginServiceTest(unittest.TestCase):
             client = home / "worker"
             client.touch(mode=0o700)
             args = SimpleNamespace(service="install", client=[str(client)],
-                                   tool="agent:01", sender="lead:01")
+                                   tool="agent:01", sender="lead:01", idle_seconds=60)
             def manage():
                 return service.manage(args, "test", home, "pinned")
 

@@ -42,7 +42,8 @@ def config(args, label, log, pin):
     return {
         "Label": label, "WorkingDirectory": str(repo),
         "ProgramArguments": ["/usr/bin/python3", str(host), "--tool", args.tool,
-                             "--sender", args.sender, "--", str(client)],
+                             "--sender", args.sender, "--idle-seconds", str(args.idle_seconds),
+                             "--", str(client)],
         "EnvironmentVariables": {
             "PATH": f"{binary.parent}:/usr/bin:/bin:/usr/sbin:/sbin",
             "RALLY_SESSION_ID": os.environ["RALLY_SESSION_ID"],
