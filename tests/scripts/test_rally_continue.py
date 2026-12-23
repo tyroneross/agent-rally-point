@@ -236,6 +236,7 @@ class LoginServiceTest(unittest.TestCase):
                 with contextlib.closing(sqlite3.connect(home / (old+".sqlite"))) as db:
                     db.execute("CREATE TABLE wakes AS SELECT 'uncertain' AS state")
                 cwd.return_value = repo.rename(home / "moved")
+                (repo / ".rally").mkdir(parents=True)  # old watcher recreated its cache
                 args.service = "list"
                 self.assertTrue(service.registry(args, home)["enrollments"][0]["missing"])
                 args.service = "migrate"

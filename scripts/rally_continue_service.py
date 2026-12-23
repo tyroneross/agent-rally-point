@@ -86,7 +86,12 @@ def manage(args, key, directory, pin):
         argv = saved["ProgramArguments"]
         if not folder.is_absolute() or "--tool" not in argv or "--sender" not in argv:
             raise ValueError("Unrecognized service configuration")
-        details.update(repo=str(folder), missing=not folder.is_dir(),
+        # A watcher may recreate .rally under a vacated path. Only the pinned
+        # checkout counts, even if a different repository now occupies that path.
+        identity = saved["EnvironmentVariables"]["RALLY_CONTINUE_ROOT"].split(":")
+        missing = (not (folder / ".git").exists() or len(identity) != 3
+                   or str(folder.stat().st_ino) != identity[1])
+        details.update(repo=str(folder), missing=missing,
                        tool=argv[argv.index("--tool")+1], sender=argv[argv.index("--sender")+1])
     if report and (not plist.exists() or f"path = {plist}\n" not in report):
         raise ValueError("Unrelated job owns this label")
