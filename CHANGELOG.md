@@ -18,12 +18,27 @@ now; the run and step are kept in the release's evidence as `release_scope:`.
 Naming a path that a different active claim holds is refused and releases
 nothing. A path release from another session of the same tool id names the
 owning session instead of calling your own id a peer. Ownership rules are
-unchanged.
+unchanged. `rally dag` still shows the run, step and parent step given on the
+release.
+
+`rally say release --path` closes only claims that cover a named path. It used
+to close every claim that shared any entry with one of them. A claim still
+closes whole, so a `released-unnamed-scope` warning lists other entries it
+freed.
 
 `rally stop`, managed task completion and `rally check liveness --enforce` were
-refused the same way when a live peer shared the run, which left the claims
-open; they now release them. `--ref-standby` belongs to `rally say wake` and is
-refused on a release.
+refused the same way when a live peer shared the run or a `shared_read:`
+resource, which left the claims open; they now release them. `--ref-standby`
+belongs to `rally say wake` and is refused on a release.
+
+### Changed — `rally stop` keeps the claims of a worker it could not stop
+
+When the target cannot be verified (a tmux pane in copy mode, a failed binding,
+an unreachable backend), `rally stop` still closes the registration without
+stopping anything. It used to release the worker's claims as well, so another
+agent could take files the worker was still editing. The claims now stay until
+the worker releases them or they become reclaimable, unless the backend is
+confirmed gone.
 
 ### Changed — `rally locate` accepts a unique id prefix and reports misses
 

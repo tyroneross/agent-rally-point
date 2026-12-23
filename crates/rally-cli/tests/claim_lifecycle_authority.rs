@@ -367,6 +367,104 @@ fn liveness_enforce_releases_a_silent_owner_that_shares_a_run_with_a_live_peer()
     workspace.cleanup();
 }
 
+/// The silent owner and a live peer read the same shared resource.
+#[test]
+fn liveness_enforce_releases_a_silent_owner_that_shares_a_read_resource() {
+    let workspace = Workspace::new("liveness-shared-read");
+    for (tool, session, path) in [
+        ("peer:a", "peer-a-session", "src/a.rs"),
+        ("peer:b", "peer-b-session", "src/b.rs"),
+    ] {
+        let claim = workspace.json_as_session(
+            session,
+            &[
+                "say",
+                "claim",
+                "--tool",
+                tool,
+                "--path",
+                path,
+                "--scope",
+                "shared_read:file:common.rs",
+                "--subject",
+                "lane",
+                "--json",
+                "--timeout-ms",
+                "30000",
+            ],
+        );
+        assert_eq!(claim["ok"], true, "{claim}");
+    }
+    workspace.age_tool_facts(&["peer:a"]);
+
+    let enforced = workspace.json_as_session(
+        "operator-session",
+        &[
+            "check",
+            "liveness",
+            "--tool",
+            "peer:a",
+            "--actor",
+            "operator:01",
+            "--enforce",
+            "--json",
+        ],
+    );
+    assert_eq!(enforced["ok"], true, "liveness enforce failed: {enforced}");
+    assert_eq!(workspace.active_claim_tools(), vec!["peer:b".to_string()]);
+    workspace.cleanup();
+}
+
+/// A path release may reclaim a silent peer's claim on that path only. The
+/// peer's other claim shares nothing but a read resource with the caller's.
+#[test]
+fn path_release_leaves_a_silent_peers_unnamed_claim_alone() {
+    let workspace = Workspace::new("path-release-shared-read");
+    for (tool, session, path) in [
+        ("peer:a", "peer-a-session", "src/a.rs"),
+        ("peer:b", "peer-b-session", "src/b.rs"),
+    ] {
+        let claim = workspace.json_as_session(
+            session,
+            &[
+                "say",
+                "claim",
+                "--tool",
+                tool,
+                "--path",
+                path,
+                "--scope",
+                "shared_read:file:common.rs",
+                "--subject",
+                "lane",
+                "--json",
+                "--timeout-ms",
+                "30000",
+            ],
+        );
+        assert_eq!(claim["ok"], true, "{claim}");
+    }
+    workspace.age_tool_facts(&["peer:b"]);
+
+    let released = workspace.json_as_session(
+        "peer-a-session",
+        &[
+            "say",
+            "release",
+            "--tool",
+            "peer:a",
+            "--path",
+            "src/a.rs",
+            "--subject",
+            "done",
+            "--json",
+        ],
+    );
+    assert_eq!(released["ok"], true, "{released}");
+    assert_eq!(workspace.active_claim_tools(), vec!["peer:b".to_string()]);
+    workspace.cleanup();
+}
+
 #[test]
 fn liveness_enforce_requires_an_explicit_actor_and_exact_target() {
     let workspace = Workspace::new("liveness-explicit-authority");

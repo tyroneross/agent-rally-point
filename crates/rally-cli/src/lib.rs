@@ -4399,16 +4399,8 @@ fn command_say(args: SayArgs) -> Result<Output> {
         && let Some(ref_id) = args.ref_id.as_deref()
     {
         refuse_release_of_a_second_claim(&room, ref_id, &scope)?;
-        // `--ref` alone decides what closes. A release's own scope closes every
-        // claim sharing any entry, `run:`/`step:` markers included, so keep the
-        // caller's entries as evidence, as many as fit the bound.
-        let free = rally_protocol::ledger::MAX_EVIDENCE_ITEMS.saturating_sub(evidence.len());
-        evidence.extend(
-            std::mem::take(&mut scope)
-                .into_iter()
-                .take(free)
-                .map(|entry| format!("release_scope:{entry}")),
-        );
+        // `--ref` alone decides what closes; the caller's entries are evidence.
+        resource_scope::record_release_scope(&mut evidence, std::mem::take(&mut scope));
     }
 
     // #6 source-grounding: at claim, snapshot content hashes of all claimed file
@@ -5561,6 +5553,36 @@ fn command_release_by_path(
         )));
     }
 
+    // A claim closes whole, and a release closes every claim that holds any of
+    // its scope entries. So the release carries only the entries that cover a
+    // named path: another claim that merely overlaps a match stays open.
+    let mut release_scope: Vec<String> = Vec::new();
+    for claim in &matches {
+        let exact = |entry: &&String| want_paths.contains(&entry.as_str());
+        let covering = |entry: &&String| {
+            want_paths
+                .iter()
+                .filter_map(|path| path.strip_prefix("file:"))
+                .any(|path| path_matches_scope(entry, path))
+        };
+        let mut entries: Vec<&String> = claim.scope.iter().filter(exact).collect();
+        if entries.is_empty() {
+            entries = claim.scope.iter().filter(covering).collect();
+        }
+        for entry in entries {
+            if !release_scope.contains(entry) {
+                release_scope.push(entry.clone());
+            }
+        }
+    }
+    let (matches, remaining): (Vec<&Fact>, Vec<&Fact>) =
+        snapshot.active_claims.iter().partition(|claim| {
+            claim
+                .scope
+                .iter()
+                .any(|entry| release_scope.contains(entry))
+        });
+
     // Snapshot the matched claim metadata before mutating — we want stable
     // event_ids + subjects + owners to populate warnings + takeover provenance
     // even if a subsequent release changes the projection.
@@ -5583,9 +5605,9 @@ fn command_release_by_path(
     // claim's "is_live" check because the first release already swept it.
     //
     // The contract-correct shape is: ONE release fact per call, carrying the
-    // first matched claim's event_id as `ref_id` AND the union of every
-    // matched claim's scope. The verified path's readback then asserts the
-    // primary claim flipped — and the projection naturally sweeps the rest.
+    // first matched claim's event_id as `ref_id` AND `release_scope`. The
+    // verified path's readback then asserts the primary claim flipped — and
+    // the projection naturally sweeps the rest.
     // We surface every claim that the call closed via `warnings[]` so a host
     // sees the full audit trail.
     let primary = match_meta
@@ -5595,13 +5617,20 @@ fn command_release_by_path(
     let mut union_scope: Vec<String> = Vec::new();
     for (_id, _subj, sc, _owner) in &match_meta {
         for s in sc {
-            // Lineage markers reserve nothing; carrying them would also close
-            // every other claim of the same run.
-            if !resource_scope::is_lineage_or_marker_scope(s) && !union_scope.contains(s) {
+            if !union_scope.contains(s) {
                 union_scope.push(s.clone());
             }
         }
     }
+    let also_freed: Vec<String> = union_scope
+        .iter()
+        .filter(|entry| {
+            !resource_scope::is_lineage_or_marker_scope(entry)
+                && !want_paths.contains(&entry.as_str())
+                && !remaining.iter().any(|claim| claim.scope.contains(entry))
+        })
+        .cloned()
+        .collect();
     // Record an authorized-takeover provenance trail when the caller reclaimed a
     // stale peer's claim (rather than releasing their own). The annotation lands
     // on the durable release fact itself, which is the decision record (the fix
@@ -5654,6 +5683,7 @@ fn command_release_by_path(
             ));
         }
     }
+    resource_scope::record_release_scope(&mut evidence, union_scope);
     let fact = Fact {
         from_session_id: Some(caller_session),
         schema: FACT_SCHEMA.to_string(),
@@ -5664,7 +5694,7 @@ fn command_release_by_path(
         tool: Some(tool.to_string()),
         role,
         subject,
-        scope: union_scope,
+        scope: release_scope,
         created_at: now_string(),
         summary,
         evidence,
@@ -5689,6 +5719,15 @@ fn command_release_by_path(
             message: format!(
                 "released claim {} (\"{}\") via path-only resolution{}; release seq={}",
                 id, subj, takeover_note, appended.fact.seq
+            ),
+        });
+    }
+    if !also_freed.is_empty() {
+        warnings.push(SayWarning {
+            code: "released-unnamed-scope".to_string(),
+            message: format!(
+                "a claim closes whole, so this release also freed {}; claim again what you still need",
+                also_freed.join(", ")
             ),
         });
     }
@@ -5739,13 +5778,16 @@ fn command_release_by_path(
             verified,
         },
     )?;
-    let text = format!(
+    let mut text = format!(
         "said release {} released={} room={} last_seq={}",
         last_fact.event_id,
         total,
         room.room_id(),
         last_fact.seq
     );
+    if !also_freed.is_empty() {
+        text.push_str(&format!("\nalso freed: {}", also_freed.join(", ")));
+    }
     Ok(Output::new(json, text, body))
 }
 
@@ -9264,6 +9306,11 @@ fn command_check(args: CheckArgs) -> Result<Output> {
             if enforce_eligible {
                 let _commit_guard = arm_watchdog_command_commit();
                 for claim in &held {
+                    let mut evidence = vec![format!("conflicted-out:{}", sq_tool)];
+                    resource_scope::record_release_scope(
+                        &mut evidence,
+                        resource_scope::without_lineage(&claim.scope),
+                    );
                     let release = Fact {
                         from_session_id: Some(
                             current_protocol_session(Some(&release_actor))
@@ -9278,13 +9325,15 @@ fn command_check(args: CheckArgs) -> Result<Output> {
                         tool: Some(release_actor.clone()),
                         role: None,
                         subject: format!("liveness conflict-out: release {} claim", sq_tool),
-                        scope: resource_scope::without_lineage(&claim.scope),
+                        // The ref alone closes this claim. A scope would also
+                        // sweep a live peer that shares a read resource.
+                        scope: Vec::new(),
                         created_at: now_string(),
                         summary: Some(format!(
                             "{} released by liveness conflict-out (unacknowledged + idle)",
                             sq_tool
                         )),
-                        evidence: vec![format!("conflicted-out:{}", sq_tool)],
+                        evidence,
                         target: None,
                         ref_id: Some(claim.event_id.clone()),
                         status: None,
@@ -14317,6 +14366,11 @@ fn release_managed_session_claims(
         let release = Fact {
             from_session_id: Some(release_session_id.clone()),
             schema: FACT_SCHEMA.to_string(),
+        let mut evidence = Vec::new();
+        resource_scope::record_release_scope(
+            &mut evidence,
+            resource_scope::without_lineage(&claim.scope),
+        );
             event_id: stable_operation_id(
                 operation,
                 &format!("{}:{}", session.session_id, claim.event_id),
@@ -14333,10 +14387,12 @@ fn release_managed_session_claims(
                 "self-release on managed session completion: {}",
                 claim.event_id
             ),
-            scope: resource_scope::without_lineage(&claim.scope),
+            // The ref alone closes this claim. A scope would also sweep a live
+            // peer that shares a read resource, or this session's next claim.
+            scope: Vec::new(),
             created_at: now_string(),
             summary: None,
-            evidence: Vec::new(),
+            evidence,
             target: None,
             ref_id: Some(claim.event_id.clone()),
             status: None,

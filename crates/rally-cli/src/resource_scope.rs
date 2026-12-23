@@ -190,8 +190,26 @@ pub(crate) fn is_lineage_or_marker_scope(raw: &str) -> bool {
         || raw.starts_with("depends:")
 }
 
-/// `scope` without lineage markers. They reserve nothing, and a release that
-/// carries one also closes every other claim of the same run.
+/// Marks a release's evidence entry that names what it released, or where the
+/// caller placed it in a run. The fact's own `scope` closes every claim that
+/// shares an entry, so what must not close anything is recorded here.
+pub(crate) const RELEASE_SCOPE_PREFIX: &str = "release_scope:";
+
+/// Append `scope` to a release's evidence, as many entries as fit the bound.
+/// Lineage goes first: `rally dag` reads it.
+pub(crate) fn record_release_scope(evidence: &mut Vec<String>, mut scope: Vec<String>) {
+    scope.sort_by_key(|entry| !is_lineage_or_marker_scope(entry));
+    let free = rally_protocol::ledger::MAX_EVIDENCE_ITEMS.saturating_sub(evidence.len());
+    evidence.extend(
+        scope
+            .into_iter()
+            .take(free)
+            .map(|entry| format!("{RELEASE_SCOPE_PREFIX}{entry}")),
+    );
+}
+
+/// `scope` without lineage markers, for a release that Rally writes itself: the
+/// caller did not place it in a run.
 pub(crate) fn without_lineage(scope: &[String]) -> Vec<String> {
     scope
         .iter()

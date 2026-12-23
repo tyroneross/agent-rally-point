@@ -490,6 +490,112 @@ fn release_by_path_in_a_shared_run_leaves_the_peers_claim_alone() {
     ws.cleanup();
 }
 
+fn claim_paths(ws: &Workspace, paths: &[&str]) -> String {
+    let mut args = vec!["say", "claim", "--tool", "lane:01", "--subject", "work"];
+    for path in paths {
+        args.extend(["--path", path]);
+    }
+    args.push("--json");
+    let v = ws.json_as_session("s-one", &args);
+    assert_eq!(v["ok"], Value::Bool(true), "{v}");
+    v["data"]["say"]["fact"]["event_id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn release_warnings(v: &Value) -> String {
+    assert_eq!(v["ok"], Value::Bool(true), "{v}");
+    v["data"]["warnings"].to_string()
+}
+
+/// Claims `[a,b]` and `[b,c]` overlap on `b`. Releasing `a` closed both and
+/// freed `c`, which nobody named.
+#[test]
+fn release_by_path_leaves_a_claim_that_does_not_cover_the_path() {
+    let ws = Workspace::new("release-path-overlap");
+    claim_paths(&ws, &["src/a.rs", "src/b.rs"]);
+    let other = claim_paths(&ws, &["src/b.rs", "src/c.rs"]);
+
+    let v = release(&ws, "s-one", "lane:01", &["--path", "src/a.rs"]);
+    let warnings = release_warnings(&v);
+    assert!(!warnings.contains(&other), "{warnings}");
+    assert!(
+        !warnings.contains("also freed"),
+        "b is still held: {warnings}"
+    );
+    let room = ws.json(&["room", "--json"]);
+    let active = room["data"]["room"]["active_claims"].as_array().unwrap();
+    assert_eq!(active.len(), 1, "{active:?}");
+    assert_eq!(active[0]["event_id"], other.as_str());
+    ws.cleanup();
+}
+
+/// A claim closes whole, so the caller must be told about the rest of it.
+#[test]
+fn release_by_path_names_the_other_paths_it_frees() {
+    let ws = Workspace::new("release-path-rest");
+    claim_paths(&ws, &["src/a.rs", "src/b.rs"]);
+
+    let v = release(&ws, "s-one", "lane:01", &["--path", "src/a.rs"]);
+    let warnings = release_warnings(&v);
+    assert!(
+        warnings.contains("also freed file:src/b.rs"),
+        "names the unnamed path: {warnings}"
+    );
+    assert!(ws.active_claim_owners().is_empty());
+    ws.cleanup();
+}
+
+/// `--run/--step/--parent-step` on a release place it in the fan-out graph,
+/// whether the release names its claim by ref or not.
+#[test]
+fn release_by_ref_keeps_its_place_in_the_dag() {
+    let ws = Workspace::new("release-ref-dag");
+    let claim = claim_in_run(&ws, "lane:01", "s-one", "src/one.rs", "build");
+    let v = release(
+        &ws,
+        "s-one",
+        "lane:01",
+        &[
+            "--ref",
+            &claim,
+            "--path",
+            "src/one.rs",
+            "--run",
+            "RUN",
+            "--step",
+            "finish",
+            "--parent-step",
+            "build",
+        ],
+    );
+    assert_eq!(v["ok"], Value::Bool(true), "{v}");
+    let release_id = v["data"]["say"]["fact"]["event_id"].clone();
+
+    let dag = ws.json(&["dag", "--run", "RUN", "--json"])["data"]["dag"].clone();
+    let steps: Vec<_> = dag["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| node["step_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(steps, ["build", "finish"], "{dag}");
+    assert_eq!(dag["nodes"][1]["event_ids"], Value::from(vec![release_id]));
+    let edges: Vec<_> = dag["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|edge| {
+            assert_eq!(edge["from_step"], "build");
+            assert_eq!(edge["to_step"], "finish");
+            edge["kind"].as_str().unwrap()
+        })
+        .collect();
+    assert_eq!(edges, ["parent_step", "ref"], "{dag}");
+    ws.cleanup();
+}
+
 /// `--ref A --path <path of my claim B>` names two different claims. It used
 /// to close both without saying so.
 #[test]

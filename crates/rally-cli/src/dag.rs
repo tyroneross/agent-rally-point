@@ -21,7 +21,8 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::store::Fact;
+use crate::resource_scope::RELEASE_SCOPE_PREFIX;
+use crate::store::{Fact, FactKind};
 
 // ---------------------------------------------------------------------------
 // Node tag
@@ -92,18 +93,25 @@ pub(crate) struct DagOutput {
 // Lineage marker helpers
 // ---------------------------------------------------------------------------
 
+/// A fact's scope entries, then those a release keeps in evidence because its
+/// scope would close other claims.
+fn lineage_entries(fact: &Fact) -> impl Iterator<Item = &str> {
+    let released = fact
+        .evidence
+        .iter()
+        .filter(|_| fact.kind == FactKind::Release)
+        .filter_map(|entry| entry.strip_prefix(RELEASE_SCOPE_PREFIX));
+    fact.scope.iter().map(String::as_str).chain(released)
+}
+
 /// Extract `run:<id>` from a fact's scope markers.
 pub(crate) fn extract_run_id(fact: &Fact) -> Option<String> {
-    fact.scope
-        .iter()
-        .find_map(|s| s.strip_prefix("run:").map(str::to_string))
+    lineage_entries(fact).find_map(|s| s.strip_prefix("run:").map(str::to_string))
 }
 
 /// Extract `step:<id>` from a fact's scope markers.
 pub(crate) fn extract_step_id(fact: &Fact) -> Option<String> {
-    fact.scope
-        .iter()
-        .find_map(|s| s.strip_prefix("step:").map(str::to_string))
+    lineage_entries(fact).find_map(|s| s.strip_prefix("step:").map(str::to_string))
 }
 
 /// Extract every `parent-step:<id>` marker from a fact's scope.
@@ -112,8 +120,7 @@ pub(crate) fn extract_step_id(fact: &Fact) -> Option<String> {
 /// per dependency, so this returns all of them (one DAG edge per parent). A fact
 /// with a single marker yields a one-element Vec — identical to the prior behavior.
 pub(crate) fn extract_parent_step_ids(fact: &Fact) -> Vec<String> {
-    fact.scope
-        .iter()
+    lineage_entries(fact)
         .filter_map(|s| s.strip_prefix("parent-step:").map(str::to_string))
         // Skip an empty id: a bare `parent-step:` marker (e.g. from an empty
         // `--parent-step ""` value) must not produce a phantom DAG edge.

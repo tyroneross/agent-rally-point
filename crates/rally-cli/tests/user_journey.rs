@@ -8549,6 +8549,13 @@ fn run_worktree_failure_in_commitless_repo_leaves_no_active_session() {
         .arg("init")
         .arg("-q")
         .current_dir(&cwd)
+    let recent = workspace.json(&["recent", "--kind", "release", "--json"]);
+    let rows = recent["data"]["recent"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{recent:#}");
+    assert!(
+        !rows[0]["fact"].to_string().contains("run:RUN"),
+        "nobody placed this release in the run: {recent:#}"
+    );
         .status()
         .unwrap();
     assert!(init.success());
