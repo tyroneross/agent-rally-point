@@ -28,8 +28,10 @@ refused on a release.
 ### Changed — `rally locate` accepts a unique id prefix and reports misses
 
 `data.locate` gains `found` and `ambiguous`, plus `candidates` (up to 10 full
-ids) for an ambiguous prefix. A miss still exits 0 with `ok: true` and
-`located: null`.
+ids) when a match is ambiguous. A match is ambiguous when several different
+events match or when a room could not be searched. A full id that matches one
+event is still returned when a room could not be searched, with
+`ambiguous: true`. A miss still exits 0 with `ok: true` and `located: null`.
 
 ### Added — a repository can name gitignored paths that worktree cleanup may discard
 

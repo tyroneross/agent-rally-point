@@ -110,7 +110,7 @@ therefore receive distinct operation identities.
 | Command | Ledger write | Cache write | Runtime write | Audit-safe | Notes |
 |---|---:|---:|---:|---:|---|
 | `rally recent` | no | yes | no | yes | Reads recent room facts; `--all` remains scoped by global-index settings. |
-| `rally locate` | no | yes | no | yes | Locates an event id, or a unique prefix of one, in known room segments. A miss exits 0: check `data.locate.found`. An ambiguous prefix sets `ambiguous` and lists `candidates`. |
+| `rally locate` | no | yes | no | yes | Locates an event id, or a unique prefix of one, in known room segments. A miss exits 0: check `data.locate.found`. `ambiguous` means that several different events match, or that a room could not be searched (see `warnings`); `candidates` lists the matching ids. |
 | `rally inbox` | no | yes | no | yes | Open obligations addressed to the tool: targeted handoffs and targeted `requires_ack` artifacts. Cleared only by a receiver-authored ack (`say receipt`/`resolve`/`artifact` referencing the item). Unaffected by age, read cursor, recency decay, or reaper expiry — a reaper-expired handoff leaves `open_handoffs` but stays here, annotated `stale`. `--limit` caps rendered rows only; `count` is exact. |
 | `rally status --global` | no | yes | no | yes | Workspace-scoped overview of indexed rooms; does not write facts. |
 | `rally hooks status` | no | no | no | yes | Shows effective settings and their sources. Explicit user off prevents repository or environment reactivation. Prompt and room detail use session, repo, user, then default precedence. |

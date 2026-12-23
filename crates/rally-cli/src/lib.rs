@@ -6307,7 +6307,7 @@ fn command_locate(args: LocateArgs) -> Result<Output> {
     let mut text = format!("locate event={} found={}", args.event_id, data.found);
     if data.ambiguous {
         text.push_str(&format!(
-            "\nambiguous prefix; use a full id: {}",
+            "\nambiguous: not confirmed as the only match; candidates: {}",
             data.candidates.join(", ")
         ));
     }
@@ -6352,6 +6352,9 @@ struct RepliesEnvelope {
 }
 
 fn command_replies(args: RepliesArgs) -> Result<Output> {
+        for warning in &data.warnings {
+            text.push_str(&format!("\nwarning: {}", warning.message));
+        }
     let window = args
         .progress_within
         .as_deref()

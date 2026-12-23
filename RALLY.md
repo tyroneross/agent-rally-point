@@ -303,6 +303,8 @@ about 8.6 days are archived and hidden unless `--include-archived`.
 `locate` accepts a full event id or a unique prefix. A miss still exits 0 with
 `ok: true`, so check `data.locate.found`. When a prefix matches several events,
 `found` is `false`, `ambiguous` is `true` and `candidates` lists up to 10 full ids.
+`ambiguous` is also `true` when a room could not be searched (see `warnings`): it
+may hold another match. A full id then still returns its event; a prefix does not.
 
 `locate` also reports reply status for a handoff, a blocker, or an addressed
 requires-ack artifact, in `data.locate.reply`: `state` (handoff: `pending`,
