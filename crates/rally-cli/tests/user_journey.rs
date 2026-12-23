@@ -8372,6 +8372,8 @@ esac
         let out = Command::new(env!("CARGO_BIN_EXE_rally"))
             .current_dir(&workspace.cwd)
             .env("HOME", &workspace.home)
+            .env_remove("GITHUB_ACTIONS")
+            .env_remove("GITHUB_RUN_ID")
             .env("RALLY_HOOKS", "off")
             .env("RALLY_SESSION_ID", lease)
             .envs((lease == session_id).then_some(("RALLY_MANAGED_SESSION_MODE", "persistent")))
