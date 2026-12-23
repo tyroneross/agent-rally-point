@@ -280,8 +280,14 @@ pub(super) fn list(inbox: Option<&cli::InboxArgs>, json: bool) -> Result<Output>
     let mut rows = vec![];
     let mut text = String::new();
     let mut complete = true;
+    // Keep room for the incomplete result without consuming a caller's
+    // entire short watchdog budget before trying even the first room.
+    let reserve = watchdog_remaining().map(|budget| (budget / 10).min(Duration::from_secs(3)));
     for (name, p) in projects {
-        let result = if watchdog_remaining().is_some_and(|t| t < Duration::from_secs(3)) {
+        let result = if watchdog_remaining()
+            .zip(reserve)
+            .is_some_and(|(left, reserve)| left < reserve)
+        {
             Err(RallyError::Message(
                 "Project discovery budget exhausted".into(),
             ))

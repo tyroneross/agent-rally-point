@@ -58,7 +58,16 @@ fn project_owns_message_and_reply_while_global_inbox_only_lists_pointers() {
         "record",
     ]);
     let id = send["data"]["say"]["fact"]["event_id"].as_str().unwrap();
-    let inbox = || run(&["inbox", "--tool", "codex:peer", "--global"]);
+    let inbox = || {
+        run(&[
+            "inbox",
+            "--tool",
+            "codex:peer",
+            "--global",
+            "--timeout-ms",
+            "3000",
+        ])
+    };
     let refs = inbox();
     assert_eq!(
         refs["data"]["projects"][0]["items"][0]["event_id"], id,
