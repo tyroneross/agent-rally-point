@@ -813,6 +813,9 @@ fn action_contract(candidate: &NextCandidate, tool: &str) -> ActionContract {
         .unwrap_or_default();
     let suggested_commands = if actionable {
         suggested_commands(tool, candidate)
+            .iter()
+            .map(|cmd| crate::projects::scoped(cmd))
+            .collect()
     } else {
         Vec::new()
     };
@@ -836,9 +839,9 @@ fn suggested_claims(tool: &str, fact: &Fact) -> Vec<SuggestedClaim> {
             let path = shell_quote(&path);
             SuggestedClaim {
                 scope,
-                command: format!(
+                command: crate::projects::scoped(&format!(
                     "rally say claim --tool {tool} --subject \"act on next\" --path {path} --json"
-                ),
+                )),
             }
         })
         .collect()
@@ -1109,7 +1112,8 @@ fn fact_is_weak(fact: &Fact) -> bool {
     fact.summary
         .as_deref()
         .is_none_or(|summary| summary.trim().is_empty())
-        && fact.evidence.is_empty()
+        // Automatic timing metadata does not explain what the assignee should do.
+        && fact.evidence.iter().all(|e| e.starts_with(crate::ACK_BY_MARKER))
 }
 
 fn artifact_review_priority(artifact: &Fact, tool: &str, waiting: bool) -> (&'static str, i64) {

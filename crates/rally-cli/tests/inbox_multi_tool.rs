@@ -103,10 +103,12 @@ fn multi_tool_form_equals_the_union_of_single_calls() {
     let with_deadline = items.iter().find(|i| i["event_id"] == a1.as_str()).unwrap();
     assert!(with_deadline["ack_by"].is_string(), "{with_deadline}");
     assert!(with_deadline["ack_by_ms"].is_u64(), "{with_deadline}");
-    let without = items.iter().find(|i| i["event_id"] != a1.as_str()).unwrap();
-    assert!(without.get("ack_by").is_none() && without.get("ack_by_ms").is_none());
+    let defaulted = items.iter().find(|i| i["event_id"] != a1.as_str()).unwrap();
+    assert!(
+        defaulted["ack_by_ms"].as_u64().unwrap() > with_deadline["ack_by_ms"].as_u64().unwrap()
+    );
     for item in inboxes["claude:02"]["items"].as_array().unwrap() {
-        assert!(item.get("ack_by").is_none(), "{item}");
+        assert!(item["ack_by"].is_string(), "{item}");
     }
 }
 

@@ -196,6 +196,8 @@ fn unanswered_handoff_escalates_once_and_receiver_ack_clears_it() {
 
     std::thread::sleep(std::time::Duration::from_millis(4200));
     let late = sandbox.rally_json(&["next", "--json", "--tool", SENDER]);
+    assert_eq!(late["data"]["delivery_alerts"][0]["reason"], "ack_overdue");
+    assert_eq!(late["data"]["delivery_alerts"][0]["retry_allowed"], false);
     let overdue = late["data"]["overdue_handoffs"]
         .as_array()
         .expect("overdue list");
@@ -277,7 +279,7 @@ fn inbox_json_reports_ack_by_deadline_for_a_handoff_sent_with_ack_within() {
 /// "has a deadline" would otherwise get a false positive from an explicit
 /// `null`.
 #[test]
-fn inbox_json_omits_ack_by_fields_when_no_deadline_was_set() {
+fn named_assignment_defaults_to_five_minutes() {
     let sandbox = ChannelSandbox::spawn();
     let said = handoff(&sandbox, "codex:07", &[]);
     let handoff_id = said["data"]["say"]["fact"]["event_id"]
@@ -294,12 +296,10 @@ fn inbox_json_omits_ack_by_fields_when_no_deadline_was_set() {
         .find(|item| item["event_id"] == handoff_id.as_str())
         .unwrap_or_else(|| panic!("handoff {handoff_id} not in inbox: {inbox}"));
 
-    assert!(
-        item.get("ack_by").is_none(),
-        "ack_by must be omitted, not null: {item}"
-    );
-    assert!(
-        item.get("ack_by_ms").is_none(),
-        "ack_by_ms must be omitted, not null: {item}"
-    );
+    let posted =
+        rally_time::parse(said["data"]["say"]["fact"]["created_at"].as_str().unwrap()).unwrap();
+    let due = rally_time::parse(item["ack_by"].as_str().unwrap()).unwrap();
+    assert!((299..=300).contains(&(due - posted).whole_seconds()));
+    assert_eq!(said["data"]["delivery"]["ack_by"], item["ack_by"]);
+    assert!(item["ack_by_ms"].is_u64());
 }

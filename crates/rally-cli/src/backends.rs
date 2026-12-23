@@ -385,6 +385,8 @@ pub(crate) struct SessionView {
 #[derive(JsonSchema, Serialize)]
 pub(crate) struct RunData {
     pub(crate) mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) readiness: Option<crate::readiness::Readiness>,
     pub(crate) session: ManagedSession,
     pub(crate) commands: RunCommands,
     /// Host-neutral pre-launch admission result. The harness starts only after

@@ -33,6 +33,19 @@
             "type": "string"
           }
         },
+        "delivery_alerts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["event_id", "target", "reason", "retry_allowed"],
+            "properties": {
+              "event_id": { "type": "string" },
+              "target": { "type": "string" },
+              "reason": { "enum": ["recipient_stopped", "recipient_unreachable", "ack_overdue"] },
+              "retry_allowed": { "const": false }
+            }
+          }
+        },
         "next": {
           "type": "object",
           "required": [

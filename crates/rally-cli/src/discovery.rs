@@ -333,6 +333,9 @@ pub(crate) fn locate(event_id: &str) -> Result<LocateData> {
     let mut warnings = Vec::new();
     let rooms = known_rooms_with_current(&current, &mut warnings)?;
     for room in rooms {
+        if crate::projects::pinned() && room.repo_root != current {
+            continue;
+        }
         if let Some((record, reply)) = locate_in_room(&room, event_id, &mut warnings)? {
             return Ok(LocateData {
                 event_id: event_id.to_string(),

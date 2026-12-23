@@ -143,8 +143,9 @@ struct Workspace {
 impl Workspace {
     fn observable_tmux_stub(&self) -> String {
         let path = self.home.join("observable-tmux");
-        fs::write(&path, "#!/bin/sh\ncase \"$1\" in\n display-message) printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' '%1' '101' '202' '/tmp/rally-test.sock' '0' '0' '0' '0' ;;\n kill-session) touch \"$0.stopped\" ;;\n list-panes) if [ -f \"$0.stopped\" ]; then echo 'no server running' >&2; exit 1; fi ;;\nesac\nexit 0\n").unwrap();
+        fs::write(&path, "#!/bin/sh\ncase \"$1\" in\n display-message) printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' '%1' '101' '202' '/tmp/rally-test.sock' '0' '0' '0' '0' ;;\n capture-pane) cat \"$0.screen\" ;;\n kill-session) touch \"$0.stopped\" ;;\n list-panes) if [ -f \"$0.stopped\" ]; then echo 'no server running' >&2; exit 1; fi ;;\nesac\nexit 0\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(path.with_extension("screen"), "❯\n").unwrap();
         path.to_string_lossy().into_owned()
     }
 
@@ -1767,6 +1768,8 @@ fn rally_runs_and_injects_managed_tmux_sessions() {
         "concurrent ACK must append exactly one target-authored close"
     );
 
+    // Simulate a cleared terminal to check the empty capture fallback.
+    fs::write(Path::new(&tmux_stub).with_extension("screen"), "").unwrap();
     let capture = workspace.json(&[
         "capture",
         "reviewer-01",

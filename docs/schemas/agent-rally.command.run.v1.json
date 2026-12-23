@@ -51,6 +51,14 @@
                 }
               }
             },
+            "readiness": {
+              "type": "object",
+              "required": ["state", "reason"],
+              "properties": {
+                "state": { "enum": ["prompt_visible", "blocked", "unverified"] },
+                "reason": { "type": "string" }
+              }
+            },
             "commands": { "type": "object" }
           }
         }

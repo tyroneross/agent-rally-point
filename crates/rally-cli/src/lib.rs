@@ -173,7 +173,9 @@ mod open_queue;
 mod orphan_claim;
 mod output;
 mod pickup_threshold;
+mod projects;
 pub mod rallyd_core;
+mod readiness;
 mod reaper;
 mod relevance;
 mod resource_scope;
@@ -186,6 +188,7 @@ mod route_findings;
 mod run_worktree;
 mod runtime_routes;
 mod runtime_setup;
+mod sender_alerts;
 mod session_identity;
 mod source_grounding;
 mod store;
@@ -955,6 +958,14 @@ fn resolve_watchdog_timeout(args: &[String]) -> Duration {
         return Duration::from_millis(ms.clamp(MIN_WATCHDOG_TIMEOUT_MS, MAX_WATCHDOG_TIMEOUT_MS));
     }
 
+    // Cross-project reads can visit several stores. Respect caller overrides.
+    if args
+        .first()
+        .is_some_and(|a| a == "projects" || (a == "inbox" && args.iter().any(|v| v == "--global")))
+    {
+        return Duration::from_secs(30);
+    }
+
     // (2) Keep inject's watchdog large enough for an explicitly requested ACK
     // wait. Ordinary handoffs return pending without consuming this budget.
     if first_positional_is_inject(args) {
@@ -1076,6 +1087,17 @@ mod local_stream;
 
 pub fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--project") {
+        if let Err(e) = projects::select(
+            args.get(1).map_or("", String::as_str),
+            args.get(2).map_or("", String::as_str),
+        ) {
+            let err = CliError::from_error(e, args.iter().any(|a| a == "--json"));
+            err.print();
+            return ExitCode::from(err.exit_code);
+        }
+        return run_with_watchdog(args.into_iter().skip(2).collect());
+    }
     if args.first().is_some_and(|a| a == "delivery") {
         return match delivery::run(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
@@ -2041,6 +2063,9 @@ fn run_inner_with(args: &[String]) -> Result<Output> {
         .filter(|arg| arg.as_str() != "--json")
         .map(String::as_str)
         .collect::<Vec<_>>();
+    if frame_args.first() == Some(&"projects") {
+        return projects::command(&frame_args, wants_json);
+    }
     if frame_args == ["help", "frame"] && args.len() == 2 + usize::from(wants_json) {
         let text = backends::message_frame_help_text();
         let body = envelope_value(
@@ -4279,10 +4304,12 @@ fn command_say(args: SayArgs) -> Result<Output> {
         },
         args.ack_within.as_deref(),
     )?;
-    let peer = if matches!(
-        handoff_delivery_mode,
-        Some((HandoffDeliveryMode::Inject, _))
-    ) && args.ref_id.is_none()
+    let peer = if !projects::pinned()
+        && matches!(
+            handoff_delivery_mode,
+            Some((HandoffDeliveryMode::Inject, _))
+        )
+        && args.ref_id.is_none()
         && args.ref_standby.is_none()
     {
         args.target
@@ -4328,6 +4355,7 @@ fn command_say(args: SayArgs) -> Result<Output> {
     let (route, mut probed_binding) = match args.target.as_deref() {
         Some(target)
             if kind == FactKind::Handoff
+                && !projects::pinned()
                 && args.ref_id.is_none()
                 && args.ref_standby.is_none()
                 && !matches!(handoff_delivery_mode, Some((HandoffDeliveryMode::Local, _)))
@@ -4612,8 +4640,15 @@ fn command_say(args: SayArgs) -> Result<Output> {
     // The ACK deadline is a wall-clock marker, deliberately appended AFTER the
     // referenced-handoff idempotency key: a retry minutes later must not mint a
     // second retry identity just because its deadline moved.
+    let default_deadline = kind == FactKind::Handoff
+        && !audit_only
+        && ref_id.is_none()
+        && target
+            .as_deref()
+            .is_some_and(|t| t != "all" && t != args.tool);
     let ack_by = handoff_delivery_mode
         .and_then(|(_, secs)| secs)
+        .or_else(|| default_deadline.then_some(300))
         .map(|secs| {
             (rally_time::Timestamp::now_utc() + rally_time::Duration::seconds(secs)).utc_seconds()
         });
@@ -4626,7 +4661,7 @@ fn command_say(args: SayArgs) -> Result<Output> {
     //
     // In a room the handoff was ROUTED to, the sender is a visitor: record
     // its presence but never let it take that room's open lead seat.
-    if routed_pane_cwd.is_some() || audit_only {
+    if routed_pane_cwd.is_some() || audit_only || projects::pinned() {
         ensure_presence_without_lead_seat(&room, &args.tool)?;
     } else {
         ensure_presence(&room, &args.tool)?;
@@ -4981,6 +5016,7 @@ fn command_say(args: SayArgs) -> Result<Output> {
     } else if fact.kind == FactKind::Handoff
         && fact.ref_id.is_none()
         && !sender_pane_bound
+        && !projects::pinned()
         && !matches!(handoff_delivery_mode, Some((HandoffDeliveryMode::Local, _)))
         && let Some(target) = fact.target.as_deref()
         && target != "all"
@@ -5877,7 +5913,11 @@ fn command_next(args: NextArgs) -> Result<Output> {
     // explicit coordination-fact observation contract used by hooks and
     // reviewers; opening the derived cache may still repair/rebuild it.
     if !audit {
-        ensure_presence(&room, &tool)?;
+        if projects::pinned() {
+            ensure_presence_without_lead_seat(&room, &tool)?;
+        } else {
+            ensure_presence(&room, &tool)?;
+        }
     }
     let snapshot = room.snapshot_for_obligation_target(&tool, 128)?;
     // #7: always read the backlog store and surface ready items in next output.
@@ -5931,6 +5971,20 @@ fn command_next(args: NextArgs) -> Result<Output> {
         );
     }
     let lead_context = build_lead_context(&snapshot, Some(&tool), role.as_deref());
+    let delivery_alerts = sender_alerts::collect(&room, &snapshot, &tool)?;
+    let alert_text = delivery_alerts
+        .iter()
+        .map(|a| {
+            format!(
+                " {} {} for {}. Check {} --ref {} before retrying.",
+                a.reason,
+                obligations::single_line(&a.event_id),
+                obligations::single_line(&a.target),
+                projects::scoped("rally replies"),
+                obligations::single_line(&a.event_id)
+            )
+        })
+        .collect::<String>();
     let overdue_handoffs = escalate_overdue_handoffs(&room, &snapshot, &tool, !audit)?;
     let (peers_fresh, peers_stale) = (next.peer_targets.fresh, next.peer_targets.stale);
     let overdue_text = if overdue_handoffs.is_empty() {
@@ -5962,6 +6016,7 @@ fn command_next(args: NextArgs) -> Result<Output> {
             room: RoomSummary::from(&snapshot),
             lead_context,
             overdue_handoffs,
+            delivery_alerts,
             overdue_handoffs_total: snapshot
                 .caller_projection
                 .as_ref()
@@ -5969,7 +6024,7 @@ fn command_next(args: NextArgs) -> Result<Output> {
         },
     )?;
     let text = format!(
-        "next action={action} target={target_event_id} peers_fresh={} peers_stale={}{overdue_text}",
+        "next action={action} target={target_event_id} peers_fresh={} peers_stale={}{alert_text}{overdue_text}",
         peers_fresh, peers_stale
     );
     Ok(Output::new(args.json, text, body))
@@ -6013,6 +6068,9 @@ struct InboxData {
 /// own, `serde_json` escapes a newline inside a string, and giving a consumer a
 /// mangled `subject` where the ledger holds the real one would be its own defect.
 fn command_inbox(args: cli::InboxArgs) -> Result<Output> {
+    if args.global {
+        return projects::list(Some(&args), args.json);
+    }
     if args.tools.len() > MAX_INBOX_TOOLS {
         return Err(RallyError::Usage(format!(
             "inbox-too-many-tools: {} --tool values given; at most {MAX_INBOX_TOOLS} per call",
@@ -8750,16 +8808,18 @@ fn watch_inbox(tool: &str, seq: i64) -> Result<()> {
         ..Default::default()
     };
     let snapshot = room.snapshot_for_obligation_page(tool, 64, &request)?;
+    let alerts = sender_alerts::collect(&room, &snapshot, tool)?;
     // Direct access normally lasts for the process lifetime. Finish the read
     // before writing to a possibly slow pipe or waiting for another change.
     room.release_direct_ownership_for_daemon_handover()?;
     drop(room);
-    let page = snapshot
+    let mut page = snapshot
         .caller_projection
         .ok_or_else(|| RallyError::Usage("addressed inbox unavailable".into()))?
         .addressed_page;
+    projects::scope_page(&mut page);
     crate::output::write_line_or_exit_on_broken_pipe(
-        &serde_json::json!({"event":"inbox","tool":tool,"through":seq,"page":page}).to_string(),
+        &serde_json::json!({"event":"inbox","tool":tool,"through":seq,"page":page,"delivery_alerts":alerts}).to_string(),
     );
     Ok(())
 }
@@ -8937,6 +8997,8 @@ fn command_watch(args: WatchArgs) -> Result<Output> {
         let wait_started = Instant::now();
         let ceiling = if retries.is_some() {
             Duration::from_secs(1)
+        } else if inbox_tool.is_some() {
+            Duration::from_secs(current_interval.min(5))
         } else {
             Duration::from_secs(current_interval)
         };
@@ -10162,7 +10224,7 @@ fn command_run(args: RunArgs) -> Result<Output> {
             resources,
             claim_id: None,
         });
-        return run_output(json, "dry-run", session, start, admission, None);
+        return run_output(json, "dry-run", session, start, admission, None, None);
     }
     let room = RoomStore::open()?;
     let reservation = reserve_numbered_session(
@@ -10442,11 +10504,27 @@ fn command_run(args: RunArgs) -> Result<Output> {
         try_register_session_with_daemon(&room, &reservation.fact, &mut session)?;
     }
 
-    let output = run_output(json, "run", session, start_commands, admission, run_warning)?;
     if let Some(rollback) = &mut admission_rollback {
         rollback.disarm();
     }
-    Ok(output)
+    // Let the child enter the room while its TUI starts.
+    drop(admission_rollback);
+    let readiness = if task_scoped {
+        None
+    } else {
+        room.release_direct_ownership_for_daemon_handover()?;
+        drop(room);
+        Some(readiness::after_launch(&backend_runner, &session))
+    };
+    run_output(
+        json,
+        "run",
+        session,
+        start_commands,
+        admission,
+        run_warning,
+        readiness,
+    )
 }
 
 fn run_output(
@@ -10456,6 +10534,7 @@ fn run_output(
     start_commands: Vec<Vec<String>>,
     admission: Option<SessionAdmission>,
     warning: Option<String>,
+    readiness: Option<readiness::Readiness>,
 ) -> Result<Output> {
     let mut text = format!(
         "run agent={} backend={} session={} cwd={}",
@@ -10470,12 +10549,16 @@ fn run_output(
             model.requested.as_deref().unwrap_or("default")
         ));
     }
+    if let Some(observation) = &readiness {
+        text.push_str(&format!("\n{}", observation.reason));
+    }
     let body = envelope(
         "run",
         SCHEMA_RUN,
         RunEnvelope {
             run: RunData {
                 mode,
+                readiness,
                 session,
                 commands: RunCommands {
                     start: command_plan_json(&start_commands),
@@ -12348,21 +12431,6 @@ fn command_inject_managed(
     let already_received = prior_ack.is_some();
     let ack_after_seq = 0;
 
-    // Record message content in the channel BEFORE live delivery so the
-    // coordination record is durable even if the backend session is gone.
-    // Only --text injects need this; --handoff injects already have a handoff
-    // fact in the channel from the originating `rally say handoff`.
-    let content_fact = if is_text_inject {
-        let fact = if let Some(ref r) = room {
-            inject_content_fact(r, &sender_tool, &session.tool, &message, &text)?
-        } else {
-            inject_content_fact_dry_run(&sender_tool, &session.tool, &message, &text)
-        };
-        Some(fact)
-    } else {
-        None
-    };
-
     let backend_parsed = Backend::parse(&session.backend)?;
     let mut backend_runner = BackendRunner::new(backend_parsed, bins);
     // [E]: a ptyd session pins the exact socket it was spawned+registered on, so
@@ -12433,6 +12501,51 @@ fn command_inject_managed(
             }
         }
     }
+    // A terminal can be live while it waits for a trust decision. Inspect
+    // before posting a terminal directive: a second consumer could otherwise
+    // submit that directive even if this process withheld its own write.
+    if !dry_run && !already_received {
+        let target = live_target
+            .as_deref()
+            .ok()
+            .or_else(|| session.daemon_registered.then_some(session.target.as_str()));
+        if let Some(target) = target {
+            let observation =
+                readiness::before_write(&backend_runner, &session, target, room.as_ref());
+            // Enrolled tmux senders already handle busy input below. Preserve
+            // their pinned, single-retry wake, but never retry a known dialog.
+            // Urgent additions are separately barred from every live transport.
+            let defer_busy = observation.state == readiness::State::Unverified
+                && (urgent
+                    || (!retrying
+                        && !is_text_inject
+                        && transport_challenge.is_none()
+                        && delivery_local::eligible(&session)
+                        && delivery::enabled()));
+            if !defer_busy && let Some(reason) = observation.refusal(&session) {
+                return Err(RallyError::Command(format!(
+                    "Prompt withheld for {}. {reason}",
+                    session.tool
+                )));
+            }
+        }
+    }
+
+    // Record message content in the channel BEFORE live delivery so the
+    // coordination record is durable even if the backend session is gone.
+    // Only --text injects need this; --handoff injects already have a handoff
+    // fact in the channel from the originating `rally say handoff`.
+    let content_fact = if is_text_inject {
+        let fact = if let Some(ref r) = room {
+            inject_content_fact(r, &sender_tool, &session.tool, &message, &text)?
+        } else {
+            inject_content_fact_dry_run(&sender_tool, &session.tool, &message, &text)
+        };
+        Some(fact)
+    } else {
+        None
+    };
+
     let cursor_handoff = !is_text_inject
         && session.agent == "cursor"
         && backend_parsed == Backend::Tmux
@@ -23721,6 +23834,8 @@ struct NextData {
     /// receiver ack. Omitted when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     overdue_handoffs: Vec<OverdueHandoff>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    delivery_alerts: Vec<sender_alerts::Alert>,
     #[serde(skip_serializing_if = "Option::is_none")]
     overdue_handoffs_total: Option<usize>,
 }
@@ -23983,11 +24098,14 @@ fn add_capability_discovery(command: &str, value: &mut Value) {
         && matches!(command, "whoami" | "next" | "room" | "enter" | "bootstrap")
     {
         value["data"]["capability_discovery"] = json!({
-            "routes": "rally routes --json", "setup": "rally setup --json",
-            "probe": "rally routes --probe <exact-actor> --tool <sender> --json",
+            "projects": "rally projects --json",
+            "global_inbox": "rally inbox --global --tool <exact-actor> --json",
+            "routes": projects::scoped("rally routes --json"), "setup": "rally setup --json",
+            "probe": projects::scoped("rally routes --probe <exact-actor> --tool <sender> --json"),
             "policy": "Use the shared route projection; presence or queued delivery does not establish live prompt receipt. Installation requires explicit user approval."
         });
-        if let Some(guide) = next::lifecycle_guide(command, &value["data"]) {
+        if let Some(mut guide) = next::lifecycle_guide(command, &value["data"]) {
+            projects::scope_guide(&mut guide);
             value["data"]["capability_discovery"]["lifecycle"] = guide;
         }
     }
@@ -25119,7 +25237,9 @@ fn help_text() -> String {
         "    append-only withdrawal: room/next/recent stop surfacing the fact; the retraction itself stays visible and auditable",
         "  rally room [--tool <tool>] [--role <role>] [--path <path>] [--since <seq>] [--json]",
         "  rally next --tool <tool> [--path <path>] [--role <role>] [--limit <n>] [--json]",
-        "  rally inbox --tool <tool> [--limit <n>] [--json]",
+        "  rally projects [--register NAME | --forget NAME] [--json]",
+        "  rally --project NAME <say|inbox|replies|next|routes|watch|inject|whoami|locate|enter|ack> ...",
+        "  rally inbox --tool <tool> [--global] [--limit <n>] [--json]",
         "    open obligations addressed to <tool>; read-only, and cleared only by an ack <tool> itself authors",
         "    follow each item's ack_command; accepting a handoff keeps its work open. Age, cursor, decay, and reaper expiry never remove one.",
         "  rally locate <event-id> [--json]",

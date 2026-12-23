@@ -47,11 +47,10 @@ pub(crate) struct InboxItem {
     /// Acknowledge this row; accepting a bound handoff keeps the work open.
     pub(crate) ack_command: String,
     /// The handoff's ACK deadline (RFC 3339, UTC), when the authoring
-    /// `say handoff --ack-within` set one. Parsed from the same `ack-by:`
+    /// command set one. Parsed from the same `ack-by:`
     /// evidence marker `overdue_handoffs_at` uses — see
     /// [`crate::ack_by_from_evidence`]. Omitted (not `null`) for obligations
-    /// with no deadline, which is every non-handoff kind and any handoff sent
-    /// without `--ack-within`.
+    /// with no deadline, including legacy handoffs without a marker.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) ack_by: Option<String>,
     /// `ack_by` as epoch milliseconds, for callers that want to compare
@@ -271,7 +270,7 @@ pub(crate) fn build_inbox(
                 from: fact.tool.clone().unwrap_or_default(),
                 age_secs,
                 stale: age_secs > stale_wait_secs,
-                ack_command: obligation_ack_command(tool, fact),
+                ack_command: crate::projects::scoped(&obligation_ack_command(tool, fact)),
                 ack_by,
                 ack_by_ms,
             }
@@ -313,10 +312,11 @@ pub(crate) fn build_inbox(
     });
 
     InboxResult {
-        addressed_page: snapshot
-            .caller_projection
-            .as_ref()
-            .map(|c| c.addressed_page.clone()),
+        addressed_page: snapshot.caller_projection.as_ref().map(|c| {
+            let mut page = c.addressed_page.clone();
+            crate::projects::scope_page(&mut page);
+            page
+        }),
         accepted_open,
         accepted_open_incomplete,
         count,

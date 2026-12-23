@@ -311,6 +311,7 @@ pub(crate) struct NextArgs {
 /// process, not N.
 #[derive(Clone, Debug)]
 pub(crate) struct InboxArgs {
+    pub(crate) global: bool,
     pub(crate) before: Option<i64>,
     pub(crate) json: bool,
     /// At least one; order as given (duplicates are collapsed by the command).
@@ -1690,7 +1691,7 @@ fn say_parser() -> impl Parser<SayArgs> {
         .help("Record a targeted external handoff for local audit only. No inbox item, wake or ACK deadline.")
         .switch();
     let ack_within = long("ack-within")
-        .help("handoff only: ACK deadline such as 90s, 10m, 2h. After it passes with no receiver ack, the sender's `rally next` records one `risk` fact (no-response) and lists the handoff under overdue_handoffs until the receiver acks.")
+        .help("New named handoffs default to a 5m ACK deadline. Override with 90s, 10m or 2h. After it passes with no receiver ack, the sender's `rally next` records one `risk` fact (no-response) and lists the handoff under overdue_handoffs until the receiver acks.")
         .argument::<String>("DURATION")
         .optional();
     let bins = backend_bins_parser();
@@ -1886,7 +1887,11 @@ fn inbox_parser() -> impl Parser<InboxArgs> {
         .help("read addressed rows with sequence below this page cursor")
         .argument::<i64>("SEQ")
         .optional();
+    let global = long("global")
+        .help("Show references from registered projects")
+        .switch();
     construct!(InboxArgs {
+        global,
         json,
         tools,
         limit,

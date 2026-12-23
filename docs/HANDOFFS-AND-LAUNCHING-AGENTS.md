@@ -20,6 +20,40 @@ rally capture <session> --lines 30          # snapshot what it's doing
 rally attach <session>                      # watch live  ·  rally stop <session> to halt
 ```
 
+## Keep an assignment in its project
+
+Register a trusted, initialized Git room once from the repository or a linked worktree. Give it a distinct name even if several checkouts end in `repo/`.
+
+```sh
+rally projects --register planner
+rally projects --json
+```
+
+From any folder on that machine, put the project **before** the command. This pins both the request and the reply to the project you chose, even if the recipient is active in another room. Without a project selection, the existing room and pane routing rules still apply.
+
+```sh
+rally --project planner say handoff --tool "$SENDER" --target "$RECIPIENT" --subject "Check planner ink" --deliver record --json
+rally inbox --global --tool "$RECIPIENT" --json
+rally --project planner inbox --tool "$RECIPIENT" --json
+rally --project planner replies --ref "$ID" --json
+```
+
+Use the returned event ID as `ID`. The example records a handoff for the agent to pick up. Omit `--deliver record` to attempt an authorized live wake in the selected room. A recipient working elsewhere can see a reference in the global inbox. Verify the project, sender, scope and current revision before accepting. Change to the intended worktree before editing. A room selection grants no edit rights and does not change the parent shell's directory.
+
+`rally projects` lists registered rooms, agent freshness and managed session records. Check current reachability with `rally --project planner routes --json`. A recorded session may already have ended. The directory is local to one OS account on one machine. For an SSH-connected Mac, run the command on the Mac owning the room, for example `ssh mac-studio '~/.local/bin/rally inbox --global --tool codex:review --json'`. Both hosts need a compatible binary. The separate paired delivery service below imports messages into peer rooms. Project-pinned sends skip that relay.
+
+The directory at `~/.agent-rally-point/rooms/v1/projects.json` stores names, canonical roots and IDs only. Each room keeps its ID in `.rally/project-id`. Never copy that file into an independent clone. If a room moves, verify it, run `rally projects --forget planner`, then register the moved checkout again. Forgetting removes the pointer alone. A missing or replaced room makes a global lookup incomplete and returns exit code 1. Unknown project names fail before sending. `RALLY_NO_GLOBAL_INDEX=1` disables the directory. The older opt-in discovery index does not enroll rooms for messaging.
+
+The global inbox reads the current addressed page from each registered room. `--limit` applies per room. Use a room's `next_before` with its project-scoped inbox for older entries. `unanswered_count` counts outstanding replies. `accepted_open` counts acknowledged or accepted work still awaiting resolution. Only the selected room supplies full message content.
+
+## Detect a blocked handoff
+
+For a persistent worker, read `data.run.readiness`. A visible prompt is a preliminary check. `blocked` requires attention to the reported dialog. `unverified` means Rally could not confirm a prompt. Inspect the pane before proceeding. Never type a handoff into a trust or update dialog. The operator decides whether to trust a checkout.
+
+New named assignments get five minutes to acknowledge by default. Use `--ack-within 90s` or another duration to override it. New deadlines do not apply to audit records, broadcasts, open-queue work, replies or old events. Run `rally next --tool "$SENDER" --json` in the owner room, or keep `rally watch --inbox --tool "$SENDER" --json` running for continuous checks. The inbox watcher checks at least every five seconds while idle. Both expose `delivery_alerts`. The global inbox also reports these alerts by project.
+
+A stopped or unreachable managed worker can trigger an alert before the deadline, including after acceptance. Check the original ID and outstanding effects before any reassignment. Alerts never replay or transfer work. Check for a linked response with `rally replies --ref "$ID" --json`. Withdraw an obsolete assignment before issuing a replacement.
+
 ## Automatic delivery on macOS
 
 Enroll each trusted checkout once as the signed-in user. The LaunchAgent starts
