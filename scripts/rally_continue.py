@@ -199,11 +199,12 @@ def checkout_id(key, root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tool", required=True)
+    parser.add_argument("--tool")
+    parser.add_argument("--enrollment", help="exact ID from --service list")
     parser.add_argument("--sender")
     parser.add_argument("--idle-seconds", type=int, default=900,
                         help="maximum silence between decision client progress frames (default 900)")
-    parser.add_argument("--service", choices=("install", "status", "uninstall"),
+    parser.add_argument("--service", choices=("install", "status", "uninstall", "list", "migrate"),
                         help="manage an opt-in macOS login worker")
     parser.add_argument("client", nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -211,6 +212,21 @@ def main():
         parser.error("--idle-seconds must be a positive interval supported by the selector")
     if args.client[:1] == ["--"]:
         args.client.pop(0)
+    directory = Path.home() / ".rally-continue"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    if directory.is_symlink() or directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o077:
+        parser.error("expected a private, owner-only ~/.rally-continue directory")
+    if args.service == "list" or (args.enrollment and args.service in ("status", "uninstall")):
+        if args.tool or args.sender or args.client or (args.service == "list" and args.enrollment):
+            parser.error("use list alone, or select one enrollment by ID")
+        import rally_continue_service
+        try:
+            print(json.dumps(rally_continue_service.registry(args, directory)))
+        except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+            parser.error(str(error))
+        return
+    if not args.tool or bool(args.enrollment) != (args.service == "migrate"):
+        parser.error("supply --tool and use --enrollment only for migration or lookup")
     if args.service in ("status", "uninstall"):
         if args.sender or args.client:
             parser.error("only --tool is needed for status or uninstall")
@@ -225,14 +241,12 @@ def main():
     pin = os.environ.pop("RALLY_CONTINUE_ROOT", None)
     if pin and pin != checkout_id(key, Path(root)):
         parser.error("checkout changed since enrollment")
-    directory = Path.home() / ".rally-continue"
-    directory.mkdir(mode=0o700, exist_ok=True)
-    if directory.is_symlink() or directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o077:
-        parser.error("expected a private, owner-only ~/.rally-continue directory")
     if args.service:
         import rally_continue_service
         try:
-            print(json.dumps(rally_continue_service.manage(args, key, directory, checkout_id(key, Path(root)))))
+            operation = (rally_continue_service.migrate if args.service == "migrate"
+                         else rally_continue_service.manage)
+            print(json.dumps(operation(args, key, directory, checkout_id(key, Path(root)))))
         except (ValueError, OSError, subprocess.TimeoutExpired) as error:
             parser.error(str(error))
         return

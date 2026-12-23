@@ -205,3 +205,47 @@ class LoginServiceTest(unittest.TestCase):
                 manage()
                 launch.assert_called_with("bootout", service.DOMAIN + "/" + result["label"])
                 self.assertFalse(plist.exists())
+
+    def test_moved_checkout_preserves_journal_and_detached_uninstall(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import sqlite3
+        import contextlib
+        sys.path.insert(0, str(ROOT / "scripts"))
+        self.addCleanup(sys.path.pop, 0)
+        import rally_continue_service as service
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            (home / "Library").mkdir()
+            repo = home / "old"
+            (repo / ".rally").mkdir(parents=True)
+            (repo / ".git").mkdir()
+            client = home / "worker"
+            client.touch(mode=0o700)
+            old, new = "a"*64, "b"*64
+            args = SimpleNamespace(service="install", client=[str(client)], tool="agent:01",
+                                   sender="lead:01", idle_seconds=60, enrollment=old)
+            with patch.object(service.sys, "platform", "darwin"), \
+                    patch.object(service.os, "getuid", return_value=501), \
+                    patch.object(service, "trusted"), patch.object(Path, "home", return_value=home), \
+                    patch.object(Path, "cwd", return_value=repo) as cwd, \
+                    patch.object(service.shutil, "which", return_value=str(client)), \
+                    patch.dict(os.environ, RALLY_SESSION_ID="worker"), \
+                    patch.object(service, "launch", return_value=None):
+                service.manage(args, old, home, old+":1:2")
+                with contextlib.closing(sqlite3.connect(home / (old+".sqlite"))) as db:
+                    db.execute("CREATE TABLE wakes AS SELECT 'uncertain' AS state")
+                cwd.return_value = repo.rename(home / "moved")
+                args.service = "list"
+                self.assertTrue(service.registry(args, home)["enrollments"][0]["missing"])
+                args.service = "migrate"
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    service.migrate(args, new, home, new+":1:3")
+                service.migrate(args, new, home, new+":1:2")
+                with contextlib.closing(sqlite3.connect(home / (new+".sqlite"))) as db:
+                    self.assertEqual(db.execute("SELECT state FROM wakes").fetchone(), ("uncertain",))
+                cwd.return_value = home
+                args.enrollment = new
+                args.service = "uninstall"
+                service.registry(args, home)
+                self.assertFalse(list(home.rglob("*.plist")))
