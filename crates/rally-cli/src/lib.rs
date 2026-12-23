@@ -4167,6 +4167,65 @@ fn command_enter(args: EnterArgs) -> Result<Output> {
     Ok(Output::new(args.json, text, body))
 }
 
+/// Only handoffs that would disappear from the addressed queue need an
+/// explicit audit choice. An offline recipient can still pull an ordinary send.
+fn handoff_preflight(args: &SayArgs) -> Result<(Vec<String>, bool)> {
+    let referenced = args.ref_id.is_some() || args.ref_standby.is_some();
+    let directed = args.kind == FactKind::Handoff
+        && (args.target.as_deref().is_some_and(|t| t != "all") || referenced)
+        && !matches!(
+            args.handoff_state.as_deref(),
+            Some("acked" | "accepted" | "rejected")
+        );
+    let mut cause = None;
+    let mut paths = Vec::new();
+    for (flag, values) in [
+        ("--uri", args.uri.as_slice()),
+        ("--path", args.paths.as_slice()),
+        ("--scope", args.scopes.as_slice()),
+        ("--resource", args.resources.as_slice()),
+    ] {
+        if flag == "--resource" && !directed {
+            continue;
+        }
+        for value in values {
+            if classify_scope(value) == ScopeClass::External {
+                cause.get_or_insert(flag);
+                paths.push(value.clone());
+            } else if matches!(flag, "--scope" | "--resource") && value == "external-intake" {
+                cause.get_or_insert(flag);
+            }
+        }
+    }
+    // Existing ledger consumers explicitly request this exact audit marker.
+    let legacy_audit = directed
+        && !referenced
+        && paths.is_empty()
+        && args.scopes.iter().any(|s| s == "external-intake")
+        && args.deliver.as_deref() == Some("record")
+        && args.ack_within.is_none();
+    if args.audit_only {
+        if !directed
+            || referenced
+            || cause.is_none()
+            || args.ack_within.is_some()
+            || !matches!(args.deliver.as_deref(), None | Some("local"))
+        {
+            return Err(RallyError::Usage(
+                "--audit-only requires a new targeted external handoff, without --ack-within or live delivery. Omit --deliver or use --deliver local.".into(),
+            ));
+        }
+    } else if directed
+        && !legacy_audit
+        && let Some(flag) = cause
+    {
+        return Err(RallyError::Usage(format!(
+            "handoff_external_intake: {flag} would exclude this handoff from the recipient inbox. Nothing recorded. Cite outside documents with --evidence instead. For external work use its owning room. Use --audit-only to keep a local audit record without delivery."
+        )));
+    }
+    Ok((paths, args.audit_only || legacy_audit))
+}
+
 fn command_say(args: SayArgs) -> Result<Output> {
     // `--tool rally` and `--role system` are reserved AUTHORITY markers, not
     // free-text labels. Between them they are what authorizes the reaper to
@@ -4201,11 +4260,23 @@ fn command_say(args: SayArgs) -> Result<Output> {
              To close a stale claim, run `rally doctor --reap-stale --apply`."
         )));
     }
+    // Classify once, before path normalization, presence, peer routing or a write.
+    // A document cited as evidence does not change the room's work scope.
+    let (external_paths, audit_only) = handoff_preflight(&args)?;
+    let is_external = !external_paths.is_empty();
     let kind = args.kind;
+    let mut scope = scopes_from(args.scopes, args.resources, args.paths);
+    if is_external && !scope.iter().any(|s| s == "external-intake") {
+        scope.push("external-intake".to_string());
+    }
     let mut handoff_delivery_mode = parse_handoff_delivery_flags(
         &kind,
-        args.target.is_some() || args.ref_id.is_some(),
-        args.deliver.as_deref(),
+        args.target.is_some() || args.ref_id.is_some() || args.ref_standby.is_some(),
+        if audit_only {
+            Some("local")
+        } else {
+            args.deliver.as_deref()
+        },
         args.ack_within.as_deref(),
     )?;
     let peer = if matches!(
@@ -4229,26 +4300,6 @@ fn command_say(args: SayArgs) -> Result<Output> {
     let subject = args
         .subject
         .unwrap_or_else(|| default_subject(kind.as_str()));
-
-    // B18: detect external-intake BEFORE normalisation so absolute paths are
-    // still distinguishable.  Collect every raw path + URI that classifies External.
-    let external_paths: Vec<String> = args
-        .paths
-        .iter()
-        .chain(args.scopes.iter())
-        .chain(args.uri.iter())
-        .filter(|v| classify_scope(v) == ScopeClass::External)
-        .cloned()
-        .collect();
-    let is_external = !external_paths.is_empty();
-
-    let mut scope = scopes_from(args.scopes, args.resources, args.paths);
-
-    // Tag the scope with the quarantine sentinel so the snapshot projection
-    // can exclude this fact from the repo-local active backlog.
-    if is_external {
-        scope.push("external-intake".to_string());
-    }
 
     // F4: refuse a claim that reserves nothing, at the argument boundary.
     //
@@ -4575,7 +4626,7 @@ fn command_say(args: SayArgs) -> Result<Output> {
     //
     // In a room the handoff was ROUTED to, the sender is a visitor: record
     // its presence but never let it take that room's open lead seat.
-    if routed_pane_cwd.is_some() {
+    if routed_pane_cwd.is_some() || audit_only {
         ensure_presence_without_lead_seat(&room, &args.tool)?;
     } else {
         ensure_presence(&room, &args.tool)?;
@@ -4777,7 +4828,7 @@ fn command_say(args: SayArgs) -> Result<Output> {
         });
     }
 
-    if is_external {
+    if is_external && !reused_request {
         let root_display = repo_root()
             .map(|r| r.display().to_string())
             .unwrap_or_else(|_| "<unknown>".to_string());
@@ -4794,7 +4845,16 @@ fn command_say(args: SayArgs) -> Result<Output> {
             Vec::new(),
             None,
         );
-        room.append_fact(&risk_fact)?.into_fact_reporting();
+        // A secondary warning must never turn a committed write into a retry.
+        match room.append_fact(&risk_fact) {
+            Ok(outcome) => {
+                outcome.into_fact_reporting();
+            }
+            Err(e) => say_warnings.push(SayWarning {
+                code: "external-intake:risk_failed".into(),
+                message: format!("Recorded the fact but could not append the audit warning: {e}"),
+            }),
+        }
         say_warnings.push(SayWarning {
             code: "external-intake".to_string(),
             message: risk_summary,
@@ -4986,6 +5046,15 @@ fn command_say(args: SayArgs) -> Result<Output> {
         room: room.room_id().to_string(),
         seq: fact.seq,
     };
+    let ack_summary = delivery
+        .as_ref()
+        .map(|d| handoff_summary(&room, &fact, append_outcome.committed, d));
+    let summary_text = ack_summary.as_ref().map_or_else(String::new, |s| {
+        format!(
+            " committed={} inbox_eligible={} reply={}",
+            s.committed, s.inbox_eligible, s.reply
+        )
+    });
     let delivery_text = delivery
         .as_ref()
         .map(|d| format!(" delivery={} ({})", d.status, d.detail))
@@ -4994,6 +5063,7 @@ fn command_say(args: SayArgs) -> Result<Output> {
         "say",
         SCHEMA_SAY,
         SayData {
+            ack_summary,
             say: SayPayload {
                 fact: fact.clone(),
                 committed: append_outcome.committed,
@@ -5007,7 +5077,7 @@ fn command_say(args: SayArgs) -> Result<Output> {
         },
     )?;
     let text = format!(
-        "said {} {} room={} seq={}{delivery_text}",
+        "said {} {}{summary_text}{delivery_text} room={} seq={}",
         fact.kind.as_str(),
         fact.event_id,
         room.room_id(),
@@ -5646,6 +5716,7 @@ fn command_release_by_path(
         "say",
         SCHEMA_SAY,
         SayData {
+            ack_summary: None,
             say: SayPayload {
                 fact: last_fact.clone(),
                 committed: appended.committed,
@@ -7222,6 +7293,7 @@ fn claim_say_args(tool: &str, lane: &str, path: &str, json: bool) -> SayArgs {
         wake_after: None,
         ref_standby: None,
         deliver: None,
+        audit_only: false,
         ack_within: None,
         bins: BackendBins::default(),
     }
@@ -12270,7 +12342,7 @@ fn command_inject_managed(
     // Reuse an existing exact receiver response without writing another
     // directive or touching the terminal.
     let prior_ack = match (room.as_ref(), handoff.as_deref()) {
-        (Some(room), Some(id)) => prior_receiver_ack(&room.reply_facts(id)?, id, &session.tool),
+        (Some(room), Some(id)) => inject_prior_ack(room, id, &session.tool)?,
         _ => None,
     };
     let already_received = prior_ack.is_some();
@@ -12790,7 +12862,7 @@ fn command_inject_ledger(
     // Reuse an existing exact receiver response without writing another
     // directive or touching the terminal.
     let prior_ack = match (room.as_ref(), handoff.as_deref()) {
-        (Some(room), Some(id)) => prior_receiver_ack(&room.reply_facts(id)?, id, &agent_id),
+        (Some(room), Some(id)) => inject_prior_ack(room, id, &agent_id)?,
         _ => None,
     };
     let already_received = prior_ack.is_some();
@@ -15091,6 +15163,19 @@ fn handoff_instructions(target: &str, handoff: &str) -> String {
     format!(
         "Run rally next --tool {target} --json. If handoff {handoff} is actionable, accept before working: rally say handoff --tool {target} --ref {handoff} --handoff-state accepted --subject accepted --json. Acceptance keeps work open. Claim/check paths before edits; follow authorized scope. On completion: rally say artifact --tool {target} --ref {handoff} --subject '<result>' --evidence '<verification>' --json. Then consume it: rally say resolve --tool {target} --ref <artifact event_id> --subject consumed --json. Direct resolve or empty evidence is resolved-unverified. Report failed commands exactly; claim receipt/completion only with evidence."
     )
+}
+
+fn inject_prior_ack(room: &RoomStore, id: &str, target: &str) -> Result<Option<Value>> {
+    let facts = room.reply_facts(id)?;
+    if facts
+        .iter()
+        .any(|f| f.event_id == id && store::audit_only_handoff(f))
+    {
+        return Err(RallyError::Usage(
+            "handoff_external_intake: audit records cannot be injected".into(),
+        ));
+    }
+    Ok(prior_receiver_ack(&facts, id, target))
 }
 
 fn prior_receiver_ack(facts: &[Fact], handoff: &str, expected_tool: &str) -> Option<Value> {
@@ -22117,6 +22202,7 @@ mod tests {
             wake_after: None,
             ref_standby: None,
             deliver: None,
+            audit_only: false,
             ack_within: None,
             bins: BackendBins::default(),
         }
@@ -23038,6 +23124,9 @@ struct SayPayload {
 /// Envelope for `say`: primary result at `data.say`, shared fields as siblings.
 #[derive(JsonSchema, Serialize)]
 struct SayData {
+    // Sorted before append_outcomes so a truncated host preview still shows delivery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ack_summary: Option<HandoffSummary>,
     say: SayPayload,
     /// Shared contextual payload — the current room summary.
     room: RoomSummary,
@@ -25025,6 +25114,7 @@ fn help_text() -> String {
         "  rally rotate [--days <n>] [--dry-run] [--json]",
         "  rally enter --tool <tool> [--engagement <label>] [--path <path>] [--role <role>] [--json]",
         "  rally say <kind> --tool <tool> --subject <subject> [--path <path>] [--json]",
+        "  rally say handoff --target <tool> ... [--audit-only]  # outside document references belong in --evidence. Audit-only skips the inbox and wake.",
         "  rally retract <fact-id> --tool <tool> --reason <why> [--superseded-by <fact-id>] [--json]",
         "    append-only withdrawal: room/next/recent stop surfacing the fact; the retraction itself stays visible and auditable",
         "  rally room [--tool <tool>] [--role <role>] [--path <path>] [--since <seq>] [--json]",
@@ -25231,6 +25321,60 @@ struct HandoffDelivery {
     /// The durable wake fact recording the queued pane wake, when written.
     #[serde(skip_serializing_if = "Option::is_none")]
     wake_event_id: Option<String>,
+}
+
+#[derive(JsonSchema, Serialize)]
+struct HandoffSummary {
+    event_id: String,
+    committed: bool,
+    inbox_eligible: bool,
+    delivery: String,
+    reply: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply_event_id: Option<String>,
+}
+
+fn handoff_summary(
+    room: &RoomStore,
+    fact: &Fact,
+    committed: bool,
+    delivery: &HandoffDelivery,
+) -> HandoffSummary {
+    let eligible = store::fact_is_addressed_obligation(fact);
+    let mut summary = HandoffSummary {
+        event_id: fact.event_id.clone(),
+        committed,
+        inbox_eligible: eligible,
+        delivery: delivery.status.clone(),
+        reply: if eligible {
+            "unconfirmed"
+        } else {
+            "not_applicable"
+        }
+        .into(),
+        reply_event_id: None,
+    };
+    // A quick reply can already have cleared the inbox. Only the recipient's
+    // linked response counts. A read failure after commit must never trigger a retry.
+    if eligible
+        && let Ok(facts) = room.reply_facts(&fact.event_id)
+        && let Some(row) =
+            discovery::project_batch_replies(std::slice::from_ref(&fact.event_id), &facts, None)
+                .pop()
+        && let (Some(reply), Some(response)) = (row.reply, row.reply_fact)
+        && reply.receiver_answered == Some(true)
+        && reply.by == fact.target
+    {
+        summary.reply = match response.kind {
+            FactKind::Receipt => "acked".into(),
+            _ if reply.state == "done" => row
+                .completion_status
+                .unwrap_or_else(|| "resolved_unverified".into()),
+            _ => reply.state,
+        };
+        summary.reply_event_id = reply.reply_event_id;
+    }
+    summary
 }
 
 struct HandoffDeliveryRoute<'a> {

@@ -384,6 +384,20 @@ Read `data.replies.rows[].assignment` for a named handoff. The original event an
 
 `retry_allowed` is always false. Neither a deadline nor a route change proves a job never started. Keep application idempotency keys and independent execution evidence across replacement sessions.
 
+### Check what reached the recipient
+
+A targeted request that would be excluded from the inbox now fails before Rally records it. The `handoff_external_intake` error names the flag to correct. Keep external work in its owning room. For a document that only provides context, put its path in `--evidence` and leave `--uri` unset.
+
+```sh
+rally say handoff --tool "$SENDER" --target "$RECIPIENT" --subject "Review the plan" --evidence "$PLAN" --deliver local --json
+```
+
+Read `data.ack_summary` first. It precedes the long payload. Its `event_id` identifies the original handoff. `committed` confirms the ledger write. `inbox_eligible` says whether the fact qualifies as an addressed obligation. A fast reply can clear it before anyone checks the inbox. `delivery` describes notification. Even an injected wake leaves `reply` unconfirmed until Rally observes a linked response from the target. A receipt confirms only receipt.
+
+Check `rally replies --ref "$ID" --json` in the destination room, or `rally locate "$ID" --json` across rooms. If a live wake matters, check `rally routes --probe "$RECIPIENT" --tool "$SENDER" --json` before sending. Keep the original ID on timeout. Do not duplicate the request.
+
+To keep an external handoff solely as an audit record, add `--audit-only` to a new targeted handoff. This selects the current room, excludes the item from the recipient inbox, and skips notification and ACK deadlines. Omit `--deliver` or use `--deliver local`. No reply is expected. The legacy explicit marker `--scope external-intake --deliver record` also remains an audit record.
+
 **Choosing a delivery mode.** `--deliver local` explicitly selects the current room. It skips recipient pane discovery and injection. Existing watchers can still observe that ledger. `--deliver record` resolves the recipient room first. A timed-out short route check returns `handoff_route_incomplete` before the handoff is written. Check the route before changing modes. The default injection mode keeps its own routing checks.
 
 Full room display limits optional pane discovery to 200 ms or one third of the remaining watchdog, whichever is smaller. `pane_probe_incomplete` means reachability is unknown. Explicit synchronous injection waits that cannot fit the remaining watchdog fail before delivery with `ack_budget_conflict`. Prefer the default watchdog headroom.

@@ -1220,6 +1220,10 @@ fn is_fact_v1_handoff_bridge(fact: &Fact) -> bool {
         && validate_handoff_protocol_namespace(fact).is_ok()
 }
 
+pub(crate) fn audit_only_handoff(fact: &Fact) -> bool {
+    fact.kind == FactKind::Handoff && fact.scope.iter().any(|s| s == "external-intake")
+}
+
 fn handoff_is_protocol_request(fact: &Fact) -> bool {
     !is_fact_v1_handoff_bridge(fact)
         || protocol_marker(fact, "event_kind") == Some("handoff.requested")
@@ -11362,7 +11366,13 @@ pub(crate) fn project_reply_state<'a>(
             Some(e.event_id.clone()),
         )
     } else {
-        let idle = if kind == "blocker" { "open" } else { "pending" };
+        let idle = if kind == "blocker" {
+            "open"
+        } else if audit_only_handoff(item) {
+            "not_applicable"
+        } else {
+            "pending"
+        };
         (idle.to_string(), None, None, None)
     };
     let receiver_answered = fact_is_addressed_obligation(item).then(|| {

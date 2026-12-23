@@ -244,6 +244,7 @@ pub(crate) struct SayArgs {
     /// Handoff delivery mode: `inject` (default) also injects the handoff into
     /// the target's live managed pane; `record` only records it.
     pub(crate) deliver: Option<String>,
+    pub(crate) audit_only: bool,
     /// Handoff ACK deadline (`90s`, `10m`, `2h`). Stored as an `ack-by:<iso>`
     /// evidence marker; the sender's `rally next` escalates once it passes.
     pub(crate) ack_within: Option<String>,
@@ -1685,6 +1686,9 @@ fn say_parser() -> impl Parser<SayArgs> {
         .help("handoff only: `inject` (default) records the handoff AND injects it into the target's live rally-managed pane; falls back to record-only (with a reported reason) when the target is not a live managed session or inject is refused. `record` resolves the recipient room without injection. `local` records in this room without a pane lookup or injection.")
         .argument::<String>("MODE")
         .optional();
+    let audit_only = long("audit-only")
+        .help("Record a targeted external handoff for local audit only. No inbox item, wake or ACK deadline.")
+        .switch();
     let ack_within = long("ack-within")
         .help("handoff only: ACK deadline such as 90s, 10m, 2h. After it passes with no receiver ack, the sender's `rally next` records one `risk` fact (no-response) and lists the handoff under overdue_handoffs until the receiver acks.")
         .argument::<String>("DURATION")
@@ -1727,6 +1731,7 @@ fn say_parser() -> impl Parser<SayArgs> {
         wake_after,
         ref_standby,
         deliver,
+        audit_only,
         ack_within,
         bins,
         kind
@@ -1760,6 +1765,7 @@ fn say_parser() -> impl Parser<SayArgs> {
             wake_after,
             ref_standby,
             deliver,
+            audit_only,
             ack_within,
             bins,
             kind,
@@ -1792,6 +1798,7 @@ fn say_parser() -> impl Parser<SayArgs> {
             wake_after,
             ref_standby,
             deliver,
+            audit_only,
             ack_within,
             bins,
         },
