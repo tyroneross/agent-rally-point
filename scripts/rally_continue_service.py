@@ -9,6 +9,7 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -143,6 +144,20 @@ def registry(args, directory):
     return dict(enrollments=jobs)
 
 
+def acquire_stopped_worker(lock):
+    """bootout can return before the previous process lets go of its journal."""
+    def expired(*_):
+        raise TimeoutError("Worker still owns the journal. Check its status before retrying.")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.alarm(15)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def migrate(args, key, directory, pin):
     """Re-enroll the same renamed checkout without dispatching its old work again."""
     old = args.enrollment
@@ -166,7 +181,7 @@ def migrate(args, key, directory, pin):
         launch("bootout", DOMAIN + "/" + info["label"])
     # Keep the old stopped enrollment recoverable until the new job loads.
     with (directory / (old + ".lock")).open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        acquire_stopped_worker(lock)
         if old != key:
             dest.touch(mode=0o600, exist_ok=False)
             try:
