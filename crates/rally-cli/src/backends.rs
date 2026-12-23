@@ -2224,6 +2224,59 @@ pub(crate) fn split_tmux_fields(
     Some(fields)
 }
 
+/// Classify `targets` against a pane listing. tmux resolves more target forms
+/// than the listing prints, so a target that is merely not listed is `Unknown`.
+fn classify_tmux_panes(
+    mut output: std::io::Result<ProcessOutput>,
+    targets: &[String],
+) -> Vec<SessionLiveness> {
+    let mut listing = String::new();
+    if let Ok(output) = &mut output
+        && output.status.success()
+    {
+        listing = String::from_utf8_lossy(&output.stdout).into_owned();
+        // A window name is not a session target; it only weakens an absence.
+        output.stdout = listing
+            .lines()
+            .filter_map(|line| line.split(TMUX_FIELD_SEP).next())
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into_bytes();
+    }
+    let mut states = classify_probe_output(output, targets);
+    for (state, target) in states.iter_mut().zip(targets) {
+        if *state == SessionLiveness::Stale
+            && !listing.is_empty()
+            && !tmux_absence_is_provable(&listing, target)
+        {
+            *state = SessionLiveness::Unknown;
+        }
+    }
+    states
+}
+
+/// Whether an unlisted `target` can name nothing in `listing`. True for a pane
+/// or window id, and for a name that no session or window name starts with:
+/// tmux also accepts a prefix. Indexes, patterns and other forms prove nothing.
+fn tmux_absence_is_provable(listing: &str, target: &str) -> bool {
+    if let Some(id) = target.strip_prefix(['%', '@']) {
+        return !id.is_empty() && id.chars().all(|ch| ch.is_ascii_digit());
+    }
+    let target = target.strip_prefix('=').unwrap_or(target);
+    let (name, in_session) = match target.split_once(':') {
+        Some((session, _)) => (session, true),
+        None => (target, false),
+    };
+    let is_name = name.starts_with(|ch: char| ch.is_alphanumeric() || ch == '_')
+        && !name.contains(['*', '?', '[', '.'])
+        && (in_session || !name.chars().all(|ch| ch.is_ascii_digit()));
+    is_name
+        && !listing
+            .lines()
+            .flat_map(|line| line.split(TMUX_FIELD_SEP))
+            .any(|listed| listed.starts_with(name))
+}
+
 fn probe_tmux_liveness(bin: &str, targets: &[String]) -> Vec<SessionLiveness> {
     let output = Command::new(bin)
         .args([
@@ -2233,10 +2286,10 @@ fn probe_tmux_liveness(bin: &str, targets: &[String]) -> Vec<SessionLiveness> {
             // Space, not `\n`: tmux >= 3.6 renders control characters inside a
             // format as `_`, which fused the three ids into one unmatched token.
             // `target_tokens` splits on whitespace, so space works on every tmux.
-            "#{session_name} #{window_id} #{pane_id}",
+            &tmux_format(&["#{session_name} #{window_id} #{pane_id}", "#{window_name}"]),
         ])
         .output();
-    classify_probe_output(output, targets)
+    classify_tmux_panes(output, targets)
 }
 
 /// A detached, all-stale agent tmux session that the orphan reaper would kill.
@@ -2964,8 +3017,8 @@ mod tests {
         tmux_inject_commands,
     };
     use super::{
-        SessionLiveness, TMUX_FIELD_SEP, TMUX_IDENTITY_FIELDS, probe_tmux_liveness,
-        split_tmux_fields, tmux_format,
+        SessionLiveness, TMUX_FIELD_SEP, TMUX_IDENTITY_FIELDS, classify_tmux_panes,
+        probe_tmux_liveness, split_tmux_fields, tmux_format,
     };
     use crate::check::CheckData;
     use crate::cli::BackendBins;
@@ -3451,6 +3504,39 @@ mod tests {
         assert!(iv_retry(&tmux_runner(&bin), "rally-delim-token").is_ok());
     }
 
+    /// Only a target the listing can answer for is reported gone.
+    #[test]
+    fn tmux_target_is_stale_only_when_its_absence_is_provable() {
+        let listing = format!("lane-01 @1 %1{TMUX_FIELD_SEP}editor");
+        let probe = |target: &str| {
+            let output = Command::new("printf").args(["%s\n", &listing]).output();
+            classify_tmux_panes(output, &[target.to_string()])
+        };
+        for target in ["lane-01", "@1", "%1"] {
+            assert_eq!(probe(target), [SessionLiveness::Live], "{target}");
+        }
+        for target in ["dev", "dev:0.0", "=dev:1", "@9", "%9"] {
+            assert_eq!(probe(target), [SessionLiveness::Stale], "{target}");
+        }
+        for target in [
+            "lane-01:0.0",
+            "lane-01:",
+            "=lane-01",
+            "lane",
+            "lan:0",
+            "editor",
+            "0",
+            ":0.0",
+            "0.1",
+            "$3",
+            "l*",
+            "{last}",
+            "",
+        ] {
+            assert_eq!(probe(target), [SessionLiveness::Unknown], "{target}");
+        }
+    }
+
     /// Real tmux on a private `-L` socket: the identity probe must bind a pane.
     /// Skips when tmux is not installed. Never touches the default server.
     #[test]
@@ -3476,7 +3562,13 @@ mod tests {
             .map(|s| s.success())
             .unwrap_or(false);
         let result = started.then(|| tmux_runner(&bin).tmux_identity("probe:0.0"));
-        let liveness = started.then(|| probe_tmux_liveness(&bin, &["probe".to_string()]));
+        // Every target below names the live pane; tmux itself resolves the last
+        // four, by pane address, name prefix, exact match and window name.
+        let _ = Command::new(&bin)
+            .args(["rename-window", "-t", "probe", "editor"])
+            .status();
+        let targets = ["probe", "probe:0.0", "pro", "=probe", "editor", "absent"];
+        let liveness = started.then(|| probe_tmux_liveness(&bin, &targets.map(str::to_string)));
         let _ = Command::new(&bin).arg("kill-server").status();
         if let Some(Ok(binding)) = &result {
             let _ = std::fs::remove_file(&binding.socket);
@@ -3487,7 +3579,14 @@ mod tests {
         };
         assert_eq!(
             liveness,
-            Some(vec![SessionLiveness::Live]),
+            Some(vec![
+                SessionLiveness::Live,
+                SessionLiveness::Unknown,
+                SessionLiveness::Unknown,
+                SessionLiveness::Unknown,
+                SessionLiveness::Unknown,
+                SessionLiveness::Stale,
+            ]),
             "liveness probe"
         );
         let binding = result.expect("identity probe must parse on this tmux");
