@@ -9790,11 +9790,12 @@ mod derived_index {
         )
     }
 
-    /// The upper bound is the prefix followed by the greatest code point, so
-    /// this is a range over the event-id index with no LIKE/GLOB wildcards.
+    /// A range over the event-id index with no LIKE/GLOB wildcards. `end` is
+    /// the first string after every id starting with `prefix`.
     pub(super) fn event_ids_with_prefix(
         connection: &Connection,
         prefix: &str,
+        end: &str,
         limit: usize,
     ) -> Result<Vec<String>> {
         connection
@@ -9802,12 +9803,12 @@ mod derived_index {
                 "SELECT DISTINCT json_extract(payload,'$.event_id') AS id \
                  FROM events INDEXED BY rally_events_event_id \
                  WHERE json_extract(payload,'$.event_id') >= ?1 \
-                   AND json_extract(payload,'$.event_id') < ?1 || char(1114111) \
-                 ORDER BY id LIMIT ?2",
+                   AND json_extract(payload,'$.event_id') < ?2 \
+                 ORDER BY id LIMIT ?3",
             )
             .and_then(|mut statement| {
                 statement
-                    .query_map(params![prefix, limit as i64], |row| row.get(0))?
+                    .query_map(params![prefix, end, limit as i64], |row| row.get(0))?
                     .collect()
             })
             .map_err(|error| sql_error("query facts.db event-id prefix", error))
@@ -14311,6 +14312,20 @@ fn derived_db_proof_at(
         .then_some(DerivedDbProof { cache })
 }
 
+/// The smallest string greater than every string starting with `prefix`: its
+/// last character that has a successor, advanced. UTF-8 bytes sort in code
+/// point order. `None` when nothing is greater.
+fn prefix_end(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(last) = chars.pop() {
+        if let Some(next) = (last..=char::MAX).nth(1) {
+            chars.push(next);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
+}
+
 /// Index half of [`RoomStore::event_ids_with_prefix`]. `None` means "not
 /// proven", never "no match".
 fn indexed_event_ids_with_prefix(
@@ -14318,6 +14333,7 @@ fn indexed_event_ids_with_prefix(
     prefix: &str,
     limit: usize,
 ) -> Option<Vec<String>> {
+    let end = prefix_end(prefix)?;
     let facts_db_path = room_dir.join("facts.db");
     let _guard = acquire_room_mutation_lock(room_dir).ok()?;
     derived_db_proof_at(
@@ -14327,7 +14343,7 @@ fn indexed_event_ids_with_prefix(
         derived_index::open_read_only,
     )?;
     let connection = derived_index::open_read_only(&facts_db_path).ok()?;
-    derived_index::event_ids_with_prefix(&connection, prefix, limit).ok()
+    derived_index::event_ids_with_prefix(&connection, prefix, &end, limit).ok()
 }
 
 /// What a canonical append hands its projection so the post-append sidecars
@@ -24758,13 +24774,18 @@ mod ledger_tests {
     fn event_ids_with_prefix_reads_the_index_and_matches_a_full_scan() {
         let (root, _guard) = unique_root("event-id-prefix");
         let store = DirectRoomStore::open_direct_at(root.clone()).unwrap();
-        for id in ["fact_a_1", "fact_a_2", "fact_a_3", "fact_b_1", "fact%a_1"] {
+        let last = "zz_\u{10ffff}y";
+        for id in [
+            "fact_a_1", "fact_a_2", "fact_a_3", "fact_b_1", "fact%a_1", "zz_x", last,
+        ] {
             store
                 .append_fact(&make_fact(id, FactKind::Decision, "", "s"))
                 .unwrap();
         }
         let store = RoomStore::Direct(store);
-        let cases: [(&str, &[&str]); 5] = [
+        let cases: [(&str, &[&str]); 7] = [
+            ("zz_", &["zz_x", last]),
+            ("zz_\u{10ffff}", &[last]),
             ("fact_a_", &["fact_a_1", "fact_a_2"]),
             ("fact_b", &["fact_b_1"]),
             ("fact%", &["fact%a_1"]),
