@@ -5,6 +5,18 @@
 
 **December 19, 2026.** Two assignments produced the expected combined file in 7.5 seconds using four model responses. The harness transferred assignments over SSH and mapped IDs between rooms. See [integration evidence](plans/2026-12-19-local-main.md) and [what to test next](DECISIONS.md).
 
+## December 23, 2026 · Recovery and worker lifecycle
+
+The [continuation helper](ANY-AGENT-ONBOARDING.md#reconcile-work-after-an-interruption) at `625a72d` uses CLI `e83fd9fa`. Both installed helpers ran scripted clients with Qwen2.5 Coder 7B on MacBook Pro and Qwen3 4B on Mac Studio in disposable rooms. Each successful repair returned one result under the original ID and passed 125 independent clamp checks.
+
+| Test | Observed outcome |
+|---|---|
+| Acknowledged on MacBook and overdue on Studio | Each client reviewed the open assignment, posted evidence and exited with an error. The host found the result without repeating inference. |
+| Silent client, 20-second test budget | Each host marked the stalled request uncertain and progressed to the repair. The focused test also exercised progress renewal. |
+| Rename during a claim conflict | Both hosts resumed from the saved claim and removed their enrollment from outside the checkout. A MacBook room with Studio inference over SSH also passed. |
+
+Two failures changed the implementation. Stopping the old job could return before the journal lock cleared. A watcher could recreate a cache under the vacated path. The final runs waited for lock release and checked checkout identity, including a deliberately recreated cache. These tests used one room per run. The host leaves ambiguous effects for inspection and does not decide whether a repair is correct.
+
 ## December 21, 2026 · macOS host recovery
 
 An [opt-in login worker](ANY-AGENT-ONBOARDING.md#restart-a-worker-at-login-on-macos) recovered on both Macs after the host was killed while waiting for a claim. A scripted lead released the claim during the outage. Each replacement process resumed the same ID, returned one result, passed 125 independent checks and left no claims. A separate interruption after a client recorded a side effect produced an uncertain ID, zero replays and successful pickup of another assignment.
