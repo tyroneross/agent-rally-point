@@ -8345,6 +8345,7 @@ mode=0; [ -f "$0.copy-mode" ] && mode=1
 case "$1" in
   display-message) printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' '%1' '{pane_pid}' '202' '/tmp/rally-test.sock' '0' "$mode" '0' '0' ;;
   list-panes) echo 'rally-session @1 %1' ;;
+  kill-session) touch "$0.gone" ;;
 esac
 exit 0
 "#
@@ -8454,6 +8455,114 @@ fn stop_releases_the_claims_of_a_worker_confirmed_gone() {
     fs::write(format!("{tmux}.gone"), "").unwrap();
     workspace.json(&["stop", &session_id, "--json", "--tmux-bin", &tmux]);
     assert!(claim_owners(&workspace).is_empty());
+}
+
+/// `rally adopt` probes the default tmux, so put the double first in PATH.
+fn adopt_lane(workspace: &Workspace, tmux: &str, target: &str) -> (String, String) {
+    let bin = workspace.cwd.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    write_executable(
+        &bin.join("tmux"),
+        &format!("#!/bin/sh\nexec '{tmux}' \"$@\"\n"),
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_rally"))
+        .current_dir(&workspace.cwd)
+        .env("HOME", &workspace.home)
+        .env("RALLY_DAEMON_AUTOSTART", "0")
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .args(["adopt", "lane", "--tmux", target, "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let session = &body["data"]["adopt"]["session"];
+    (
+        session["session_id"].as_str().unwrap().to_string(),
+        session["tool"].as_str().unwrap().to_string(),
+    )
+}
+
+/// The first worker was not confirmed gone when its registration closed. A new
+/// session under the same name must not inherit its claims, neither those held
+/// at that moment nor one the worker makes afterwards.
+#[test]
+fn stopping_a_new_session_keeps_the_claims_of_an_earlier_worker_with_its_name() {
+    let _run_guard = serialize_rally_run();
+    for claims_first in [true, false] {
+        let workspace = Workspace::new("rally-stop-reused-name");
+        let tmux = stateful_tmux(&workspace, std::process::id());
+        let (first, tool) = run_lane(&workspace, &tmux, "lane");
+        let claim = || claim_for_lane(&workspace, &first, &tool, &["--path", "src/lane.rs"]);
+        if claims_first {
+            claim();
+        }
+        let copy_mode = format!("{tmux}.copy-mode");
+        fs::write(&copy_mode, "").unwrap();
+        workspace.json(&["stop", &first, "--json", "--tmux-bin", &tmux]);
+        fs::remove_file(&copy_mode).unwrap();
+
+        let (second, _) = adopt_lane(&workspace, &tmux, "dev");
+        if !claims_first {
+            claim();
+        }
+        // This stop kills the replacement's tmux session.
+        workspace.json(&["stop", &second, "--json", "--tmux-bin", &tmux]);
+        assert_eq!(claim_owners(&workspace), [tool.as_str()], "{claims_first}");
+        assert_ne!(first, second);
+    }
+}
+
+/// Claims can outlive a registration without an unconfirmed stop, for example
+/// after a reap. They still keep the name from being handed out, and an
+/// explicit request for it is refused.
+#[test]
+fn a_session_id_with_active_claims_is_not_handed_out_again() {
+    let _run_guard = serialize_rally_run();
+    let workspace = Workspace::new("rally-session-held-id");
+    let tmux = stateful_tmux(&workspace, std::process::id());
+    let (first, tool) = run_lane(&workspace, &tmux, "lane");
+    claim_for_lane(&workspace, &first, &tool, &["--path", "src/lane.rs"]);
+    fs::write(format!("{tmux}.gone"), "").unwrap();
+    let reaped = workspace.json(&["sessions", "--reap", "--json", "--tmux-bin", &tmux]);
+    let left = reaped["data"]["sessions"]["sessions"].as_array().unwrap();
+    assert_eq!(left.len(), 0, "{reaped:#}");
+    assert_eq!(claim_owners(&workspace), [tool.as_str()]);
+    fs::remove_file(format!("{tmux}.gone")).unwrap();
+
+    let explicit = workspace.output(&[
+        "run",
+        "claude",
+        "--json",
+        "--name",
+        "lane",
+        "--session-id",
+        &first,
+        "--backend",
+        "tmux",
+        "--tmux-bin",
+        &tmux,
+    ]);
+    assert!(!explicit.status.success(), "{explicit:?}");
+    let (second, _) = run_lane(&workspace, &tmux, "lane");
+    assert_ne!(first, second);
+}
+
+/// `session:window.pane` is a valid tmux target that no listing prints. Not
+/// finding it there says nothing about the worker.
+#[test]
+fn stop_keeps_the_claims_behind_an_unbound_compound_target() {
+    let _run_guard = serialize_rally_run();
+    let workspace = Workspace::new("rally-stop-compound-target");
+    let tmux = stateful_tmux(&workspace, std::process::id());
+    fs::write(format!("{tmux}.copy-mode"), "").unwrap();
+    let (session_id, tool) = adopt_lane(&workspace, &tmux, "rally-session:0.0");
+    claim_for_lane(&workspace, &session_id, &tool, &["--path", "src/lane.rs"]);
+
+    let reaped = workspace.json(&["sessions", "--reap", "--json", "--tmux-bin", &tmux]);
+    let left = reaped["data"]["sessions"]["sessions"].as_array().unwrap();
+    assert_eq!(left.len(), 1, "{reaped:#}");
+    workspace.json(&["stop", &session_id, "--json", "--tmux-bin", &tmux]);
+    assert_eq!(claim_owners(&workspace), [tool]);
 }
 
 /// Two lanes read one shared resource. Stopping the first must free its own

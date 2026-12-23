@@ -38,7 +38,13 @@ an unreachable backend), `rally stop` still closes the registration without
 stopping anything. It used to release the worker's claims as well, so another
 agent could take files the worker was still editing. The claims now stay until
 the worker releases them or they become reclaimable, unless the backend is
-confirmed gone.
+confirmed gone. `rally run` and `rally adopt` do not reuse the identity of such
+a session, or of a closed one that still holds claims: they take the next number
+and refuse that `--session-id`.
+
+A tmux target that Rally cannot look up, such as `name:0.0`, a name prefix or a
+window name, is now `unknown` instead of `stale` in `rally sessions`, so it is
+neither reaped nor taken as proof that its worker is gone.
 
 ### Changed — `rally locate` accepts a unique id prefix and reports misses
 

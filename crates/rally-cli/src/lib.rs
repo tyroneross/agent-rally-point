@@ -10192,7 +10192,7 @@ fn command_run(args: RunArgs) -> Result<Output> {
         // Opening RoomStore can create locks and reconcile indexes. The plan
         // only needs the canonical session history for advisory numbering.
         let active_sessions = store::read_only_closeout_snapshot(&repo)?
-            .map(|(facts, _)| active_session_records_from_facts(facts))
+            .map(|(facts, snapshot)| unavailable_session_records(facts, &snapshot.active_claims))
             .unwrap_or_default();
         let identity =
             numbered_session_identity(&agent_spec, name, session_id, tool, &active_sessions)?;
@@ -11059,7 +11059,8 @@ fn command_adopt(args: AdoptArgs) -> Result<Output> {
 
     // Reserve identity via the same machinery `command_run` uses.
     let (session_facts, context_version) = room.session_facts_with_context_version()?;
-    let active_sessions = active_session_records_from_facts(session_facts);
+    let active_sessions =
+        unavailable_session_records(session_facts, &room.snapshot()?.active_claims);
     let identity = numbered_session_identity(
         &agent_spec,
         Some(name.clone()),
@@ -11176,7 +11177,8 @@ fn reserve_numbered_session(
     let _identity_guard = session_reservation_lock::acquire(input.repo)?;
     for attempt in 0..SESSION_IDENTITY_RETRIES {
         let (session_facts, context_version) = room.session_facts_with_context_version()?;
-        let active_sessions = active_session_records_from_facts(session_facts);
+        let active_sessions =
+            unavailable_session_records(session_facts, &room.snapshot()?.active_claims);
         let identity = numbered_session_identity(
             agent_spec,
             input.requested_name.clone(),
@@ -11373,7 +11375,7 @@ fn ensure_unique_session_identity(
     for session in active_sessions {
         if session.session_id == identity.session_id {
             return Err(RallyError::Usage(format!(
-                "active managed session already uses session-id {}",
+                "active managed session already uses session-id {}, or a closed one still holds claims or was not confirmed stopped",
                 identity.session_id
             )));
         }
@@ -13994,12 +13996,11 @@ fn command_session_action(args: SessionActionArgs) -> Result<Output> {
                 // fallback for sessionless same-tool claims. Session-stamped
                 // sibling claims still retain their own ownership. A worker
                 // that may still be running keeps its claims.
-                if (death_confirmed || backend_runner.confirmed_gone(&session))
-                    && let Ok(room) = RoomStore::open()
-                {
+                let gone = death_confirmed || backend_runner.confirmed_gone(&session);
+                if gone && let Ok(room) = RoomStore::open() {
                     release_managed_session_claims(&room, &session, "stop-release", true)?;
                 }
-                remove_session_record(&session.session_id)?;
+                remove_session_record(&session.session_id, gone)?;
 
                 // Session-end self-kill (contain at source): if THIS process is
                 // itself running inside a `rally-*` tmux session that is NOT the
@@ -14317,7 +14318,10 @@ fn probe_session_liveness(
     out
 }
 
-fn remove_session_record(session_id: &str) -> Result<()> {
+/// Marks a stopped record whose worker may still run under its session id.
+const STOP_UNCONFIRMED: &str = "backend:stop_unconfirmed";
+
+fn remove_session_record(session_id: &str, gone: bool) -> Result<()> {
     let room = RoomStore::open()?;
     let Some((fact, session)) = active_session_facts(&room)?
         .into_iter()
@@ -14325,8 +14329,11 @@ fn remove_session_record(session_id: &str) -> Result<()> {
     else {
         return Ok(());
     };
-    room.append_fact(&session_fact(&session, "stopped", Some(fact.event_id)))?
-        .into_fact_reporting();
+    let mut stopped = session_fact(&session, "stopped", Some(fact.event_id));
+    if !gone {
+        stopped.evidence.push(STOP_UNCONFIRMED.to_string());
+    }
+    room.append_fact(&stopped)?.into_fact_reporting();
     Ok(())
 }
 
@@ -14443,9 +14450,32 @@ fn active_session_facts(room: &RoomStore) -> Result<Vec<(Fact, ManagedSession)>>
     Ok(active_session_facts_from_facts(room.facts()?))
 }
 
-fn active_session_records_from_facts(facts: Vec<Fact>) -> Vec<ManagedSession> {
-    active_session_facts_from_facts(facts)
-        .into_iter()
+/// Sessions whose identity a new one must not take: the active ones, and closed
+/// ones that still hold claims or whose worker may still run. Stopping the new
+/// session would release that worker's claims.
+fn unavailable_session_records(facts: Vec<Fact>, claims: &[Fact]) -> Vec<ManagedSession> {
+    let mut facts = facts;
+    facts.sort_by_key(|fact| fact.seq);
+    let mut latest = BTreeMap::new();
+    for fact in facts.into_iter().filter(|fact| fact.kind == "session") {
+        if let Some(session) = fact.session.clone() {
+            latest.insert(session.session_id.clone(), (fact, session));
+        }
+    }
+    latest
+        .into_values()
+        .filter(|(fact, session)| {
+            fact.status.as_deref() != Some("stopped")
+                || fact.evidence.iter().any(|entry| entry == STOP_UNCONFIRMED)
+                || claims.iter().any(|claim| {
+                    managed_claim_matches_session(
+                        claim.tool.as_deref(),
+                        claim.from_session_id.as_deref(),
+                        session,
+                        true,
+                    )
+                })
+        })
         .map(|(_, session)| session)
         .collect()
 }
