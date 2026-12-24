@@ -142,6 +142,8 @@ impl ChannelSandbox {
             .current_dir(&self.cwd)
             .env("HOME", &self.home)
             .env_remove("PWD")
+            // One CI job id would give every actor here the same session.
+            .env_remove("GITHUB_RUN_ID")
             .output()
             .expect("spawn rally");
 
@@ -172,6 +174,8 @@ impl ChannelSandbox {
             .current_dir(&self.cwd)
             .env("HOME", &self.home)
             .env_remove("PWD")
+            // One CI job id would give every actor here the same session.
+            .env_remove("GITHUB_RUN_ID")
             .output()
             .expect("spawn rally")
     }

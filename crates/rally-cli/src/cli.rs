@@ -1034,6 +1034,8 @@ pub(crate) const COMMANDS: &[&str] = &[
     "capture",
     "stop",
     "locate",
+    // Project directory; handled in lib.rs before repo discovery
+    "projects",
     "replies",
     "recent",
     "retrospective",
