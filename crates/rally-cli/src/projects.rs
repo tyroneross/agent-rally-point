@@ -242,6 +242,8 @@ fn summary(p: &Project, inbox: Option<&cli::InboxArgs>) -> Result<Value> {
             .map(|f| {
                 json!({
                     "event_id": f.event_id, "kind": f.kind, "from": f.tool,
+                    "seq":f.seq, "created_at":f.created_at,
+                    "compacted":page.compacted_ids.contains(&f.event_id),
                     "ack_by": ack_by_from_evidence(&f.evidence).map(|d| d.0),
                     "unanswered": projection.unanswered.contains(&f.event_id)
                 })
@@ -277,9 +279,30 @@ pub(super) fn list(inbox: Option<&cli::InboxArgs>, json: bool) -> Result<Output>
         ));
     }
     let projects = read(&directory_path()?)?;
+    let registered = projects.len();
+    let expected: BTreeSet<_> = inbox
+        .into_iter()
+        .flat_map(|a| &a.expected_projects)
+        .collect();
+    let missing: Vec<_> = expected
+        .iter()
+        .copied()
+        .filter(|n| !projects.contains_key(*n))
+        .collect();
+    // The registry is authority. Only warn about the current room, never
+    // read from an unregistered room or infer permission from the global index.
+    let local_unregistered = inbox.is_some()
+        && repo_root()
+            .ok()
+            .and_then(|p| p.canonicalize().ok())
+            .is_some_and(|root| {
+                root.join(".rally/log").is_dir() && !projects.values().any(|p| p.root == root)
+            });
     let mut rows = vec![];
     let mut text = String::new();
-    let mut complete = true;
+    let mut checked = vec![];
+    let mut unavailable = vec![];
+    let mut partial = vec![];
     // Keep room for the incomplete result without consuming a caller's
     // entire short watchdog budget before trying even the first room.
     let reserve = watchdog_remaining().map(|budget| (budget / 10).min(Duration::from_secs(3)));
@@ -297,14 +320,28 @@ pub(super) fn list(inbox: Option<&cli::InboxArgs>, json: bool) -> Result<Output>
         let mut row = match result {
             Ok(data) => data,
             Err(_) => {
-                complete = false;
+                unavailable.push(name.clone());
                 json!({"unavailable":true})
             }
         };
         let label = obligations::single_line(&name);
         if row["unavailable"] == true {
             text.push_str(&format!("{label} unavailable. Check registration.\n"));
-        } else if inbox.is_some() {
+        } else if let Some(args) = inbox {
+            checked.push(name.clone());
+            // Sequence cursors are local to a room. A global --before cannot
+            // prove that the first page was checked in each project.
+            if args.before.is_some() || !row["next_before"].is_null() {
+                partial.push(name.clone());
+            }
+            if let Some(seq) = row["next_before"].as_i64() {
+                row["next_command"] = json!(format!(
+                    "rally --project {} inbox --tool {} --before {seq} --limit {} --json",
+                    shell_quote(&name),
+                    shell_quote(&args.tools[0]),
+                    args.limit
+                ));
+            }
             text.push_str(&format!(
                 "{label} · {} unanswered · {} acknowledged or accepted\n",
                 row["unanswered_count"], row["accepted_open"]
@@ -326,7 +363,14 @@ pub(super) fn list(inbox: Option<&cli::InboxArgs>, json: bool) -> Result<Output>
                     a["reason"], a["target"], a["event_id"]
                 ));
             }
+            if let Some(command) = row["next_command"].as_str() {
+                text.push_str(&format!(
+                    "  More work · {}\n",
+                    obligations::single_line(command)
+                ));
+            }
         } else {
+            checked.push(name.clone());
             text.push_str(&format!(
                 "{label} · {}\n",
                 obligations::single_line(&p.root.display().to_string())
@@ -349,13 +393,33 @@ pub(super) fn list(inbox: Option<&cli::InboxArgs>, json: bool) -> Result<Output>
     } else {
         ("projects", "agent-rally.command.projects.v1")
     };
-    let body = envelope_value(
-        cmd,
-        schema,
-        json!({"projects":rows,"complete":complete,"tool":inbox.map(|a| &a.tools[0])}),
-    )?;
+    let readable = unavailable.is_empty() && missing.is_empty();
+    let complete = readable
+        && (inbox.is_none() || (registered > 0 && !local_unregistered && partial.is_empty()));
+    let mut data = json!({"projects":rows,"complete":complete,"tool":inbox.map(|a| &a.tools[0])});
+    if inbox.is_some() {
+        data["coverage"] = json!({
+            "scope":"registered_local_projects",
+            "registered":registered, "expected":expected, "checked":checked,
+            "unregistered":missing, "current_room_unregistered":local_unregistered,
+            "unavailable":unavailable, "partial_pages":partial,
+        });
+        for name in missing {
+            text.push_str(&format!(
+                "\nExpected project {} is unregistered.",
+                obligations::single_line(name)
+            ));
+        }
+        if local_unregistered {
+            text.push_str("\nCurrent room is unregistered. Check the local inbox separately.");
+        }
+        if !complete {
+            text.push_str("\nIncomplete inbox coverage.");
+        }
+    }
+    let body = envelope_value(cmd, schema, data)?;
     Ok(
-        Output::new(json, text.trim_end().into(), body).with_exit_code(if complete {
+        Output::new(json, text.trim_end().into(), body).with_exit_code(if readable {
             0
         } else {
             1

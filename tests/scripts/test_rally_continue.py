@@ -101,26 +101,103 @@ print('{"handled":true}')
         self.addCleanup(db.close)
         db.execute("CREATE TABLE wakes(ref TEXT PRIMARY KEY, state TEXT, dependency TEXT)")
         args = SimpleNamespace(tool="worker", sender="lead", client=["client"])
-        states = ("ack_overdue", "acknowledged", "progress_overdue", "expired", "result_reported")
+        states = ("ack_overdue", "acknowledged", "progress_overdue", "accepted", "expired", "result_reported")
         page = {"items": [dict(event_id=s, kind="handoff", target="worker", tool="lead")
                           for s in states]}
         def lookup(args, ref):
             return dict(diagnosis=ref, next_action="inspect")
 
-        with patch.object(host, "assignment", lookup), patch.object(host, "report"), \
+        with patch.object(host, "assignments", lambda a, refs: {r: lookup(a, r) for r in refs}), patch.object(host, "report"), \
                 patch.object(host, "invoke") as client:
             client.return_value = {"handled": True}
             host.reconcile(args, db, page)
             host.reconcile(args, db, page)
             requests = [c.args[1] for c in client.call_args_list]
-            self.assertEqual([r["diagnosis"] for r in requests], list(states[:3]))
+            self.assertEqual([r["diagnosis"] for r in requests], list(states[:4]))
             self.assertTrue(all(r["reason"] == "reconcile" and not r["retry_allowed"]
                                 for r in requests))
             db.execute("INSERT INTO wakes VALUES ('result_reported','uncertain',NULL)")
             host.recover(args, db, "result_reported")
             self.assertEqual(db.execute("SELECT state FROM wakes WHERE ref='result_reported'").fetchone(),
                              ("handled",))
-            self.assertEqual(client.call_count, 3)
+            self.assertEqual(client.call_count, 4)
+
+    def test_handled_without_reply_monitors_progress_and_never_reexecutes(self):
+        from types import SimpleNamespace
+        import sqlite3
+        from unittest.mock import patch
+        sys.path.insert(0, str(ROOT / "scripts"))
+        self.addCleanup(sys.path.pop, 0)
+        import rally_continue as host
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE wakes(ref TEXT PRIMARY KEY, state TEXT, dependency TEXT)")
+        args = SimpleNamespace(tool="worker", sender="lead", client=["client"], progress_seconds=5)
+        fact = dict(event_id="ref", kind="handoff", target="worker", tool="lead")
+        page = {"items": [fact]}
+        def check(reason):
+            return {"replies":{"rows":[dict(event_id="ref", fact=fact,
+                                            assignment=dict(diagnosis=reason, next_action="inspect"))]}}
+        with patch.object(host, "read") as lookup, patch.object(host, "report") as reports, \
+                patch.object(host, "invoke", return_value={"handled": True}) as client:
+            for state in ("awaiting_ack", "awaiting_ack", "accepted", "progress_overdue", "progress_overdue"):
+                lookup.return_value = check(state)
+                host.reconcile(args, db, page)
+            self.assertEqual(client.call_count, 1)
+            self.assertEqual([c.kwargs["diagnosis"] for c in reports.call_args_list],
+                             ["awaiting_ack", "accepted", "progress_overdue"])
+            self.assertTrue(reports.call_args_list[0].kwargs["attention_required"])
+            self.assertTrue(reports.call_args.kwargs["attention_required"])
+            self.assertFalse(reports.call_args.kwargs["retry_allowed"])
+            self.assertEqual(lookup.call_args.args[-2:], ("--progress-within", "5s"))
+            reports.side_effect = BrokenPipeError()
+            lookup.return_value = check("ack_overdue")
+            with self.assertRaises(BrokenPipeError):
+                host.reconcile(args, db, page)
+            reports.side_effect = None
+            host.reconcile(args, db, page)
+            self.assertEqual(reports.call_args.kwargs["diagnosis"], "ack_overdue")
+            self.assertEqual(reports.call_args_list[-2].kwargs, reports.call_args.kwargs)
+            lookup.side_effect = OSError("interrupted")
+            host.reconcile(args, db, {"items":[]})
+            self.assertEqual(reports.call_args.kwargs["diagnosis"], "lookup_failed")
+            lookup.side_effect = None
+            lookup.return_value = check("closed_without_evidence")
+            host.reconcile(args, db, {"items":[]})
+            self.assertEqual(reports.call_args.kwargs["diagnosis"], "closed_without_evidence")
+            self.assertTrue(reports.call_args.kwargs["attention_required"])
+            lookup.reset_mock()
+            host.reconcile(args, db, {"items":[]})
+            lookup.assert_not_called()
+            self.assertEqual(client.call_count, 1)
+
+    def test_monitor_rotates_and_isolates_a_failed_batch(self):
+        import sqlite3
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        sys.path.insert(0, str(ROOT / "scripts"))
+        self.addCleanup(sys.path.pop, 0)
+        import rally_continue as host
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        args = SimpleNamespace(tool="worker", sender="lead")
+        host.reconcile(args, db, {"items": []})
+        db.executemany("INSERT INTO observations VALUES (?, 'accepted')",
+                       [(f"id{i:03}",) for i in range(65)])
+        seen = []
+        def lookup(_, refs):
+            seen.append(refs)
+            if len(seen) == 1:
+                raise OSError("first batch unavailable")
+            return {ref: dict(diagnosis="accepted", next_action="monitor_progress") for ref in refs}
+        with patch.object(host, "assignments", lookup), patch.object(host, "report"):
+            host.reconcile(args, db, {"items": []})
+            self.assertEqual([len(batch) for batch in seen], [32, 32])
+            host.reconcile(args, db, {"items": []})
+            self.assertEqual(seen[-1], ["id064"])
+            host.reconcile(args, db, {"items": []})
+            self.assertEqual(seen[-2][0], "id000")
+            self.assertEqual(db.execute("SELECT count(*) FROM observations WHERE diagnosis='accepted'").fetchone(), (65,))
 
     def test_recover_release_without_duplicate_or_uncertain_replay(self):
         claim = self.post("claim", "--path", "calc.py")
@@ -149,7 +226,13 @@ print('{"handled":true}')
         self.assertEqual(self.event(second, "uncertain")["event_id"], failed)
         self.event(second, "watching")
         fresh = send("agent:01")
-        self.assertEqual(self.event(second, "waiting")["event_id"], fresh)
+        notice = self.event(second)
+        # Termination immediately after flush can replay a notice, never work.
+        if notice["status"] == "assignment_update":
+            self.assertEqual(notice["event_id"], ref)
+            self.assertTrue(notice["attention_required"])
+            notice = self.event(second)
+        self.assertEqual((notice["status"], notice["event_id"]), ("waiting", fresh))
         self.assertEqual(self.event(second, "handled")["event_id"], fresh)
         self.assertCountEqual(self.calls.read_text().splitlines(), [
             failed+" open", ref+" open", ref+" claim_cleared", fresh+" open", fresh+" claim_cleared"])

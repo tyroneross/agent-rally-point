@@ -4986,6 +4986,28 @@ fn command_say(args: SayArgs) -> Result<Output> {
             RoomSnapshot::default()
         }
     };
+    // Bare labels are valid actors, but they never address qualified peers.
+    if fact.kind == FactKind::Handoff
+        && fact.ref_id.is_none()
+        && let Some(name) = fact.target.as_deref()
+        && !matches!(name, "all" | "*" | "")
+        && !name.contains(':')
+        && snapshot.squads.iter().any(|s| {
+            s.tool
+                .split_once(':')
+                .is_some_and(|(family, _)| family == name)
+        })
+    {
+        let message = format!(
+            "Only the exact actor {} can answer this assignment. Qualified actors in the same family have separate inboxes. Check the target before sending another request.",
+            obligations::single_line(name)
+        );
+        eprintln!("rally: warning: {message}");
+        say_warnings.push(SayWarning {
+            code: "handoff:bare_target".into(),
+            message,
+        });
+    }
     // Stale-target advisory. The fact is already committed — this ranks and
     // warns, it never gates: a stale peer may be exactly who the sender means
     // (a returning session, a scheduled agent). It names the freshest peers so
@@ -6035,6 +6057,8 @@ fn command_next(args: NextArgs) -> Result<Output> {
 struct InboxData {
     tool: String,
     inbox: InboxResult,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    delivery_alerts: Vec<sender_alerts::Alert>,
 }
 
 /// `rally inbox --tool <id>` — the pull-based obligation inbox.
@@ -6071,6 +6095,11 @@ fn command_inbox(args: cli::InboxArgs) -> Result<Output> {
     if args.global {
         return projects::list(Some(&args), args.json);
     }
+    if !args.expected_projects.is_empty() {
+        return Err(RallyError::Usage(
+            "--expect-project requires --global".into(),
+        ));
+    }
     if args.tools.len() > MAX_INBOX_TOOLS {
         return Err(RallyError::Usage(format!(
             "inbox-too-many-tools: {} --tool values given; at most {MAX_INBOX_TOOLS} per call",
@@ -6097,8 +6126,17 @@ fn command_inbox(args: cli::InboxArgs) -> Result<Output> {
             coord.stale_wait_secs,
             room.repo_root(),
         );
-        let text = inbox_text(&tool, &inbox);
-        let body = envelope("inbox", SCHEMA_INBOX, InboxData { tool, inbox })?;
+        let delivery_alerts = sender_alerts::collect(&room, &snapshot, &tool)?;
+        let text = inbox_with_alerts(&tool, &inbox, &delivery_alerts);
+        let body = envelope(
+            "inbox",
+            SCHEMA_INBOX,
+            InboxData {
+                tool,
+                inbox,
+                delivery_alerts,
+            },
+        )?;
         return Ok(Output::new(args.json, text, body));
     }
 
@@ -6109,20 +6147,20 @@ fn command_inbox(args: cli::InboxArgs) -> Result<Output> {
     // is bounded and could fail where a narrowed one succeeds), but every
     // request rides the connection this process already opened.
     let tools = args.tools.into_iter().collect::<BTreeSet<_>>();
-    let base = match &room {
-        RoomStore::Direct(direct) => Some(direct.snapshot()?),
-        RoomStore::Routed(_) => None,
+    let (base, mut delivery_alerts_by_tool) = match &room {
+        RoomStore::Direct(direct) => {
+            let snapshot = direct.snapshot()?;
+            let alerts =
+                sender_alerts::collect_for(&room, &snapshot, |sender| tools.contains(sender))?;
+            (Some(snapshot.inbox_reader()), alerts)
+        }
+        RoomStore::Routed(_) => (None, BTreeMap::new()),
     };
     let mut inboxes = BTreeMap::new();
     let mut errors = BTreeMap::new();
     for tool in tools {
         let snapshot = match &base {
-            Some(base) => base.clone().for_obligation_page_at(
-                &tool,
-                row_limit,
-                Some(&request),
-                Some(room.repo_root()),
-            ),
+            Some(read) => read(&tool, row_limit, &request, room.repo_root()),
             None => room.snapshot_for_obligation_page(&tool, row_limit, &request),
         };
         // One tool over its own bound must not hide the others' inboxes.
@@ -6140,17 +6178,40 @@ fn command_inbox(args: cli::InboxArgs) -> Result<Output> {
             coord.stale_wait_secs,
             room.repo_root(),
         );
+        if base.is_none() {
+            let alerts = sender_alerts::collect(&room, &snapshot, &tool)?;
+            if !alerts.is_empty() {
+                delivery_alerts_by_tool.insert(tool.clone(), alerts);
+            }
+        }
         inboxes.insert(tool, inbox);
     }
     let text = inboxes
         .iter()
-        .map(|(tool, inbox)| inbox_text(tool, inbox))
+        .map(|(tool, inbox)| {
+            inbox_with_alerts(
+                tool,
+                inbox,
+                delivery_alerts_by_tool
+                    .get(tool)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+            )
+        })
         .chain(errors.iter().map(|(tool, error)| {
             format!("inbox {tool} — error: {}", obligations::single_line(error))
         }))
         .collect::<Vec<_>>()
         .join("\n");
-    let body = envelope("inbox", SCHEMA_INBOX, InboxManyData { inboxes, errors })?;
+    let body = envelope(
+        "inbox",
+        SCHEMA_INBOX,
+        InboxManyData {
+            inboxes,
+            errors,
+            delivery_alerts_by_tool,
+        },
+    )?;
     Ok(Output::new(args.json, text, body))
 }
 
@@ -6194,10 +6255,29 @@ pub(crate) const MAX_INBOX_TOOLS: usize = 128;
 #[derive(JsonSchema, Serialize)]
 struct InboxManyData {
     inboxes: BTreeMap<String, InboxResult>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    delivery_alerts_by_tool: BTreeMap<String, Vec<sender_alerts::Alert>>,
     /// Tools whose own rows exceeded the caller-projection bound
     /// (`caller-projection-too-large`), keyed by tool; absent when none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     errors: BTreeMap<String, String>,
+}
+
+fn inbox_with_alerts(
+    tool: &str,
+    inbox: &InboxResult,
+    delivery_alerts: &[sender_alerts::Alert],
+) -> String {
+    let mut text = inbox_text(tool, inbox);
+    for alert in delivery_alerts {
+        text.push_str(&format!(
+            "\n  sent {} to {} · {} · check ownership before retrying",
+            obligations::single_line(&alert.event_id),
+            obligations::single_line(&alert.target),
+            alert.reason,
+        ));
+    }
+    text
 }
 
 /// Human render of one tool's inbox. Every peer-authored value goes through
@@ -6325,6 +6405,7 @@ mod inbox_render_fixture_tests {
             InboxData {
                 tool: "codex:07".into(),
                 inbox: fixture(),
+                delivery_alerts: vec![],
             },
         )
         .unwrap();
@@ -6705,19 +6786,49 @@ fn retract_in_room(
             )));
         }
     }
+    let withdrawals = retraction::index(&facts);
     if let Some(by) = superseded_by {
         if by == target {
             return Err(RallyError::Usage(format!(
                 "--superseded-by must name the corrected fact, not the withdrawn one ({target})"
             )));
         }
-        if !facts.iter().any(|f| f.event_id == by) {
+        let Some(replacement) = facts.iter().find(|f| f.event_id == by) else {
             return Err(RallyError::Usage(format!(
                 "unknown --superseded-by fact id {by} — post the corrected fact first, then retract with its event id. Nothing was posted."
             )));
+        };
+        // A revision may replace the assignment. It may never silently
+        // redirect the receiver, turn a response into work, or close a cycle.
+        if !withdrawals.contains_key(target)
+            && target_fact.kind == FactKind::Handoff
+            && target_fact.ref_id.is_none()
+            && crate::store::fact_is_addressed_obligation(target_fact)
+            && (target_fact.tool.as_deref() != Some(tool)
+                || replacement.tool != target_fact.tool
+                || replacement.target != target_fact.target
+                || replacement.kind != FactKind::Handoff
+                || !store::fact_is_addressed_obligation(replacement)
+                || replacement.ref_id.is_some()
+                || replacement.seq <= target_fact.seq
+                || withdrawals.contains_key(by)
+                || !discovery::project_batch_replies(
+                    std::slice::from_ref(&replacement.event_id),
+                    &facts,
+                    None,
+                )
+                .first()
+                .and_then(|row| row.reply.as_ref())
+                .is_some_and(|reply| {
+                    matches!(reply.state.as_str(), "pending" | "acked" | "accepted")
+                }))
+        {
+            return Err(RallyError::Usage(
+                "Only the sender can supersede an assignment with a newer, open assignment to the same recipient. For a transfer, reconcile ownership first.".into()
+            ));
         }
     }
-    if let Some(prior) = retraction::index(&facts).get(target) {
+    if let Some(prior) = withdrawals.get(target) {
         return Ok(RetractData {
             target: target.to_string(),
             status: "noop_already_retracted".to_string(),
@@ -8488,8 +8599,8 @@ fn watch_emit_heartbeat(
 /// (detection is not delivery — this is the ack an external adapter, e.g. a
 /// tmux doorbell, can tail to confirm the handoff was actually run, not
 /// just noticed). When `--ack-file` is set, the same line is additionally
-/// appended to that file; a write error there is logged to stderr and
-/// ignored — never fatal to the watch loop.
+/// appended to that file. A failed append must leave the interrupted range
+/// reserved. Stop before overwriting the checkpoint with another attempt.
 #[allow(clippy::too_many_arguments)]
 fn watch_emit_delivery(
     room_id: &str,
@@ -8500,7 +8611,7 @@ fn watch_emit_delivery(
     duration_ms: u64,
     ack_file: Option<&str>,
     repo: &Path,
-) {
+) -> Result<()> {
     let line = serde_json::json!({
         "event": "delivery",
         "outcome": if exit_code == Some(0) { "exited_ok" } else { "uncertain" },
@@ -8513,27 +8624,25 @@ fn watch_emit_delivery(
         "ts": now_string(),
     });
     let text = line.to_string();
-    crate::output::write_line_or_exit_on_broken_pipe(&text);
     if let Some(ack_file) = ack_file {
         let path = if Path::new(ack_file).is_absolute() {
             PathBuf::from(ack_file)
         } else {
             repo.join(ack_file)
         };
-        if let Err(err) = watch_append_ack_line(&path, &text) {
-            eprintln!(
-                "rally watch: --ack-file append error ({}): {err}",
-                path.display()
-            );
-        }
+        watch_append_ack_line(&path, &text).map_err(RallyError::io(format!(
+            "append --ack-file {} (checkpoint retained)",
+            path.display()
+        )))?;
     }
+    crate::output::write_line_or_exit_on_broken_pipe(&text);
+    Ok(())
 }
 
 /// Append one line to `path`, creating the file if it does not already
 /// exist. Append-only; never truncates. The parent directory (typically the
 /// repo's `.rally/`) is expected to already exist — this does not create
-/// directories, matching the "best-effort, never fatal" contract at the
-/// call site.
+/// directories.
 fn watch_append_ack_line(path: &Path, line: &str) -> std::io::Result<()> {
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new()
@@ -8971,8 +9080,32 @@ fn command_watch(args: WatchArgs) -> Result<Output> {
         Some(log_watch::LogWatcher::new(&log_dir, &index_file))
     };
 
-    // Start cursor at the current max_seq so we react only to NEW activity.
-    let mut last_seq = watch_read_max_seq(&log_dir);
+    // First launch starts at the head. An existing callback resumes from
+    // its last attempted range, independent of the --once poll cursor.
+    let head = watch_read_max_seq(&log_dir);
+    let mut last_seq = head;
+    let checkpoint = if let Some(cmd) = &args.on_activity {
+        let (checkpoint, pos) =
+            watch_delivery::Checkpoint::open(&rally_dir, args.tool.as_deref(), cmd, head)?;
+        last_seq = pos.resume_after_interruption(&log_dir, head);
+        if let Some((from, _)) = pos.attempting {
+            watch_emit_delivery(
+                &room_id,
+                args.tool.as_deref(),
+                from,
+                pos.through,
+                None,
+                0,
+                args.ack_file.as_deref(),
+                &repo,
+            )?;
+            checkpoint.save(last_seq, None)?;
+        }
+        Some(checkpoint)
+    } else {
+        None
+    };
+    let mut recovering = last_seq < head;
     if let Some(tool) = inbox_tool {
         watch_inbox(tool, last_seq)?;
     }
@@ -9021,6 +9154,10 @@ fn command_watch(args: WatchArgs) -> Result<Output> {
         // Collapsing "timeout" into "event" is what hid a watcher that never
         // armed at all: it reported event delivery while delivering nothing.
         let mode: &str = match watcher {
+            _ if recovering => {
+                recovering = false;
+                "recovery"
+            }
             _ if budget.is_zero() => "deferred",
             None => {
                 thread::sleep(budget);
@@ -9067,8 +9204,11 @@ fn command_watch(args: WatchArgs) -> Result<Output> {
                 mode,
                 wait_ms,
             );
-            if args.on_activity.is_some() {
+            if let Some(cursor) = &checkpoint {
                 let external = delivery.observe(&log_dir, last_seq, new_seq);
+                if !external {
+                    cursor.save(new_seq, None)?;
+                }
                 if args.json && (!external || delivery.throttled()) {
                     crate::output::write_line_or_exit_on_broken_pipe(
                             &json!({"event": if external {"delivery_throttled"} else {"delivery_self"},
@@ -9102,10 +9242,11 @@ fn command_watch(args: WatchArgs) -> Result<Output> {
         }
         // Dispatch on expiry as well as activity. Consume the range before
         // invoking the adapter, including failed or ambiguous invocations.
-        if let Some(cmd) = &args.on_activity
+        if let (Some(cmd), Some(cursor)) = (&args.on_activity, &checkpoint)
             && deadline.is_none_or(|end| Instant::now() < end)
             && let Some((from, to)) = delivery.take_ready(&log_dir)
         {
+            cursor.save(to, Some((from, delivery.origin.clone())))?;
             let (code, ms) = watch_run_on_activity(
                 cmd,
                 &room_id,
@@ -9115,7 +9256,7 @@ fn command_watch(args: WatchArgs) -> Result<Output> {
                 &delivery.origin,
                 &repo,
             );
-            delivery.finished(watch_read_max_seq(&log_dir));
+            let through = delivery.finished(&log_dir, to, watch_read_max_seq(&log_dir));
             watch_emit_delivery(
                 &room_id,
                 args.tool.as_deref(),
@@ -9125,7 +9266,8 @@ fn command_watch(args: WatchArgs) -> Result<Output> {
                 ms,
                 args.ack_file.as_deref(),
                 &repo,
-            );
+            )?;
+            cursor.save(through, None)?;
         }
     }
 
@@ -25239,7 +25381,7 @@ fn help_text() -> String {
         "  rally next --tool <tool> [--path <path>] [--role <role>] [--limit <n>] [--json]",
         "  rally projects [--register NAME | --forget NAME] [--json]",
         "  rally --project NAME <say|inbox|replies|next|routes|watch|inject|whoami|locate|enter|ack> ...",
-        "  rally inbox --tool <tool> [--global] [--limit <n>] [--json]",
+        "  rally inbox --tool <tool> [--global [--expect-project NAME]...] [--limit <n>] [--json]",
         "    open obligations addressed to <tool>; read-only, and cleared only by an ack <tool> itself authors",
         "    follow each item's ack_command; accepting a handoff keeps its work open. Age, cursor, decay, and reaper expiry never remove one.",
         "  rally locate <event-id> [--json]",

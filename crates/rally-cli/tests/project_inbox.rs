@@ -214,6 +214,15 @@ fn stopped_recipient_alert_reaches_sender_before_deadline_and_clears_on_reply() 
     assert!(next["data"]["overdue_handoffs"].is_null());
     let warnings = alerts();
     assert_eq!(warnings, next["data"]["delivery_alerts"]);
+    assert_eq!(
+        warnings,
+        run(&["inbox", "--tool", "codex:viewer"])["data"]["delivery_alerts"]
+    );
+    assert_eq!(
+        warnings,
+        run(&["inbox", "--tool", "codex:viewer", "--tool", "other:1"])["data"]["delivery_alerts_by_tool"]
+            ["codex:viewer"]
+    );
     assert_eq!(warnings[0]["event_id"], id);
     assert_eq!(warnings[0]["reason"], "recipient_stopped");
     assert_eq!(warnings[0]["retry_allowed"], false);
@@ -244,4 +253,177 @@ fn stopped_recipient_alert_reaches_sender_before_deadline_and_clears_on_reply() 
         "Acknowledged",
     ]);
     assert!(alerts().as_array().unwrap().is_empty());
+}
+
+#[test]
+fn only_claim_coverage_for_a_complete_registered_view() {
+    let a = ChannelSandbox::spawn();
+    let b = ChannelSandbox::spawn();
+    let read = |args: &[&str], ok| invoke(a.home(), a.cwd(), args, ok)["data"].clone();
+    let query = ["inbox", "--global", "--tool", "t:worker", "--limit", "1"];
+    let empty = read(&query, true);
+    assert_eq!(empty["complete"], false);
+    assert_eq!(empty["coverage"]["registered"], 0);
+    register(a.home(), b.cwd(), "peer");
+    read(&["enter", "--tool", "t:worker"], true);
+    assert_eq!(
+        read(&query, true)["coverage"]["current_room_unregistered"],
+        true
+    );
+    let expected = [
+        "inbox",
+        "--global",
+        "--tool",
+        "t:worker",
+        "--expect-project",
+        "peer",
+        "--expect-project",
+        "local",
+    ];
+    let gap = read(&expected, false);
+    assert_eq!(
+        gap["coverage"]["unregistered"],
+        serde_json::json!(["local"])
+    );
+    assert_eq!(gap["complete"], false);
+    register(a.home(), a.cwd(), "local");
+    assert_eq!(read(&expected, true)["complete"], true);
+    let send = |s: &str| {
+        read(
+            &[
+                "--project",
+                "peer",
+                "say",
+                "handoff",
+                "--tool",
+                "t:sender",
+                "--target",
+                "t:worker",
+                "--subject",
+                s,
+                "--deliver",
+                "record",
+            ],
+            true,
+        )["say"]["fact"]["event_id"]
+            .clone()
+    };
+    let first = send("first");
+    send("second");
+    let page = read(&query, true);
+    assert_eq!(page["complete"], false);
+    assert_eq!(
+        page["coverage"]["partial_pages"],
+        serde_json::json!(["peer"])
+    );
+    let command = shlex::split(page["projects"][1]["next_command"].as_str().unwrap()).unwrap();
+    assert_eq!(&command[..3], &["rally", "--project", "peer"]);
+    let next = read(
+        &command[1..]
+            .iter()
+            .filter(|x| x.as_str() != "--json")
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        true,
+    );
+    assert_eq!(
+        next["inbox"]["addressed_page"]["items"][0]["event_id"],
+        first
+    );
+}
+
+#[test]
+fn bare_targets_warn_and_revisions_cannot_cross_actors_or_run_backwards() {
+    let room = ChannelSandbox::spawn();
+    let run = |args: &[&str], ok| invoke(room.home(), room.cwd(), args, ok);
+    run(&["enter", "--tool", "t:qualified"], true);
+    let send = |recipient: &str, subject: &str| {
+        run(
+            &[
+                "say",
+                "handoff",
+                "--tool",
+                "agent:lead",
+                "--target",
+                recipient,
+                "--subject",
+                subject,
+                "--deliver",
+                "record",
+            ],
+            true,
+        )
+    };
+    let broad = send("t", "Check scope");
+    assert!(
+        broad["data"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "handoff:bare_target"),
+        "{broad}"
+    );
+    let first = send("t:qualified", "Check first revision");
+    let second = send("t:qualified", "Check second revision");
+    let id = |data: &Value| {
+        data["data"]["say"]["fact"]["event_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let replace = |sender: &str, old: &Value, new: &Value, ok| {
+        run(
+            &[
+                "retract",
+                &id(old),
+                "--tool",
+                sender,
+                "--reason",
+                "new revision",
+                "--superseded-by",
+                &id(new),
+            ],
+            ok,
+        )
+    };
+    let quarantined = run(
+        &[
+            "say",
+            "handoff",
+            "--tool",
+            "agent:lead",
+            "--target",
+            "t:qualified",
+            "--subject",
+            "Archived only",
+            "--scope",
+            "external-intake",
+            "--deliver",
+            "record",
+        ],
+        true,
+    );
+    replace("agent:lead", &first, &quarantined, false);
+    let closed = send("t:qualified", "Already closed");
+    run(
+        &[
+            "say",
+            "receipt",
+            "--tool",
+            "t:qualified",
+            "--ref",
+            &id(&closed),
+            "--subject",
+            "Answered",
+        ],
+        true,
+    );
+    replace("agent:lead", &first, &closed, false);
+    replace("agent:lead", &broad, &first, false);
+    replace("agent:lead", &second, &first, false);
+    replace("t:qualified", &first, &second, false);
+    replace("agent:lead", &first, &second, true);
+    let inbox = run(&["inbox", "--tool", "t:qualified"], true);
+    assert_eq!(inbox["data"]["inbox"]["count"], 1);
+    assert_eq!(inbox["data"]["inbox"]["items"][0]["event_id"], id(&second));
 }

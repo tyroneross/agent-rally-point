@@ -312,6 +312,7 @@ pub(crate) struct NextArgs {
 #[derive(Clone, Debug)]
 pub(crate) struct InboxArgs {
     pub(crate) global: bool,
+    pub(crate) expected_projects: Vec<String>,
     pub(crate) before: Option<i64>,
     pub(crate) json: bool,
     /// At least one; order as given (duplicates are collapsed by the command).
@@ -1890,8 +1891,13 @@ fn inbox_parser() -> impl Parser<InboxArgs> {
     let global = long("global")
         .help("Show references from registered projects")
         .switch();
+    let expected_projects = long("expect-project")
+        .help("Require a registered project in the global result. Repeat for each expected room")
+        .argument::<String>("NAME")
+        .many();
     construct!(InboxArgs {
         global,
+        expected_projects,
         json,
         tools,
         limit,

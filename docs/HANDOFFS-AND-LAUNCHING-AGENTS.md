@@ -46,11 +46,17 @@ The directory at `~/.agent-rally-point/rooms/v1/projects.json` stores names, can
 
 The global inbox reads the current addressed page from each registered room. `--limit` applies per room. Use a room's `next_before` with its project-scoped inbox for older entries. `unanswered_count` counts outstanding replies. `accepted_open` counts acknowledged or accepted work still awaiting resolution. Only the selected room supplies full message content.
 
+Pass `--expect-project NAME` once per expected room with `inbox --global`. A missing expected room returns exit code 1. An empty registry, an unregistered current room or a partial page can return exit code 0. JSON callers must check both `data.complete` and `data.coverage` before declaring the inbox clear. It is false with an empty registry, an unregistered current room, missing or unavailable projects, a partial page or a supplied cursor. Review `data.coverage` and follow each project’s `next_command` in its owning room. Global coverage is limited to local registered rooms. Supply expected names explicitly to detect omissions outside the current room.
+
+For IDs in `addressed_page.compacted_ids`, fetch the original with `rally replies --ref ID --json` in the same room. Verify the repository root, event ID and open status before evaluating evidence or routing. Recheck every routing label and the current owner. A missing label never authorizes forwarding.
+
+A bare target matches only that literal actor. If Rally reports `handoff:bare_target`, check the exact recipient before any retry. To revise an assignment, post a corrected request to the same recipient, then have the sender use `rally retract OLD --tool SENDER --reason "new revision" --superseded-by NEW`. Only a newer, open assignment from that sender to that recipient qualifies. Reconcile any effects already in progress before acting on a replacement.
+
 ## Detect a blocked handoff
 
 For a persistent worker, read `data.run.readiness`. A visible prompt is a preliminary check. `blocked` requires attention to the reported dialog. `unverified` means Rally could not confirm a prompt. Inspect the pane before proceeding. Never type a handoff into a trust or update dialog. The operator decides whether to trust a checkout.
 
-New named assignments get five minutes to acknowledge by default. Use `--ack-within 90s` or another duration to override it. New deadlines do not apply to audit records, broadcasts, open-queue work, replies or old events. Run `rally next --tool "$SENDER" --json` in the owner room, or keep `rally watch --inbox --tool "$SENDER" --json` running for continuous checks. The inbox watcher checks at least every five seconds while idle. Both expose `delivery_alerts`. The global inbox also reports these alerts by project.
+New named assignments get five minutes to acknowledge by default. Use `--ack-within 90s` or another duration to override it. New deadlines do not apply to audit records, broadcasts, open-queue work, replies or old events. Run `rally next --tool "$SENDER" --json` in the owner room, or keep `rally watch --inbox --tool "$SENDER" --json` running for continuous checks. The inbox watcher checks at least every five seconds while idle. Both expose `delivery_alerts`. The global inbox also reports these alerts by project. Local `inbox` returns `data.delivery_alerts` when there are warnings, or `data.delivery_alerts_by_tool` when reading several actors.
 
 A stopped or unreachable managed worker can trigger an alert before the deadline, including after acceptance. Check the original ID and outstanding effects before any reassignment. Alerts never replay or transfer work. Check for a linked response with `rally replies --ref "$ID" --json`. Withdraw an obsolete assignment before issuing a replacement.
 
@@ -359,7 +365,15 @@ rally watch --on-activity '<adapter command>' --ack-file .rally/watch-acks.jsonl
 - `--ack-file` records each local invocation. `exited_ok` means exit zero.
   Treat `uncertain` as a possible external effect. The watcher never retries
   that invocation automatically. Require the receiver's reply for acceptance.
-  Keep the file outside `.rally/log/`. Pending notifications are in memory.
+  Keep the file outside `.rally/log/`. Continuous callbacks keep a checkpoint
+  in `.rally/watch-delivery-*.json` per actor and command. First launch starts
+  at the log head. Restarting the same callback recovers unattempted changes,
+  including any throttled range. An interrupted attempt emits an uncertain
+  outcome instead of repeating the invocation. Only one watcher may run each
+  actor and command pair. A changed command starts a new checkpoint.
+  If the acknowledgement file becomes unwritable, the watcher stops and
+  keeps the attempted range. Restore the file and restart the same callback
+  to record the uncertain outcome. Deduplicate receipts by iteration range.
   On startup or after a gap, reconcile `rally inbox --tool <id> --json`,
   page with `--before` and deduplicate by original event ID before acting.
 - Regular installations can build `cargo build -p rally-cli --no-default-features`
@@ -404,7 +418,7 @@ rally replies --ref "$ID" --progress-within 10m --json
 
 For a completed review, the receiver can post a linked artifact with real evidence. A receipt alone can close the ledger item, so reserve receipts for acknowledgments that end the obligation. Use typed acceptance to keep unfinished work visible.
 
-Read `data.replies.rows[].assignment` for a named handoff. The original event and counted reply history remain authoritative. The sender sets the ACK deadline once. The observer chooses the progress window per query (1 second through 7 days). Omitting that option disables progress alarms. Timestamps come from ledger facts. They cannot establish when the model first generated output.
+Read `data.replies.rows[].assignment` for a named handoff. The original event and counted reply history remain authoritative. The sender sets the ACK deadline once. The observer chooses the progress window per query (1 second through 7 days). Omitting that option disables progress alarms for that replies query. Sender monitors independently flag ten minutes of silence after acknowledgement or acceptance. Timestamps come from ledger facts. They cannot establish when the model first generated output.
 
 | Diagnosis | Recovery |
 |---|---|

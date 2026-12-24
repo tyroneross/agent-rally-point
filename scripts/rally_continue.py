@@ -17,7 +17,7 @@ import time
 
 
 def report(status, **fields):
-    print(json.dumps(dict(status=status, **fields)), flush=True)
+    print(json.dumps(dict(status=status, observed_at_ms=time.time_ns() // 1_000_000, **fields)), flush=True)
 
 
 def read(*args):
@@ -93,15 +93,37 @@ def invoke(args, request):
             raise
 
 
+def assignments(args, refs):
+    # A single snapshot per batch, scoped again by original ID and endpoints.
+    data = read("replies", *("--ref=" + ref for ref in refs), "--progress-within",
+                f"{getattr(args, 'progress_seconds', 600)}s")
+    return {row["event_id"]: row["assignment"] for row in data["replies"]["rows"]
+            if row.get("event_id") in refs and (row.get("fact") or {}).get("tool") == args.sender
+            and row["fact"].get("target") == args.tool and row.get("assignment")}
+
+
 def assignment(args, ref):
-    rows = read("replies", "--ref", ref)["replies"]["rows"]
-    if len(rows) != 1:
-        return None
-    row = rows[0]
-    if (row["event_id"] == ref and row["fact"]["tool"] == args.sender
-            and row["fact"]["target"] == args.tool):
-        return row["assignment"]
-    return None
+    return assignments(args, [ref]).get(ref)
+
+
+def observe(db, ref, current, initial=False):
+    """A client decision suppresses re-execution, never ownership checks."""
+    diagnosis = current["diagnosis"] if current else "lookup_failed"
+    attention = diagnosis in ("awaiting_ack", "ack_overdue", "progress_overdue",
+                              "clock_invalid", "closed_without_evidence",
+                              "receiver_unconfirmed", "lookup_failed")
+    action = current.get("next_action") if current else "inspect_effects"
+    if diagnosis == "awaiting_ack":
+        action = "confirm_receiver_reply"
+    event = dict(event_id=ref, diagnosis=diagnosis, attention_required=attention,
+                 retry_allowed=False, next_action=action)
+    old = db.execute("SELECT diagnosis FROM observations WHERE ref=?", (ref,)).fetchone()
+    if initial or old != (diagnosis,):
+        # Repeating a notice after a crash is safe. Losing it is not.
+        # The wakes record already prevents repeating the client invocation.
+        report("handled" if initial else "assignment_update", **event)
+        with db:
+            db.execute("INSERT OR REPLACE INTO observations VALUES (?,?)", (ref, diagnosis))
 
 
 def recover(args, db, ref, **details):
@@ -121,6 +143,10 @@ def recover(args, db, ref, **details):
 
 def reconcile(args, db, page):
     active = None
+    db.execute("CREATE TABLE IF NOT EXISTS observations(ref TEXT PRIMARY KEY,diagnosis TEXT)")
+    # An inbox item can disappear on a bare receipt. Keep its last observed
+    # state until an exact read establishes why it left the addressed page.
+    db.execute("CREATE TABLE IF NOT EXISTS monitor_cursor(slot INTEGER PRIMARY KEY,last_ref TEXT)")
     for fact in addressed(args.tool, page):
         if (fact["kind"] != "handoff" or fact.get("target") != args.tool
                 or fact.get("tool") != args.sender or fact.get("ref")):
@@ -129,6 +155,10 @@ def reconcile(args, db, page):
         previous = db.execute("SELECT state, dependency FROM wakes WHERE ref=?", (ref,)).fetchone()
         if previous:
             state, dependency = previous
+            if state == "handled":
+                if not db.execute("SELECT 1 FROM observations WHERE ref=?", (ref,)).fetchone():
+                    with db:
+                        db.execute("INSERT OR IGNORE INTO observations VALUES (?, 'pending')", (ref,))
             if state != "waiting":
                 continue
             if active is None:
@@ -140,7 +170,8 @@ def reconcile(args, db, page):
         # A buffered watch page may predate the last invocation.
         current = assignment(args, ref)
         diagnosis = current["diagnosis"] if current else None
-        review = diagnosis in ("ack_overdue", "acknowledged", "progress_overdue")
+        review = (diagnosis in ("ack_overdue", "acknowledged", "progress_overdue")
+                  or (diagnosis == "accepted" and not previous))
         if not review and diagnosis not in ("awaiting_ack", "accepted"):
             continue
         # Commit before invoking. An uncertain side effect requires reconciliation.
@@ -166,8 +197,41 @@ def reconcile(args, db, page):
             continue
         with db:
             db.execute("UPDATE wakes SET state=?,dependency=? WHERE ref=?", (state, dependency, ref))
+            if state == "handled":
+                db.execute("INSERT OR REPLACE INTO observations VALUES (?, 'pending')", (ref,))
         active = None
-        report(state, event_id=ref, dependency=dependency)
+        if state == "handled":
+            # Never turn a read error after a decision into a second invocation.
+            try:
+                result = assignment(args, ref)
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                result = None
+            observe(db, ref, result, initial=True)
+        else:
+            report(state, event_id=ref, dependency=dependency)
+
+    # Two batches per pass, round-robin, including IDs absent from this page.
+    # Persist the position so a restart cannot keep favoring the first batch.
+    last = db.execute("SELECT last_ref FROM monitor_cursor WHERE slot=1").fetchone()
+    query = """SELECT ref FROM observations WHERE ref > ? AND diagnosis IN
+               ('pending','lookup_failed','awaiting_ack','ack_overdue','acknowledged',
+                'accepted','progress_overdue','clock_invalid') ORDER BY ref LIMIT 65"""
+    refs = [r[0] for r in db.execute(query, (last[0] if last else "",))]
+    if not refs and last and last[0]:
+        refs = [r[0] for r in db.execute(query, ("",))]
+    for start in range(0, min(len(refs), 64), 32):
+        batch = refs[start:start + 32]
+        try:
+            results = assignments(args, batch)
+        except (OSError, KeyError, ValueError, subprocess.SubprocessError) as exc:
+            report("monitor_error", error=type(exc).__name__, count=len(batch))
+            results = {}
+        for ref in batch:
+            observe(db, ref, results.get(ref))
+    if len(refs) > 64 or (last and last[0]):
+        with db:
+            db.execute("INSERT OR REPLACE INTO monitor_cursor VALUES (1,?)",
+                       (refs[63] if len(refs) > 64 else "",))
 
 
 def watch(args, db):
@@ -202,12 +266,16 @@ def main():
     parser.add_argument("--tool")
     parser.add_argument("--enrollment", help="exact ID from --service list")
     parser.add_argument("--sender")
+    parser.add_argument("--progress-seconds", type=int, default=600,
+                        help="alert after this many seconds without a receiver checkpoint (default 600)")
     parser.add_argument("--idle-seconds", type=int, default=900,
                         help="maximum silence between decision client progress frames (default 900)")
     parser.add_argument("--service", choices=("install", "status", "uninstall", "list", "migrate"),
                         help="manage an opt-in macOS login worker")
     parser.add_argument("client", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if not 1 <= args.progress_seconds <= 604800:
+        parser.error("--progress-seconds must be between 1 and 604800")
     if not 1 <= args.idle_seconds <= 2147483:
         parser.error("--idle-seconds must be a positive interval supported by the selector")
     if args.client[:1] == ["--"]:
