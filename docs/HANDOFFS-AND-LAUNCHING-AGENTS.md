@@ -58,6 +58,8 @@ For a persistent worker, read `data.run.readiness`. A visible prompt is a prelim
 
 New named assignments get five minutes to acknowledge by default. Use `--ack-within 90s` or another duration to override it. New deadlines do not apply to audit records, broadcasts, open-queue work, replies or old events. Run `rally next --tool "$SENDER" --json` in the owner room, or keep `rally watch --inbox --tool "$SENDER" --json` running for continuous checks. The inbox watcher checks at least every five seconds while idle. Both expose `delivery_alerts`. The global inbox also reports these alerts by project. Local `inbox` returns `data.delivery_alerts` when there are warnings, or `data.delivery_alerts_by_tool` when reading several actors.
 
+When you repeat `--tool`, direct reads and daemon batches check sender alerts before applying `--before` and `--limit`. A sender can see an overdue alert for a self-addressed handoff on another page. Older daemons and batches that exceed the wire limits fall back to separate reads per actor. Those reads can omit alerts for self-addressed handoffs outside the page. Check a specific handoff with `rally replies --ref "$ID" --json` before treating it as closed.
+
 A stopped or unreachable managed worker can trigger an alert before the deadline, including after acceptance. Check the original ID and outstanding effects before any reassignment. Alerts never replay or transfer work. Check for a linked response with `rally replies --ref "$ID" --json`. Withdraw an obsolete assignment before issuing a replacement.
 
 ## Automatic delivery on macOS

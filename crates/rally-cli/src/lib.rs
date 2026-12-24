@@ -966,6 +966,20 @@ fn resolve_watchdog_timeout(args: &[String]) -> Duration {
         return Duration::from_secs(30);
     }
 
+    // A single inbox is hook-sized. Larger foreground actor sets may
+    // require separate scoped reads on older daemons and oversized rooms.
+    if args.first().is_some_and(|a| a == "inbox") {
+        let tools = args
+            .iter()
+            .filter(|a| *a == "--tool" || a.starts_with("--tool="))
+            .count();
+        if tools > 1 {
+            return Duration::from_millis(
+                DEFAULT_WATCHDOG_TIMEOUT_MS + 100 * (tools.min(MAX_INBOX_TOOLS) as u64 - 1),
+            );
+        }
+    }
+
     // (2) Keep inject's watchdog large enough for an explicitly requested ACK
     // wait. Ordinary handoffs return pending without consuming this budget.
     if first_positional_is_inject(args) {
@@ -6140,21 +6154,20 @@ fn command_inbox(args: cli::InboxArgs) -> Result<Output> {
         return Ok(Output::new(args.json, text, body));
     }
 
-    // Many tools, one store open. A direct store projects ONE snapshot and
-    // narrows a copy per tool — the same `for_obligation_target` the single
-    // form runs, so each entry equals what `--tool <that one>` returns. A
-    // daemon-routed store keeps the per-target wire op (its full-snapshot reply
-    // is bounded and could fail where a narrowed one succeeds), but every
-    // request rides the connection this process already opened.
+    // Share one snapshot and row-size cache, then narrow independently.
+    // Older daemons and batches over the wire limit keep per-target reads.
     let tools = args.tools.into_iter().collect::<BTreeSet<_>>();
-    let (base, mut delivery_alerts_by_tool) = match &room {
-        RoomStore::Direct(direct) => {
-            let snapshot = direct.snapshot()?;
+    let batch = match &room {
+        RoomStore::Direct(direct) => Some(direct.snapshot()?),
+        RoomStore::Routed(routed) => routed.inbox_batch(&tools)?,
+    };
+    let (base, mut delivery_alerts_by_tool) = match batch {
+        Some(snapshot) => {
             let alerts =
                 sender_alerts::collect_for(&room, &snapshot, |sender| tools.contains(sender))?;
             (Some(snapshot.inbox_reader()), alerts)
         }
-        RoomStore::Routed(_) => (None, BTreeMap::new()),
+        None => (None, BTreeMap::new()),
     };
     let mut inboxes = BTreeMap::new();
     let mut errors = BTreeMap::new();
@@ -17045,6 +17058,41 @@ mod tests {
             assert!(
                 !first_positional_is_long_running_watch(&a),
                 "only the `watch` subcommand itself may bypass: {a:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_inbox_budget_respects_explicit_limits() {
+        assert_eq!(
+            resolve_watchdog_timeout(&argv(&[
+                "inbox",
+                "--tool",
+                "one",
+                "--tool=two",
+                "--timeout-ms=500"
+            ])),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            resolve_watchdog_timeout(&argv(&[
+                "inbox",
+                "--tool",
+                "one",
+                "--tool=two",
+                "--timeout-ms",
+                "700"
+            ])),
+            Duration::from_millis(700)
+        );
+        if std::env::var_os("RALLY_HOOK_TIMEOUT_MS").is_none() {
+            assert_eq!(
+                resolve_watchdog_timeout(&argv(&["inbox", "--tool", "one"])),
+                Duration::from_millis(DEFAULT_WATCHDOG_TIMEOUT_MS)
+            );
+            assert!(
+                resolve_watchdog_timeout(&argv(&["inbox", "--tool", "one", "--tool=two"]))
+                    > Duration::from_millis(DEFAULT_WATCHDOG_TIMEOUT_MS)
             );
         }
     }

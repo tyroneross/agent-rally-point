@@ -478,9 +478,37 @@ mod imp {
                 let projection = projection.clone();
                 let root = store.repo_root().to_path_buf();
                 Box::new(move || {
-                    let snapshot = project()
-                        .map_err(rally_to_wire)?
-                        .snapshot
+                    let mut snapshot = project().map_err(rally_to_wire)?.snapshot;
+                    if let Some(batch) = projection.as_ref().map(|p| &p.inbox_targets)
+                        && (2..=crate::MAX_INBOX_TOOLS).contains(&batch.len())
+                    {
+                        // The inbox is read-only. Pending wake intents belong to
+                        // next's coalescing guard, never to an inbox listing.
+                        snapshot.pending_wakes.clear();
+                        snapshot
+                            .open_obligations
+                            .retain(|f| f.target.as_ref().is_some_and(|t| batch.contains(t)));
+                        // An oversized batch must fall back to independent pages.
+                        // Never use an ordinary room snapshot: it strips obligations.
+                        let mut wire = serde_json::Value::Null;
+                        if snapshot.open_queue_full_later_done.len()
+                            <= store::MAX_WIRE_OPEN_OBLIGATIONS
+                            && let Ok(mut value) = snapshot_to_wire(&snapshot)
+                        {
+                            value["__inbox_batch_done"] =
+                                serde_json::json!(snapshot.open_queue_full_later_done);
+                            if serde_json::to_vec(&value)
+                                .is_ok_and(|v| v.len() + 4096 < MAX_LINE_BYTES)
+                            {
+                                wire = value;
+                            }
+                        }
+                        return Ok(StoreOk::Snapshot {
+                            snapshot: wire,
+                            fingerprint: None,
+                        });
+                    }
+                    let snapshot = snapshot
                         .for_obligation_page_at(&tool, row_limit, projection.as_ref(), Some(&root))
                         .map_err(rally_to_wire)?;
                     Ok(StoreOk::Snapshot {
@@ -2744,6 +2772,11 @@ mod imp {
         }
 
         #[test]
+        fn routed_inbox_batch_preserves_addressed_rows_and_per_actor_limits() {
+            check_addressed_paging_dispatch(75);
+        }
+
+        #[test]
         fn routed_snapshots_survive_more_than_one_thousand_distinct_obligations() {
             check_addressed_paging_dispatch(1_025);
         }
@@ -2824,6 +2857,44 @@ mod imp {
                 "ordinary routed snapshot failed under obligation flood: {normal:?}"
             );
 
+            let mut inbox_targets = vec!["codex:receiver".to_string()];
+            inbox_targets.extend((1..75).map(|n| format!("agent:{n}")));
+            let batch = dispatch_one(
+                &mut store,
+                canonical_repo_root(&repo_root).as_str(),
+                StoreRequest::new(
+                    Some(engagement.to_string()),
+                    StoreOp::SnapshotForObligationTarget {
+                        tool: "codex:receiver".into(),
+                        row_limit: 1,
+                        include_archived: false,
+                        projection: Some(rally_protocol::store_wire::CallerProjectionRequest {
+                            inbox_targets,
+                            ..Default::default()
+                        }),
+                    },
+                ),
+            );
+            let StoreResponse::Ok(StoreOk::Snapshot { snapshot, .. }) = batch else {
+                panic!("batch failed: {batch:?}");
+            };
+            if count == 75 {
+                assert!(snapshot["__inbox_batch_done"].is_array());
+                let read = crate::store::snapshot_from_wire_value(snapshot)
+                    .unwrap()
+                    .inbox_reader();
+                let first =
+                    read("codex:receiver", 32, &Default::default(), repo_root.path()).unwrap();
+                assert_eq!(first.open_obligations_total, 75);
+                assert_eq!(first.open_obligations.len(), 32);
+                let other = read("agent:1", 32, &Default::default(), repo_root.path()).unwrap();
+                assert_eq!(other.open_obligations_total, 0);
+            } else {
+                assert!(
+                    snapshot.is_null(),
+                    "over-limit batches must request per-target reads"
+                );
+            }
             let targeted = dispatch_one(
                 &mut store,
                 canonical_repo_root(&repo_root).as_str(),
