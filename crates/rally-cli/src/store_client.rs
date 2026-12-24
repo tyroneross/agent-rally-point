@@ -984,6 +984,40 @@ impl RoutedRoomStore {
         }
     }
 
+    pub(crate) fn inbox_batch(
+        &self,
+        tools: &std::collections::BTreeSet<String>,
+    ) -> Result<Option<RoomSnapshot>> {
+        let Some(first) = tools.first().filter(|_| tools.len() > 1) else {
+            return Ok(None);
+        };
+        let response = self.dispatch(StoreOp::SnapshotForObligationTarget {
+            tool: first.clone(),
+            row_limit: 1,
+            include_archived: false,
+            projection: Some(rally_protocol::store_wire::CallerProjectionRequest {
+                inbox_targets: tools.iter().cloned().collect(),
+                ..Default::default()
+            }),
+        });
+        let mut snapshot = match response {
+            Ok(StoreOk::Snapshot { snapshot, .. }) => snapshot,
+            Err(RallyError::CallerProjectionTooLarge { .. }) => return Ok(None),
+            Err(err) => return Err(err),
+            _ => return Err(unexpected_reply("inbox_batch")),
+        };
+        let Some(done) = snapshot
+            .as_object_mut()
+            .and_then(|o| o.remove("__inbox_batch_done"))
+        else {
+            return Ok(None);
+        };
+        let mut base = snapshot_from_value(snapshot)?;
+        base.open_queue_full_later_done =
+            serde_json::from_value(done).map_err(RallyError::json("decode inbox activity"))?;
+        Ok(Some(base))
+    }
+
     pub(crate) fn snapshot_for_obligation_page(
         &self,
         tool: &str,
