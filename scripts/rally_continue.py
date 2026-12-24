@@ -21,7 +21,22 @@ def report(status, **fields):
 
 
 def read(*args):
-    result = subprocess.run(["rally", *args, "--json"], capture_output=True, check=True)
+    # SIGTERM can arrive inside Popen, before run() owns the child. Let the
+    # bounded lookup finish and reap it before releasing the host lock.
+    stopping = False
+
+    def request_stop(*_):
+        nonlocal stopping
+        stopping = True
+
+    previous = signal.signal(signal.SIGTERM, request_stop)
+    try:
+        result = subprocess.run(["rally", *args, "--json"], capture_output=True,
+                                check=True, timeout=30)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        if stopping:
+            raise SystemExit(0)
     return json.loads(result.stdout)["data"]
 
 
@@ -131,7 +146,7 @@ def recover(args, db, ref, **details):
     # Never ask the execution client to repeat an interrupted invocation.
     try:
         current = assignment(args, ref)
-    except (KeyError, ValueError, OSError, subprocess.CalledProcessError):
+    except (KeyError, ValueError, OSError, subprocess.SubprocessError):
         current = None
     if current and current["diagnosis"] in ("result_reported", "late_result"):
         with db:
@@ -248,7 +263,7 @@ def watch(args, db):
                         reconcile(args, db, event["page"])
                         if time.monotonic() - started >= delay:
                             delay = 1
-            except (ValueError, KeyError, subprocess.CalledProcessError) as error:
+            except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
                 report("read_error", error=type(error).__name__)
             finally:
                 stream.terminate()

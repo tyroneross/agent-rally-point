@@ -70,6 +70,26 @@ else:
             self.assertEqual(event["status"], expected, event)
         return event
 
+    def test_stop_during_lookup_waits_for_child(self):
+        from unittest.mock import patch
+        sys.path.insert(0, str(ROOT / "scripts"))
+        self.addCleanup(sys.path.pop, 0)
+        import rally_continue as host
+
+        previous = signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        handler = signal.getsignal(signal.SIGTERM)
+        completed = []
+
+        def interrupt(*args, **kwargs):
+            signal.raise_signal(signal.SIGTERM)
+            completed.append(kwargs["timeout"])
+
+        with patch.object(host.subprocess, "run", interrupt), self.assertRaises(SystemExit):
+            host.read("replies")
+        self.assertEqual(completed, [30])
+        self.assertIs(signal.getsignal(signal.SIGTERM), handler)
+
     def test_idle_limit_resets_only_on_progress(self):
         from types import SimpleNamespace
         sys.path.insert(0, str(ROOT / "scripts"))
