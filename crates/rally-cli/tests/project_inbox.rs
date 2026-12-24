@@ -10,6 +10,7 @@ fn invoke(home: &Path, cwd: &Path, args: &[&str], ok: bool) -> Value {
         .current_dir(cwd)
         .env("HOME", home)
         .env_remove("PWD")
+        .env_remove("GITHUB_RUN_ID")
         .env_remove("RALLY_NO_GLOBAL_INDEX")
         .env_remove("RALLY_GLOBAL_INDEX")
         .args(args)
