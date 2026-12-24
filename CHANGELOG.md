@@ -9,6 +9,51 @@ All notable changes to Agent Rally Point are documented here.
 
 Rally now points ledger-only wakeups to the queued directive, distinguishes a refused daemon connection from a timeout and supports selecting one expired lease. Fresh sessions can recover work from a handoff. See the [decisions and evidence](docs/DECISIONS.md).
 
+### Fixed — `rally say release --ref` closes only the claim it names
+
+Releasing your own claim with `--ref <claim> --run <id>`, or by `--path` when the
+claim carried `--run`, was refused with another lane's claim id, because the
+release also covered every claim in the same run. Only the named claim closes
+now; the run and step are kept in the release's evidence as `release_scope:`.
+Naming a path that a different active claim holds is refused and releases
+nothing. A path release from another session of the same tool id names the
+owning session instead of calling your own id a peer. Ownership rules are
+unchanged. `rally dag` still shows the run, step and parent step given on the
+release.
+
+`rally say release --path` closes only claims that cover a named path. It used
+to close every claim that shared any entry with one of them. A claim still
+closes whole, so a `released-unnamed-scope` warning lists other entries it
+freed.
+
+`rally stop`, managed task completion and `rally check liveness --enforce` were
+refused the same way when a live peer shared the run or a `shared_read:`
+resource, which left the claims open; they now release them. `--ref-standby`
+belongs to `rally say wake` and is refused on a release.
+
+### Changed — `rally stop` keeps the claims of a worker it could not stop
+
+When the target cannot be verified (a tmux pane in copy mode, a failed binding,
+an unreachable backend), `rally stop` still closes the registration without
+stopping anything. It used to release the worker's claims as well, so another
+agent could take files the worker was still editing. The claims now stay until
+the worker releases them or they become reclaimable, unless the backend is
+confirmed gone. `rally run` and `rally adopt` do not reuse the identity of such
+a session, or of a closed one that still holds claims: they take the next number
+and refuse that `--session-id`.
+
+A tmux target that Rally cannot look up, such as `name:0.0`, a name prefix or a
+window name, is now `unknown` instead of `stale` in `rally sessions`, so it is
+neither reaped nor taken as proof that its worker is gone.
+
+### Changed — `rally locate` accepts a unique id prefix and reports misses
+
+`data.locate` gains `found` and `ambiguous`, plus `candidates` (up to 10 full
+ids) when a match is ambiguous. A match is ambiguous when several different
+events match or when a room could not be searched. A full id that matches one
+event is still returned when a room could not be searched, with
+`ambiguous: true`. A miss still exits 0 with `ok: true` and `located: null`.
+
 ### Added — a repository can name gitignored paths that worktree cleanup may discard
 
 Worktree cleanup (`rally stop`, `rally worktree gc --apply`) retains a merged

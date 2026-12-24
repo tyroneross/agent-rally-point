@@ -2,7 +2,7 @@ use rally_time::TimestampExt as _;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -52,7 +52,17 @@ pub(crate) struct LocatedRecord {
 
 #[derive(Clone, Debug, JsonSchema, Serialize)]
 pub(crate) struct LocateData {
+    /// The id or prefix as requested; `located.fact.event_id` is the full id.
     pub(crate) event_id: String,
+    /// `located` holds the matching event. A miss is still `ok:true`: check this.
+    pub(crate) found: bool,
+    /// The match is not confirmed as the only one: several events match, or a
+    /// room could not be searched (see `warnings`). `located` is then set only
+    /// for a full id that matched one event.
+    pub(crate) ambiguous: bool,
+    /// Full ids that match when `ambiguous`, at most [`MAX_LOCATE_CANDIDATES`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) candidates: Vec<String>,
     pub(crate) located: Option<LocatedRecord>,
     /// Reply status when the located fact is a handoff, a blocker, or an
     /// addressed requires-ack artifact: who answered, how, and when.
@@ -328,29 +338,132 @@ fn refresh_room_index_at(
     write_room_index_at(path, &index)
 }
 
+const MAX_LOCATE_CANDIDATES: usize = 10;
+
 pub(crate) fn locate(event_id: &str) -> Result<LocateData> {
     let current = repo_root()?;
     let mut warnings = Vec::new();
-    let rooms = known_rooms_with_current(&current, &mut warnings)?;
-    for room in rooms {
-        if crate::projects::pinned() && room.repo_root != current {
-            continue;
+    let mut rooms = known_rooms_with_current(&current, &mut warnings)?;
+    if crate::projects::pinned() {
+        rooms.retain(|room| room.repo_root == current);
+    }
+    let mut hits = distinct_events(&rooms, &current, event_id, &mut warnings)?;
+    // An exact id in any room wins over a prefix in an earlier one.
+    let exact = !hits.is_empty();
+    let mut candidates = BTreeSet::new();
+    if exact {
+        candidates.insert(event_id.to_string());
+    } else if !event_id.is_empty() {
+        for room in &rooms {
+            let ids = search_room(room, &current, &mut warnings, |store| {
+                store.event_ids_with_prefix(event_id, MAX_LOCATE_CANDIDATES)
+            })?;
+            candidates.extend(ids.unwrap_or_default());
         }
-        if let Some((record, reply)) = locate_in_room(&room, event_id, &mut warnings)? {
-            return Ok(LocateData {
-                event_id: event_id.to_string(),
-                located: Some(record),
-                reply,
-                warnings,
-            });
+        if candidates.len() == 1
+            && let Some(full_id) = candidates.first()
+        {
+            hits = distinct_events(&rooms, &current, full_id, &mut warnings)?;
         }
+    }
+    // Every warning raised above means that some room was not searched, and an
+    // unsearched room may hold another match.
+    let unique = hits.len() == 1 && warnings.is_empty();
+    if hits.len() > 1 {
+        let holders: Vec<String> = hits
+            .iter()
+            .filter_map(|(record, _)| record.repo_root.as_ref())
+            .map(|root| root.display().to_string())
+            .collect();
+        warnings.push(warning_count(
+            "event_id_collision",
+            format!(
+                "different events share this id in rooms: {}",
+                holders.join(", ")
+            ),
+            holders.len(),
+        ));
+        hits.clear();
+    }
+    // A full id still returns its event when a room was not searched.
+    let (located, reply) = hits.pop().filter(|_| unique || exact).unzip();
+    let ambiguous = !unique && !candidates.is_empty();
+    if !ambiguous {
+        candidates.clear();
     }
     Ok(LocateData {
         event_id: event_id.to_string(),
-        located: None,
-        reply: None,
+        found: located.is_some(),
+        ambiguous,
+        candidates: candidates.into_iter().take(MAX_LOCATE_CANDIDATES).collect(),
+        located,
+        reply: reply.flatten(),
         warnings,
     })
+}
+
+type LocatedHit = (LocatedRecord, Option<crate::store::ReplyState>);
+
+/// The different events with this exact id across `rooms`. A copy of one event
+/// (imported or migrated) differs only in its room's `seq` and counts once.
+fn distinct_events(
+    rooms: &[KnownRoom],
+    current: &Path,
+    event_id: &str,
+    warnings: &mut Vec<DiscoveryWarning>,
+) -> Result<Vec<LocatedHit>> {
+    let mut hits: Vec<LocatedHit> = Vec::new();
+    let mut seen = Vec::new();
+    for room in rooms {
+        let hit = search_room(room, current, warnings, |store| {
+            locate_in_room(room, store, event_id)
+        })?;
+        let Some(hit) = hit.flatten() else {
+            continue;
+        };
+        let mut content = serde_json::to_value(&hit.0.fact)
+            .map_err(RallyError::json("compare located events"))?;
+        content["seq"] = Value::Null;
+        if !seen.contains(&content) {
+            seen.push(content);
+            hits.push(hit);
+        }
+    }
+    Ok(hits)
+}
+
+/// Read one room, or record once that it could not be searched. Only a failure
+/// of the current room is an error.
+fn search_room<T>(
+    room: &KnownRoom,
+    current: &Path,
+    warnings: &mut Vec<DiscoveryWarning>,
+    read: impl FnOnce(&RoomStore) -> Result<T>,
+) -> Result<Option<T>> {
+    let outcome =
+        try_open_indexed_room(room).and_then(|store| store.as_ref().map(read).transpose());
+    let (code, message) = match outcome {
+        Ok(Some(value)) => return Ok(Some(value)),
+        Ok(None) => (
+            "room_missing",
+            format!(
+                "indexed room is missing facts db: {}",
+                room.facts_db.display()
+            ),
+        ),
+        Err(err) if room.repo_root == absolute_path(current) => return Err(err),
+        Err(err) => (
+            "room_unreadable",
+            format!("failed to search {}: {err}", room.repo_root.display()),
+        ),
+    };
+    if !warnings
+        .iter()
+        .any(|known| known.path.as_ref() == Some(&room.facts_db))
+    {
+        warnings.push(warning(code, message, Some(room.facts_db.clone())));
+    }
+    Ok(None)
 }
 
 /// Derive a high-level rollup across all known repo rooms.
@@ -588,12 +701,9 @@ fn known_room_for_current(current: &Path) -> Result<KnownRoom> {
 
 fn locate_in_room(
     room: &KnownRoom,
+    store: &RoomStore,
     event_id: &str,
-    warnings: &mut Vec<DiscoveryWarning>,
-) -> Result<Option<(LocatedRecord, Option<crate::store::ReplyState>)>> {
-    let Some(store) = open_indexed_room(room, warnings)? else {
-        return Ok(None);
-    };
+) -> Result<Option<LocatedHit>> {
     // Point read through the event-id index (routed: one bounded daemon op),
     // never the whole ledger. First match in seq order, as before.
     let Some(fact) = store.facts_by_event_id(event_id)?.into_iter().next() else {
@@ -684,29 +794,6 @@ fn try_open_indexed_room(room: &KnownRoom) -> Result<Option<RoomStore>> {
         return Ok(None);
     }
     RoomStore::open_existing_at(room.repo_root.clone())
-}
-
-/// Opens an indexed room, pushing a per-item `room_missing` warning when the
-/// facts db is absent. Only use this in non-looping contexts (e.g. `locate`)
-/// where at most one stale entry will be encountered per call.
-fn open_indexed_room(
-    room: &KnownRoom,
-    warnings: &mut Vec<DiscoveryWarning>,
-) -> Result<Option<RoomStore>> {
-    match try_open_indexed_room(room)? {
-        Some(store) => Ok(Some(store)),
-        None => {
-            warnings.push(warning(
-                "room_missing",
-                format!(
-                    "indexed room is missing facts db: {}",
-                    room.facts_db.display()
-                ),
-                Some(room.facts_db.clone()),
-            ));
-            Ok(None)
-        }
-    }
 }
 
 pub(crate) fn read_room_index_at(path: &Path) -> Result<RoomIndex> {

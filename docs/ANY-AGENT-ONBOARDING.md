@@ -619,7 +619,8 @@ Historical records without either binding field remain unbound; replace them
 with newly bound sessions before relying on identity protection.
 `rally stop` can close a failed registration. When its target identity cannot
 be verified, it sends no stop command and retains worktree/task files; the
-response explicitly reports that the backend was not stopped.
+response explicitly reports that the backend was not stopped. The worker's
+claims stay too, unless its backend is confirmed gone.
 Pane existence does not establish host prompt readiness.
 
 Small messages queue clear, bracketed paste and submit in one tmux command.

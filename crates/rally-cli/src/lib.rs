@@ -4468,6 +4468,20 @@ fn command_say(args: SayArgs) -> Result<Output> {
     // Merge lineage into scope (before external-intake check, which runs later).
     scope.extend(lineage_scope);
 
+    if kind == FactKind::Release && args.ref_standby.is_some() {
+        return Err(RallyError::Usage(
+            "--ref-standby acknowledges a standby on `rally say wake`; to release a claim use --ref <claim-id>"
+                .to_string(),
+        ));
+    }
+    if kind == FactKind::Release
+        && let Some(ref_id) = args.ref_id.as_deref()
+    {
+        refuse_release_of_a_second_claim(&room, ref_id, &scope)?;
+        // `--ref` alone decides what closes; the caller's entries are evidence.
+        resource_scope::record_release_scope(&mut evidence, std::mem::take(&mut scope));
+    }
+
     // #6 source-grounding: at claim, snapshot content hashes of all claimed file
     // paths and store them as `claimhash:<rel>=<hash>` in evidence.
     let repo_root_for_grounding = repo_root().ok();
@@ -5178,6 +5192,54 @@ fn protocol_evidence<'a>(fact: &'a Fact, name: &str) -> Option<&'a str> {
         .find_map(|entry| entry.strip_prefix(&prefix))
 }
 
+/// Refuse `say release --ref A` when a named path is not part of A but is held
+/// by another active claim: the command names two claims, and closing either
+/// one silently would be a guess. A path nobody else holds is harmless.
+fn refuse_release_of_a_second_claim(
+    room: &RoomStore,
+    ref_id: &str,
+    scope: &[String],
+) -> Result<()> {
+    let resources = || {
+        scope
+            .iter()
+            .filter(|s| !resource_scope::is_lineage_or_marker_scope(s))
+    };
+    if resources().next().is_none() {
+        return Ok(());
+    }
+    // A ref that is unknown, closed or not a claim is refused, with its own
+    // message, by the append.
+    let Some(named) = room
+        .facts_by_event_id(ref_id)?
+        .into_iter()
+        .find(|fact| fact.kind == FactKind::Claim)
+    else {
+        return Ok(());
+    };
+    let outside: Vec<&String> = resources().filter(|s| !named.scope.contains(s)).collect();
+    if outside.is_empty() {
+        return Ok(());
+    }
+    let snapshot = room.snapshot()?;
+    for entry in outside {
+        if let Some(other) = snapshot
+            .active_claims
+            .iter()
+            .find(|c| c.event_id != ref_id && c.scope.contains(entry))
+        {
+            return Err(RallyError::Usage(format!(
+                "release refused: {entry} is not part of claim {ref_id}; it is held by claim {} \
+                 (owner {}). Nothing was released. Drop the path to release {ref_id}, or name \
+                 the other claim with --ref if it is yours.",
+                other.event_id,
+                other.tool.as_deref().unwrap_or("<unknown>"),
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn resolve_referenced_handoff_binding(
     room: &RoomStore,
     tool: &str,
@@ -5567,26 +5629,65 @@ fn command_release_by_path(
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        let live_hint = if blocking_live.is_empty() {
-            String::new()
-        } else {
-            let owners: Vec<String> = blocking_live
-                .iter()
-                .filter_map(|c| c.tool.clone())
-                .collect();
-            format!(
+        // The caller's own label held by another session is not a peer.
+        let (siblings, peers): (Vec<&Fact>, Vec<&Fact>) = blocking_live
+            .into_iter()
+            .partition(|c| c.tool.as_deref() == Some(tool));
+        let mut live_hint = String::new();
+        for claim in siblings {
+            let owner_session = claim.from_session_id.as_deref().unwrap_or("<none>");
+            live_hint.push_str(&format!(
+                "\nNote: claim {} on those paths belongs to another {tool} session \
+                 (claim from_session_id={owner_session}; caller from_session_id={caller_session}). {}",
+                claim.event_id,
+                write_authority::same_label_release_remedy(owner_session, &caller_session)
+            ));
+        }
+        if !peers.is_empty() {
+            let owners: Vec<String> = peers.iter().filter_map(|c| c.tool.clone()).collect();
+            live_hint.push_str(&format!(
                 "\nNote: those paths are claimed by peer(s) [{}] that are not \
                  takeover-eligible; an authorized takeover release is only \
                  permitted once an owner has been totally silent >2h (a 15m idle \
                  window is advisory only, not enough to reclaim a claim).",
                 owners.join(", ")
-            )
-        };
+            ));
+        }
         return Err(RallyError::Usage(format!(
             "rally say release: no live claim by {tool} matches paths [{paths}]; nothing to release.\n{tool}'s open claims:\n{listing}{live_hint}",
             paths = want_paths.join(", ")
         )));
     }
+
+    // A claim closes whole, and a release closes every claim that holds any of
+    // its scope entries. So the release carries only the entries that cover a
+    // named path: another claim that merely overlaps a match stays open.
+    let mut release_scope: Vec<String> = Vec::new();
+    for claim in &matches {
+        let exact = |entry: &&String| want_paths.contains(&entry.as_str());
+        let covering = |entry: &&String| {
+            want_paths
+                .iter()
+                .filter_map(|path| path.strip_prefix("file:"))
+                .any(|path| path_matches_scope(entry, path))
+        };
+        let mut entries: Vec<&String> = claim.scope.iter().filter(exact).collect();
+        if entries.is_empty() {
+            entries = claim.scope.iter().filter(covering).collect();
+        }
+        for entry in entries {
+            if !release_scope.contains(entry) {
+                release_scope.push(entry.clone());
+            }
+        }
+    }
+    let (matches, remaining): (Vec<&Fact>, Vec<&Fact>) =
+        snapshot.active_claims.iter().partition(|claim| {
+            claim
+                .scope
+                .iter()
+                .any(|entry| release_scope.contains(entry))
+        });
 
     // Snapshot the matched claim metadata before mutating — we want stable
     // event_ids + subjects + owners to populate warnings + takeover provenance
@@ -5610,9 +5711,9 @@ fn command_release_by_path(
     // claim's "is_live" check because the first release already swept it.
     //
     // The contract-correct shape is: ONE release fact per call, carrying the
-    // first matched claim's event_id as `ref_id` AND the union of every
-    // matched claim's scope. The verified path's readback then asserts the
-    // primary claim flipped — and the projection naturally sweeps the rest.
+    // first matched claim's event_id as `ref_id` AND `release_scope`. The
+    // verified path's readback then asserts the primary claim flipped — and
+    // the projection naturally sweeps the rest.
     // We surface every claim that the call closed via `warnings[]` so a host
     // sees the full audit trail.
     let primary = match_meta
@@ -5627,6 +5728,15 @@ fn command_release_by_path(
             }
         }
     }
+    let also_freed: Vec<String> = union_scope
+        .iter()
+        .filter(|entry| {
+            !resource_scope::is_lineage_or_marker_scope(entry)
+                && !want_paths.contains(&entry.as_str())
+                && !remaining.iter().any(|claim| claim.scope.contains(entry))
+        })
+        .cloned()
+        .collect();
     // Record an authorized-takeover provenance trail when the caller reclaimed a
     // stale peer's claim (rather than releasing their own). The annotation lands
     // on the durable release fact itself, which is the decision record (the fix
@@ -5679,6 +5789,7 @@ fn command_release_by_path(
             ));
         }
     }
+    resource_scope::record_release_scope(&mut evidence, union_scope);
     let fact = Fact {
         from_session_id: Some(caller_session),
         schema: FACT_SCHEMA.to_string(),
@@ -5689,7 +5800,7 @@ fn command_release_by_path(
         tool: Some(tool.to_string()),
         role,
         subject,
-        scope: union_scope,
+        scope: release_scope,
         created_at: now_string(),
         summary,
         evidence,
@@ -5714,6 +5825,15 @@ fn command_release_by_path(
             message: format!(
                 "released claim {} (\"{}\") via path-only resolution{}; release seq={}",
                 id, subj, takeover_note, appended.fact.seq
+            ),
+        });
+    }
+    if !also_freed.is_empty() {
+        warnings.push(SayWarning {
+            code: "released-unnamed-scope".to_string(),
+            message: format!(
+                "a claim closes whole, so this release also freed {}; claim again what you still need",
+                also_freed.join(", ")
             ),
         });
     }
@@ -5765,13 +5885,16 @@ fn command_release_by_path(
             verified,
         },
     )?;
-    let text = format!(
+    let mut text = format!(
         "said release {} released={} room={} last_seq={}",
         last_fact.event_id,
         total,
         room.room_id(),
         last_fact.seq
     );
+    if !also_freed.is_empty() {
+        text.push_str(&format!("\nalso freed: {}", also_freed.join(", ")));
+    }
     Ok(Output::new(json, text, body))
 }
 
@@ -6352,8 +6475,16 @@ struct LocateEnvelope {
 
 fn command_locate(args: LocateArgs) -> Result<Output> {
     let data = discovery::locate(&args.event_id)?;
-    let found = data.located.is_some();
-    let mut text = format!("locate event={} found={}", args.event_id, found);
+    let mut text = format!("locate event={} found={}", args.event_id, data.found);
+    if data.ambiguous {
+        text.push_str(&format!(
+            "\nambiguous: not confirmed as the only match; candidates: {}",
+            data.candidates.join(", ")
+        ));
+        for warning in &data.warnings {
+            text.push_str(&format!("\nwarning: {}", warning.message));
+        }
+    }
     if let Some(fact) = data.located.as_ref().and_then(|r| r.fact.as_ref()) {
         let who = match (&fact.tool, &fact.target) {
             (Some(tool), Some(target)) => format!("{tool} → {target}"),
@@ -9309,6 +9440,11 @@ fn command_check(args: CheckArgs) -> Result<Output> {
             if enforce_eligible {
                 let _commit_guard = arm_watchdog_command_commit();
                 for claim in &held {
+                    let mut evidence = vec![format!("conflicted-out:{}", sq_tool)];
+                    resource_scope::record_release_scope(
+                        &mut evidence,
+                        resource_scope::without_lineage(&claim.scope),
+                    );
                     let release = Fact {
                         from_session_id: Some(
                             current_protocol_session(Some(&release_actor))
@@ -9323,13 +9459,15 @@ fn command_check(args: CheckArgs) -> Result<Output> {
                         tool: Some(release_actor.clone()),
                         role: None,
                         subject: format!("liveness conflict-out: release {} claim", sq_tool),
-                        scope: claim.scope.clone(),
+                        // The ref alone closes this claim. A scope would also
+                        // sweep a live peer that shares a read resource.
+                        scope: Vec::new(),
                         created_at: now_string(),
                         summary: Some(format!(
                             "{} released by liveness conflict-out (unacknowledged + idle)",
                             sq_tool
                         )),
-                        evidence: vec![format!("conflicted-out:{}", sq_tool)],
+                        evidence,
                         target: None,
                         ref_id: Some(claim.event_id.clone()),
                         status: None,
@@ -10188,7 +10326,7 @@ fn command_run(args: RunArgs) -> Result<Output> {
         // Opening RoomStore can create locks and reconcile indexes. The plan
         // only needs the canonical session history for advisory numbering.
         let active_sessions = store::read_only_closeout_snapshot(&repo)?
-            .map(|(facts, _)| active_session_records_from_facts(facts))
+            .map(|(facts, snapshot)| unavailable_session_records(facts, &snapshot.active_claims))
             .unwrap_or_default();
         let identity =
             numbered_session_identity(&agent_spec, name, session_id, tool, &active_sessions)?;
@@ -11076,7 +11214,8 @@ fn command_adopt(args: AdoptArgs) -> Result<Output> {
 
     // Reserve identity via the same machinery `command_run` uses.
     let (session_facts, context_version) = room.session_facts_with_context_version()?;
-    let active_sessions = active_session_records_from_facts(session_facts);
+    let active_sessions =
+        unavailable_session_records(session_facts, &room.snapshot()?.active_claims);
     let identity = numbered_session_identity(
         &agent_spec,
         Some(name.clone()),
@@ -11193,7 +11332,8 @@ fn reserve_numbered_session(
     let _identity_guard = session_reservation_lock::acquire(input.repo)?;
     for attempt in 0..SESSION_IDENTITY_RETRIES {
         let (session_facts, context_version) = room.session_facts_with_context_version()?;
-        let active_sessions = active_session_records_from_facts(session_facts);
+        let active_sessions =
+            unavailable_session_records(session_facts, &room.snapshot()?.active_claims);
         let identity = numbered_session_identity(
             agent_spec,
             input.requested_name.clone(),
@@ -11390,7 +11530,7 @@ fn ensure_unique_session_identity(
     for session in active_sessions {
         if session.session_id == identity.session_id {
             return Err(RallyError::Usage(format!(
-                "active managed session already uses session-id {}",
+                "active managed session already uses session-id {}, or a closed one still holds claims or was not confirmed stopped",
                 identity.session_id
             )));
         }
@@ -14031,7 +14171,7 @@ fn command_session_action(args: SessionActionArgs) -> Result<Output> {
                         ));
                     } else {
                         stop_disposition = Some(format!(
-                            "worktree={} branch={} removed=false reason=target_unverified; backend was not stopped",
+                            "worktree={} branch={} removed=false reason=target_unverified; backend was not stopped; its claims are retained unless it is confirmed gone",
                             path.display(),
                             branch
                         ));
@@ -14039,11 +14179,13 @@ fn command_session_action(args: SessionActionArgs) -> Result<Output> {
                 }
                 // Explicit operator stop keeps the historical compatibility
                 // fallback for sessionless same-tool claims. Session-stamped
-                // sibling claims still retain their own ownership.
-                if let Ok(room) = RoomStore::open() {
+                // sibling claims still retain their own ownership. A worker
+                // that may still be running keeps its claims.
+                let gone = death_confirmed || backend_runner.confirmed_gone(&session);
+                if gone && let Ok(room) = RoomStore::open() {
                     release_managed_session_claims(&room, &session, "stop-release", true)?;
                 }
-                remove_session_record(&session.session_id)?;
+                remove_session_record(&session.session_id, gone)?;
 
                 // Session-end self-kill (contain at source): if THIS process is
                 // itself running inside a `rally-*` tmux session that is NOT the
@@ -14057,7 +14199,7 @@ fn command_session_action(args: SessionActionArgs) -> Result<Output> {
                     let _ = backends::kill_tmux_session(&tmux_bin_for_self_kill, &own);
                 }
             }
-            (commands, stop_disposition.or_else(|| stop_without_target.then(|| "Registration closed; target identity could not be verified, so the backend was not stopped and any worktree/task files were retained.".to_string())))
+            (commands, stop_disposition.or_else(|| stop_without_target.then(|| "Registration closed; target identity could not be verified, so the backend was not stopped. Any worktree/task files are retained, and so are its claims unless the backend is confirmed gone.".to_string())))
         }
     };
     let output_text = output.clone();
@@ -14361,7 +14503,10 @@ fn probe_session_liveness(
     out
 }
 
-fn remove_session_record(session_id: &str) -> Result<()> {
+/// Marks a stopped record whose worker may still run under its session id.
+const STOP_UNCONFIRMED: &str = "backend:stop_unconfirmed";
+
+fn remove_session_record(session_id: &str, gone: bool) -> Result<()> {
     let room = RoomStore::open()?;
     let Some((fact, session)) = active_session_facts(&room)?
         .into_iter()
@@ -14369,8 +14514,11 @@ fn remove_session_record(session_id: &str) -> Result<()> {
     else {
         return Ok(());
     };
-    room.append_fact(&session_fact(&session, "stopped", Some(fact.event_id)))?
-        .into_fact_reporting();
+    let mut stopped = session_fact(&session, "stopped", Some(fact.event_id));
+    if !gone {
+        stopped.evidence.push(STOP_UNCONFIRMED.to_string());
+    }
+    room.append_fact(&stopped)?.into_fact_reporting();
     Ok(())
 }
 
@@ -14410,6 +14558,11 @@ fn release_managed_session_claims(
             allow_legacy_tool_fallback,
         )
     }) {
+        let mut evidence = Vec::new();
+        resource_scope::record_release_scope(
+            &mut evidence,
+            resource_scope::without_lineage(&claim.scope),
+        );
         let release = Fact {
             from_session_id: Some(release_session_id.clone()),
             schema: FACT_SCHEMA.to_string(),
@@ -14429,10 +14582,12 @@ fn release_managed_session_claims(
                 "self-release on managed session completion: {}",
                 claim.event_id
             ),
-            scope: claim.scope.clone(),
+            // The ref alone closes this claim. A scope would also sweep a live
+            // peer that shares a read resource, or this session's next claim.
+            scope: Vec::new(),
             created_at: now_string(),
             summary: None,
-            evidence: Vec::new(),
+            evidence,
             target: None,
             ref_id: Some(claim.event_id.clone()),
             status: None,
@@ -14480,9 +14635,32 @@ fn active_session_facts(room: &RoomStore) -> Result<Vec<(Fact, ManagedSession)>>
     Ok(active_session_facts_from_facts(room.facts()?))
 }
 
-fn active_session_records_from_facts(facts: Vec<Fact>) -> Vec<ManagedSession> {
-    active_session_facts_from_facts(facts)
-        .into_iter()
+/// Sessions whose identity a new one must not take: the active ones, and closed
+/// ones that still hold claims or whose worker may still run. Stopping the new
+/// session would release that worker's claims.
+fn unavailable_session_records(facts: Vec<Fact>, claims: &[Fact]) -> Vec<ManagedSession> {
+    let mut facts = facts;
+    facts.sort_by_key(|fact| fact.seq);
+    let mut latest = BTreeMap::new();
+    for fact in facts.into_iter().filter(|fact| fact.kind == "session") {
+        if let Some(session) = fact.session.clone() {
+            latest.insert(session.session_id.clone(), (fact, session));
+        }
+    }
+    latest
+        .into_values()
+        .filter(|(fact, session)| {
+            fact.status.as_deref() != Some("stopped")
+                || fact.evidence.iter().any(|entry| entry == STOP_UNCONFIRMED)
+                || claims.iter().any(|claim| {
+                    managed_claim_matches_session(
+                        claim.tool.as_deref(),
+                        claim.from_session_id.as_deref(),
+                        session,
+                        true,
+                    )
+                })
+        })
         .map(|(_, session)| session)
         .collect()
 }
@@ -25242,7 +25420,7 @@ fn help_text() -> String {
         "  rally inbox --tool <tool> [--global] [--limit <n>] [--json]",
         "    open obligations addressed to <tool>; read-only, and cleared only by an ack <tool> itself authors",
         "    follow each item's ack_command; accepting a handoff keeps its work open. Age, cursor, decay, and reaper expiry never remove one.",
-        "  rally locate <event-id> [--json]",
+        "  rally locate <event-id|unique-prefix> [--json]  # a miss is ok:true with data.locate.found=false; ambiguous=true lists candidates",
         "  rally replies --ref <event-id> [--ref <event-id> ...] [--progress-within 10m] [--json]  # one current-room read; missing ids may belong to another room",
         "  rally recent [--all] [--limit <n>] [--json]",
         "  rally migrate-legacy [--json]  # one-shot replay of legacy ~/.agent-rally-point/apps/<slug>/changes.jsonl into this repo ledger",
