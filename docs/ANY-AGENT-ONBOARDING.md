@@ -56,6 +56,16 @@ assignment. Keep diagnostics on stderr.
   The client remains responsible for Rally replies, evidence and claim release.
   The requester verifies the result.
 
+A `handled` event reports the client decision and the current ledger diagnosis
+separately. When `attention_required` is true, follow `next_action` for the
+original ID. An unanswered item stays visible. The host checks handled items
+through closure even after they disappear from the inbox. Each pass reads up
+to two batches of 32 in rotation and emits `assignment_update` on a change.
+A failed batch produces `monitor_error` while other batches continue.
+It never invokes that client again for the same handled ID. Set
+`--progress-seconds N` before `--` to choose the checkpoint window. The default
+is 600 seconds and the supported range is 1 through 604800 seconds.
+
 #### Reconcile work after an interruption
 
 When a handoff needs review, the client receives a request like this one.
@@ -64,7 +74,7 @@ When a handoff needs review, the client receives a request like this one.
 {"event_id":"fact_example","tool":"agent:02","sender":"lead:01","reason":"reconcile","diagnosis":"ack_overdue","next_action":"check_owner_and_inbox","retry_allowed":false}
 ```
 
-Handle `ack_overdue`, `acknowledged` and `progress_overdue` as review requests.
+Handle `ack_overdue`, `acknowledged`, existing `accepted` work on a new host and `progress_overdue` as review requests.
 Read the original handoff and replies. Verify the base, current claims and
 existing changes before accepting or continuing. A missed deadline alone
 never authorizes another execution. The client chooses how to verify an

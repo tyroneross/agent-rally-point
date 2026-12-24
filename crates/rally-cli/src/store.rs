@@ -1956,6 +1956,10 @@ pub(crate) struct AddressedPage {
     pub(crate) next_before: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) next_command: Option<String>,
+    /// These visible rows lost payload fields to meet the page budget.
+    /// Retrieve the original by ID before evaluating any routing labels.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) compacted_ids: BTreeSet<String>,
     /// Visible addressed work, including accepted handoffs and blockers.
     #[serde(default)]
     pub(crate) items: Vec<Fact>,
@@ -2380,7 +2384,9 @@ const CALLER_FACT_BUCKETS: usize = 12;
 const CALLER_RESOLVED_BUCKET: usize = 3;
 
 /// Cache input row sizes once; halving passes only move rows and sum sizes.
+#[derive(Clone)]
 struct CallerRowSizes {
+    compacted_ids: BTreeSet<String>,
     facts: BTreeMap<String, usize>,
     squads: BTreeMap<String, usize>,
 }
@@ -2406,6 +2412,7 @@ impl CallerRowSizes {
             }
         }
         Self {
+            compacted_ids: BTreeSet::new(),
             facts,
             squads: snapshot
                 .squads
@@ -2865,12 +2872,42 @@ impl RoomSnapshot {
         self.for_obligation_page_at(tool, row_limit, Some(request), None)
     }
 
+    /// Multi-actor reads use one immutable snapshot. Serialize input rows
+    /// once per batch and keep compaction and field budgets private per actor.
+    pub(crate) fn inbox_reader(
+        self,
+    ) -> impl Fn(&str, usize, &rally_protocol::store_wire::CallerProjectionRequest, &Path) -> Result<Self>
+    {
+        let sizes = CallerRowSizes::new(&self);
+        move |tool, limit, request, root| {
+            self.clone().for_obligation_page_sized(
+                tool,
+                limit,
+                Some(request),
+                Some(root),
+                sizes.clone(),
+            )
+        }
+    }
+
     pub(crate) fn for_obligation_page_at(
+        self,
+        tool: &str,
+        row_limit: usize,
+        request: Option<&rally_protocol::store_wire::CallerProjectionRequest>,
+        root: Option<&Path>,
+    ) -> Result<Self> {
+        let sizes = CallerRowSizes::new(&self);
+        self.for_obligation_page_sized(tool, row_limit, request, root, sizes)
+    }
+
+    fn for_obligation_page_sized(
         mut self,
         tool: &str,
         row_limit: usize,
         request: Option<&rally_protocol::store_wire::CallerProjectionRequest>,
         root: Option<&Path>,
+        mut sizes: CallerRowSizes,
     ) -> Result<Self> {
         let probe_inputs = (root.is_some() && request.is_some_and(|r| r.reuse_inbox_probe))
             .then(|| crate::open_queue::probe_inputs(&self, tool));
@@ -2879,7 +2916,6 @@ impl RoomSnapshot {
             .unwrap_or_default();
         let revalidate_total =
             crate::open_queue::revalidate_total(&self, tool, &fs, projection_unix_sec());
-        let mut sizes = CallerRowSizes::new(&self);
         let attention_total = request.and_then(|request| {
             request
                 .attention_since
@@ -2895,7 +2931,12 @@ impl RoomSnapshot {
             .max()
             .unwrap_or(0);
         self.compact_addressed_rows(tool, &mut sizes);
-        let named_sample = crate::obligations::named_work(&self, tool)
+        let named = crate::obligations::named_work(&self, tool);
+        let accepted_open = named
+            .iter()
+            .filter(|(_, state)| *state == crate::obligations::NamedState::AcceptedOpen)
+            .count();
+        let named_sample = named
             .into_iter()
             .min_by_key(|(f, _)| fact_age_secs(f, projection_unix_sec()))
             .map(|(f, _)| f.clone());
@@ -2921,10 +2962,6 @@ impl RoomSnapshot {
             |wake| wake.seq,
             |wake| sizes.fact(wake),
         );
-        let accepted_open = crate::obligations::named_work(&self, tool)
-            .iter()
-            .filter(|(_, state)| *state == crate::obligations::NamedState::AcceptedOpen)
-            .count();
         let mut mine = self
             .open_obligations
             .into_iter()
@@ -3071,6 +3108,7 @@ impl RoomSnapshot {
         }
         self.restore_caller_fact_buckets(buckets);
         for (id, (_, bytes)) in replacements {
+            sizes.compacted_ids.insert(id.clone());
             sizes.facts.insert(id, bytes);
         }
     }
@@ -3183,6 +3221,7 @@ impl RoomSnapshot {
                         row_limit.clamp(1, MAX_CALLER_PAGE_ROWS)
                     )
                 }),
+                compacted_ids: ids.intersection(&sizes.compacted_ids).cloned().collect(),
                 items: page_items,
                 accepted_open: 0,
             },
@@ -26189,6 +26228,7 @@ mod ledger_tests {
         assert!(inbox.items[0].ack_command.contains("--ref huge"));
         let page = inbox.addressed_page.unwrap();
         assert_eq!(page.total, 4_001);
+        assert_eq!(page.compacted_ids, BTreeSet::from(["huge".to_string()]));
         assert!(page.next_before.is_some());
         assert!(page.items.iter().any(|f| f.kind == FactKind::Blocker));
         assert!(caller_reply_bytes(&scoped).unwrap() <= MAX_CALLER_REPLY_BYTES);

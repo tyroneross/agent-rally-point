@@ -47,6 +47,7 @@ def config(args, label, log, pin):
         "Label": label, "WorkingDirectory": str(repo),
         "ProgramArguments": ["/usr/bin/python3", str(host), "--tool", args.tool,
                              "--sender", args.sender, "--idle-seconds", str(args.idle_seconds),
+                             "--progress-seconds", str(getattr(args, "progress_seconds", 600)),
                              "--", str(client)],
         "EnvironmentVariables": {
             "PATH": f"{binary.parent}:/usr/bin:/bin:/usr/sbin:/sbin",
