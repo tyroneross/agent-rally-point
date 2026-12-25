@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Outbound Rally relay client for Macs and unattended workers."""
 import argparse
+from contextlib import closing
 import http.client
 import json
 import os
 import signal
+import socket
+import ssl
 import sqlite3
 import subprocess
 import sys
@@ -13,6 +16,11 @@ import time
 import urllib.error
 import urllib.request
 from urllib.parse import quote, urlsplit
+
+
+# urllib can expose socket and truncated-body failures directly after headers.
+TRANSIENT_ERRORS = (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError,
+                    ssl.SSLEOFError, http.client.IncompleteRead)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -37,7 +45,7 @@ def work(args):
     # inspection because repeating an arbitrary handler could repeat its effects.
     if args.capability == "handoff":
         raise ValueError("the addressed agent must acknowledge handoffs explicitly")
-    with sqlite3.connect(args.journal) as db:
+    with closing(sqlite3.connect(args.journal)) as db:
         db.execute("CREATE TABLE IF NOT EXISTS runs (key TEXT PRIMARY KEY, result TEXT)")
         while True:
             try:
@@ -77,7 +85,7 @@ def work(args):
             except urllib.error.HTTPError as exc:
                 if exc.code < 500 or args.once:
                     raise
-            except (urllib.error.URLError, TimeoutError, http.client.RemoteDisconnected):
+            except TRANSIENT_ERRORS:
                 if args.once:
                     raise
             if args.once:
@@ -119,7 +127,7 @@ def main():
             except urllib.error.HTTPError as exc:
                 if exc.code < 500:
                     raise
-            except (urllib.error.URLError, TimeoutError, http.client.RemoteDisconnected):
+            except TRANSIENT_ERRORS:
                 pass
             time.sleep(10)
     else:
