@@ -54,14 +54,17 @@ terminal lease, not to your session. If you already upgraded, release them from
 that same terminal with every host session variable cleared for one command:
 
 ```bash
-env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_SESSION_ID -u CODEX_SESSION_ID -u CODEX_THREAD_ID \
+env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_SESSION_ID -u CODEX_SESSION_ID \
+  -u CODEX_THREAD_ID -u ANTIGRAVITY_CONVERSATION_ID \
   rally say release --tool <id> --ref <claim-id> --subject done
 ```
 
 **More than one candidate?** `caller.ambiguous` is true when another agent
 started you and its session variables came along. Set `TOOL` to the entry in
-`caller.candidates` for the host you run in, and pass `--tool "$TOOL"` on every
-command. That keeps the lease your hooks use, so do not register a new one.
+`caller.candidates` for the host you run in, and pass `--tool "$TOOL"` on the
+commands listed above where you are the one acting. Leave it off reads such as
+`status read`, where it would hide your peers. That keeps the lease your hooks
+use, so do not register a new one.
 
 **No id and no candidates?** Your host exports no session. Choose one name and
 register one lease, then reuse both for the whole session:

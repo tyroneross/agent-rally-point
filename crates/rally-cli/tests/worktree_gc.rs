@@ -1094,8 +1094,14 @@ fn gc_from_linked_worktree_protects_cwd() {
     let linked_wt = make_rally_worktree(&repo, "claude-linked-cwd-01");
     add_commit_in_worktree(&linked_wt); // give it an unmerged commit so it's a candidate
 
+    // Taken from the function itself, so a rename or a move to a module
+    // cannot leave this selecting nothing.
+    let this_test = std::any::type_name_of_val(&gc_from_linked_worktree_protects_cwd)
+        .split_once("::")
+        .map(|(_, name)| name.to_string())
+        .expect("a test function has a crate-qualified name");
     let child = Command::new(std::env::current_exe().unwrap())
-        .args(["gc_from_linked_worktree_protects_cwd", "--exact"])
+        .args([this_test.as_str(), "--exact"])
         .arg("--nocapture")
         .current_dir(&linked_wt)
         .env(CHILD_REPO, &repo)

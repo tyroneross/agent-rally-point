@@ -16062,6 +16062,19 @@ pub(crate) fn locate_remedy(event_id: &str) -> String {
 #[cfg(test)]
 pub(crate) static PROCESS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Take [`PROCESS_ENV_LOCK`], also after another test panicked while holding it.
+///
+/// Tests that only READ the environment need it too. Anything that writes a
+/// fact derives its session from `RALLY_SESSION_ID` and its neighbours, so two
+/// writes in one test can land in different sessions when another test changes
+/// those variables in between.
+#[cfg(test)]
+pub(crate) fn lock_process_env() -> std::sync::MutexGuard<'static, ()> {
+    PROCESS_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -16769,6 +16782,7 @@ mod tests {
 
     #[test]
     fn retract_drops_target_from_room_projections_but_keeps_the_retraction() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("retract-resolves-room");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -16805,6 +16819,7 @@ mod tests {
 
     #[test]
     fn only_sender_or_addressee_can_retract_an_open_obligation() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("retract-obligation-authority");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -16851,6 +16866,7 @@ mod tests {
 
     #[test]
     fn second_retraction_of_same_fact_is_a_reported_noop() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("retract-noop-second");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -16883,6 +16899,7 @@ mod tests {
 
     #[test]
     fn retracting_a_retraction_is_refused() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("retract-of-retraction");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -17606,6 +17623,7 @@ mod tests {
     /// `enter` registers the tool in squads and asserts it as lead (first tool).
     #[test]
     fn ensure_presence_auto_enters_tool_and_sets_lead() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("ensure-presence-auto-enter");
         // Simulate a git repo so RoomStore::open() resolves correctly.
         std::fs::create_dir_all(root.join(".git")).unwrap();
@@ -17655,6 +17673,7 @@ mod tests {
 
     #[test]
     fn heartbeat_skips_auto_claims_whose_files_were_not_written_in_the_lease() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("auto-claim-renewal-needs-writes");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         for (name, offset) in [
@@ -17799,6 +17818,7 @@ mod tests {
     /// reads or from the whole ledger, the input they used before.
     #[test]
     fn narrow_reads_match_the_whole_ledger_oracle() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("narrow-read-oracle");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -17955,6 +17975,7 @@ mod tests {
 
     #[test]
     fn empty_scope_renew_heartbeat_extends_effective_lease_and_full_reap_preserves() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("heartbeat-renews-claims");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -18021,6 +18042,7 @@ mod tests {
 
     #[test]
     fn heartbeat_renews_every_owned_claim_durably() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("heartbeat-renews-claims");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -18066,6 +18088,7 @@ mod tests {
 
     #[test]
     fn heartbeat_does_not_renew_same_tool_sibling_claim() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("heartbeat-session-owner");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -18150,6 +18173,7 @@ mod tests {
     /// duplicate presence fact (idempotent per engagement).
     #[test]
     fn ensure_presence_is_idempotent_no_duplicate_facts() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("ensure-presence-idempotent");
         std::fs::create_dir_all(root.join(".git")).unwrap();
 
@@ -18195,6 +18219,7 @@ mod tests {
     /// with the first tool.
     #[test]
     fn frontier_tier_gates_lead_assignment() {
+        let _env = crate::lock_process_env();
         // L-1 (docs/SPEC-lead-agent.md): lead auto-assign is frontier-only.
         // A declared `fast` agent entering an empty room does NOT take the seat;
         // a later `frontier` agent does. Undeclared tier stays lead-eligible.
@@ -18396,6 +18421,7 @@ mod tests {
 
     #[test]
     fn coordination_gate_predicate() {
+        let _env = crate::lock_process_env();
         // C3: presence + ack + claim-covers-every-changed-file.
         let (root, _guard) = unique_root("coord-merge");
         std::fs::create_dir_all(root.join(".git")).unwrap();
@@ -18566,6 +18592,7 @@ mod tests {
 
     #[test]
     fn ack_flips_squad_acknowledged() {
+        let _env = crate::lock_process_env();
         // Coordination-mandate C1: a coordination:ack fact flips the squad to acknowledged.
         let (root, _guard) = unique_root("coord-ack");
         std::fs::create_dir_all(root.join(".git")).unwrap();
@@ -18611,6 +18638,7 @@ mod tests {
 
     #[test]
     fn relinquish_reopens_lead_seat() {
+        let _env = crate::lock_process_env();
         // L-2b: a role:lead:relinquished decision reopens the seat (lead = None);
         // a later assign re-fills it. Projection: latest lead-family fact wins.
         let (root, _guard) = unique_root("lead-relinquish");
@@ -18649,6 +18677,7 @@ mod tests {
 
     #[test]
     fn undeclared_tier_stays_lead_eligible_for_backcompat() {
+        let _env = crate::lock_process_env();
         // Back-compat: lazy-auto-enter callers pass no tier; first-enter still leads.
         let (root, _guard) = unique_root("lead-undeclared-compat");
         std::fs::create_dir_all(root.join(".git")).unwrap();
@@ -18663,6 +18692,7 @@ mod tests {
 
     #[test]
     fn ensure_presence_second_tool_does_not_steal_lead() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("ensure-presence-second-tool");
         std::fs::create_dir_all(root.join(".git")).unwrap();
 
@@ -19298,6 +19328,7 @@ mod tests {
     /// alongside real agents.
     #[test]
     fn squads_excludes_reserved_system_author_rally() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("squads-excludes-rally");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -19486,6 +19517,7 @@ mod tests {
     /// `squad-id-active` warning.
     #[test]
     fn b11_second_enter_active_tool_emits_warning() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("b11-second-enter");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -19516,6 +19548,7 @@ mod tests {
     /// even when `tool-a` is already active.
     #[test]
     fn b11_distinct_tool_id_no_warning() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("b11-distinct-tool");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -19539,6 +19572,7 @@ mod tests {
     /// The first enter produces no risk fact.
     #[test]
     fn b11d_second_enter_writes_durable_risk_fact() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("b11d-durable-risk");
         std::fs::create_dir_all(root.join(".git")).unwrap();
 
@@ -20046,6 +20080,7 @@ mod tests {
     /// enters IS still detected as new (the cursor window is not overcorrected).
     #[test]
     fn enter_second_call_does_not_report_own_presence_as_new_peer_content() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("enter-cursor-own-presence");
         std::fs::create_dir_all(root.join(".git")).unwrap();
 
@@ -21858,6 +21893,7 @@ mod tests {
     /// Charter: no execution occurs (no Command/spawn/schedule called).
     #[test]
     fn b4a_wake_due_projects_past_standby_with_suggested_command() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("b4a-wake-due");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -21914,6 +21950,7 @@ mod tests {
     /// B4b: not-yet-due standby does not surface in wake-due.
     #[test]
     fn b4b_wake_due_future_standby_not_surfaced() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("b4b-not-yet-due");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -22091,6 +22128,7 @@ mod tests {
 
     #[test]
     fn path_only_release_closes_matching_claim_and_flips_projection() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("path-only-release-happy");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -22151,6 +22189,7 @@ mod tests {
 
     #[test]
     fn path_only_release_errors_loud_when_no_claim_matches() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("path-only-release-loud");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -22240,6 +22279,7 @@ mod tests {
     /// takeover provenance (subject annotation + evidence tag).
     #[test]
     fn stale_owner_claim_is_reclaimable_by_authorized_takeover() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("stale-claim-takeover");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -22310,6 +22350,7 @@ mod tests {
     /// general "anyone can release anyone's live claim" hole.
     #[test]
     fn live_owner_claim_is_not_reclaimable_by_takeover() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("live-claim-no-takeover");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -22447,6 +22488,7 @@ mod tests {
     /// so the WARN points at a command that actually works.
     #[test]
     fn takeover_release_matches_stale_directory_claim_by_contained_path() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("takeover-dir-claim");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -22489,6 +22531,7 @@ mod tests {
 
     #[test]
     fn path_only_release_handles_multi_claim_match_atomically() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("path-only-release-multi");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
