@@ -174,3 +174,57 @@ fn a_missing_id_says_why_rally_could_not_fill_it_in() {
         "{text}"
     );
 }
+
+#[test]
+fn liveness_never_takes_the_caller_as_its_target_in_any_flag_order() {
+    let repo = Repo::new("liveness");
+    for args in [
+        ["check", "liveness", "--enforce", "--actor", "me", "--json"],
+        ["check", "--enforce", "liveness", "--actor", "me", "--json"],
+        ["check", "--enforce", "--actor", "me", "liveness", "--json"],
+    ] {
+        let output = repo.run(&args, &[CLAUDE]);
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+        let error = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(error.contains("exact-target"), "{args:?}: {error}");
+    }
+    // The other phases still act as the caller when flags come first.
+    let args = ["check", "--strict", "coordination", "--json"];
+    let body: Value = serde_json::from_slice(&repo.run(&args, &[CLAUDE]).stdout).unwrap();
+    assert_eq!(body["data"]["check"]["tool"], format!("claude_code:{SID}"));
+}
+
+#[test]
+fn claims_refresh_and_authored_facts_name_the_caller() {
+    let repo = Repo::new("authored");
+    let args = ["claims-refresh", "--lane", "x", "--manifest", "missing"];
+    let error = repo.run(&args, &[CLAUDE]);
+    assert!(!String::from_utf8_lossy(&error.stderr).contains("--tool"));
+
+    let mission = repo.ok(&["mission", "--set", "ship", "--json"], &[CLAUDE]);
+    assert!(mission.to_string().contains(SID), "{mission}");
+}
+
+#[test]
+fn naming_yourself_among_several_sessions_uses_that_sessions_lease() {
+    let repo = Repo::new("nested");
+    let nested = [CLAUDE, ("CODEX_THREAD_ID", "kid"), ("TMUX_PANE", "%4")];
+    let who = repo.ok(&["whoami", "--tool", "codex:kid", "--json"], &nested);
+    let identity = &who["data"]["whoami"]["session_identity"];
+    assert_eq!(identity["session_id"], "sess:parent:kid#live");
+    let who = repo.ok(&["whoami", "--tool", "codex:other", "--json"], &nested);
+    let identity = &who["data"]["whoami"]["session_identity"];
+    assert_ne!(identity["session_id"], "sess:parent:kid#live");
+}
+
+#[test]
+fn an_empty_tool_is_refused_and_names_the_way_out() {
+    let repo = Repo::new("empty");
+    let output = repo.run(&["next", "--audit", "--tool=", "--json"], &[CLAUDE]);
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        error.contains("--tool is empty") && error.contains(SID),
+        "{error}"
+    );
+}

@@ -29,7 +29,8 @@ one up. Claims made under another name are not yours to your hooks or to
 
 ```bash
 rally whoami --json   # data.whoami.tool is you; data.whoami.caller says why
-# Stop on host_runtime.actionable=false. Resolve the runtime binding first.
+TOOL="$(rally whoami --json | jq -r '.data.whoami.tool // empty')"
+# Stop if TOOL is empty (see below) or host_runtime.actionable=false.
 rally enter --json
 # Read the room rules, mission and guardrails before acknowledging them.
 rally ack
@@ -39,10 +40,17 @@ rally next --json
 Leave out `--tool` on commands where you are the one acting: `enter`, `ack`,
 `next`, `inbox`, `say`, `status post`, `check before-write|before-complete|coordination`,
 `backlog add|update|done`, `retract`, `lead handoff|assign|relinquish` and
-`claims refresh`. On other commands, such as `recent` and `room`, `--tool` is a
-filter or a target. Examples below pass `--tool "$TOOL"`; `TOOL` is your id from
-`whoami`. If a result carries `caller_identity_warning`, you acted under a name
+`claims-refresh`. On other commands, such as `recent` and `room`, `--tool` is a
+filter or a target.
+
+Examples below pass `--tool "$TOOL"`. If your shell does not keep variables
+between commands, leave the flag out or write the id itself; an empty `--tool`
+is refused. A `caller_identity_warning` in a result means you acted under a name
 that is not this session's.
+
+Upgrading from a version without this rule: release claims you took by hand in
+tmux or a terminal first, or let their leases expire. They belong to the old
+terminal lease, not to your session.
 
 **No id from `whoami`?** `data.whoami.tool` is null when your host exports no
 session, or when `caller.ambiguous` is true because another agent started you

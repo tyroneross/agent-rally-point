@@ -2116,7 +2116,19 @@ fn run_inner_with(args: &[String]) -> Result<Output> {
         return Err(error);
     }
 
-    let caller = caller_identity::prepare(args, &|key| env::var(key).ok());
+    // `check` accepts its phase after its flags, and the phase decides whose id
+    // --tool is, so the parser answers first.
+    let phase = match (args.first().map(String::as_str), parse_cli(args)) {
+        (Some("check"), Ok(CliParse::Command(command))) => match *command {
+            CliCommand::Check(check) => Some(check.phase),
+            _ => None,
+        },
+        _ => None,
+    };
+    let caller = caller_identity::prepare(args, phase.as_deref(), &|key| env::var(key).ok());
+    if let Some(reason) = &caller.refused {
+        return Err(RallyError::Usage(reason.clone()));
+    }
     let args: &[String] = caller.args.as_deref().unwrap_or(args);
     let explain = |error| match error {
         RallyError::Usage(message) => RallyError::Usage(caller.explain(message)),
@@ -7795,10 +7807,7 @@ fn current_protocol_session(tool: Option<&str>) -> session_identity::ProtocolSes
         && inputs.parent_session_id.is_none()
         && let Some(tool) = tool
     {
-        let caller = caller_identity::from_env();
-        if caller.tool.as_deref() == Some(tool) {
-            inputs.parent_session_id = caller.session;
-        }
+        inputs.parent_session_id = caller_identity::session_for(tool, &|key| env::var(key).ok());
     }
     // In hook/non-interactive invocations the short-lived `rally` child pid is
     // not a stable session endpoint. The host-supplied observer pid identifies
@@ -18788,7 +18797,7 @@ mod tests {
         let spec = AgentSpec::from_name("codex").unwrap();
         let command = managed_agent_command(&spec, &session).unwrap();
         // A child must not inherit the session ids of the agent launching it.
-        let cleared: Vec<&str> = command[1..15].iter().map(String::as_str).collect();
+        let cleared: Vec<&str> = command[1..19].iter().map(String::as_str).collect();
         for (pair, key) in cleared
             .chunks(2)
             .zip(caller_identity::INHERITED_SESSION_VARS)
@@ -18797,7 +18806,7 @@ mod tests {
         }
         assert_eq!(command[0], "env");
         assert_eq!(
-            &command[15..19],
+            &command[19..23],
             &[
                 "RALLY_SESSION_ID=lease-1",
                 "RALLY_AGENT_ID=lease-1",
@@ -18805,7 +18814,7 @@ mod tests {
                 "RALLY_MANAGED_SESSION_MODE=task",
             ]
         );
-        assert_eq!(&command[20..], &["task-worker", "--session-id", "lease-1"]);
+        assert_eq!(&command[24..], &["task-worker", "--session-id", "lease-1"]);
         assert!(!command.iter().any(|arg| arg == "inspect"));
     }
 
@@ -18825,7 +18834,7 @@ mod tests {
             .unwrap();
         let command = managed_agent_command(&spec, &session).unwrap();
         assert_eq!(
-            &command[19..],
+            &command[23..],
             &[
                 "codex",
                 "-c",

@@ -22,8 +22,10 @@ use serde::Serialize;
 use serde_json::json;
 
 /// Host family, then its session variables in order of preference. Codex sets
-/// both of its variables to the thread id in a main session. Its hook envelope
-/// carries the session id, so that one is read first.
+/// both of its variables itself, so a nested Codex never keeps its launcher's.
+/// They differ only in a subagent: the thread is the subagent, the session is
+/// its parent. Hook envelopes carry the parent's session id there, so the
+/// session is read first and shell and hook agree (observed on codex 0.180).
 const HOST_SESSION_VARS: [(&str, &[&str]); 3] = [
     (
         "claude_code",
@@ -33,10 +35,11 @@ const HOST_SESSION_VARS: [(&str, &[&str]); 3] = [
     ("antigravity", &["ANTIGRAVITY_CONVERSATION_ID"]),
 ];
 
-/// Session variables a launched agent must not inherit from its launcher.
-/// `CODEX_COMPANION_SESSION_ID` is the Codex plugin's copy of the Claude
-/// session id, so it never names a Codex session.
-pub(crate) const INHERITED_SESSION_VARS: [&str; 7] = [
+/// Variables that name the launcher and must not reach an agent it launches:
+/// its session ids, the process it is observed by, and the token that closes
+/// its lease. `CODEX_COMPANION_SESSION_ID` is the Codex plugin's copy of the
+/// Claude session id, so it never names a Codex session.
+pub(crate) const INHERITED_SESSION_VARS: [&str; 9] = [
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_SESSION_ID",
     "CODEX_SESSION_ID",
@@ -44,6 +47,8 @@ pub(crate) const INHERITED_SESSION_VARS: [&str; 7] = [
     "CODEX_COMPANION_SESSION_ID",
     "ANTIGRAVITY_CONVERSATION_ID",
     "ANTIGRAVITY_ROOT_CONVERSATION_ID",
+    "RALLY_OBSERVER_PID",
+    "RALLY_SESSION_CLOSE_TOKEN",
 ];
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, schemars::JsonSchema)]
@@ -78,19 +83,44 @@ pub(crate) fn from_env() -> CallerIdentity {
     resolve(&|key| std::env::var(key).ok())
 }
 
+/// The session behind `tool`, when `tool` is an id this environment supports.
+/// With several hosts present Rally cannot pick one, but once the agent names
+/// itself the choice is made and its lease is known.
+pub(crate) fn session_for(tool: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let caller = resolve(env);
+    if caller.tool.as_deref() == Some(tool) {
+        return caller.session;
+    }
+    if !caller.ambiguous {
+        return None;
+    }
+    let at = caller.candidates.iter().position(|id| id == tool)?;
+    host_sessions(env).into_iter().nth(at).map(|host| host.2)
+}
+
+fn host_sessions(
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Vec<(&'static str, &'static str, String)> {
+    HOST_SESSION_VARS
+        .iter()
+        .filter_map(|(family, vars)| {
+            vars.iter().find_map(|var| {
+                env(var)
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+                    .map(|session| (*family, *var, session))
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn resolve(env: &dyn Fn(&str) -> Option<String>) -> CallerIdentity {
     let get = |key: &str| {
         env(key)
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
     };
-    let hosts: Vec<(&str, &str, String)> = HOST_SESSION_VARS
-        .iter()
-        .filter_map(|(family, vars)| {
-            vars.iter()
-                .find_map(|var| get(var).map(|session| (*family, *var, session)))
-        })
-        .collect();
+    let hosts = host_sessions(env);
     let named = |family: &str, session: &str| {
         hook_runtime::resolve_identity(family, None, session, env, 0).tool
     };
@@ -137,23 +167,35 @@ pub(crate) fn resolve(env: &dyn Fn(&str) -> Option<String>) -> CallerIdentity {
 /// Is `--tool` on this command the agent running it? On every other command it
 /// is a filter, a target, or a child's new id, and leaving it out has a
 /// meaning of its own, so Rally must not fill it in.
-fn tool_means_caller(args: &[String]) -> bool {
+fn tool_means_caller(args: &[String], phase: Option<&str>) -> bool {
     let word = |index: usize| args.get(index).map(String::as_str).unwrap_or_default();
     match word(0) {
-        "enter" | "say" | "next" | "inbox" | "ack" | "retract" | "self-exit-check" => true,
+        "enter" | "say" | "next" | "inbox" | "ack" | "retract" | "self-exit-check"
+        | "claims-refresh" | "route-findings" => true,
         "status" => word(1) == "post",
-        "claims" => word(1) == "refresh",
         "backlog" => matches!(word(1), "add" | "update" | "done"),
         "lead" => matches!(word(1), "handoff" | "assign" | "relinquish"),
-        "check" => {
-            word(1).starts_with('-')
-                || matches!(
-                    word(1),
-                    "" | "before-write" | "before-complete" | "coordination"
-                )
+        // With an envelope flag, `--tool` is the agent the envelope is for.
+        "mission" => {
+            has_flag(args, "--set") && !has_flag(args, "--may") && !has_flag(args, "--must-check")
         }
+        // Under `liveness`, `--tool` is the agent to act on. The phase can
+        // follow the flags, so only the parser can say which phase this is.
+        "check" => matches!(
+            phase,
+            Some("before-write" | "before-complete" | "coordination")
+        ),
         _ => false,
     }
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|arg| {
+        arg == flag
+            || arg
+                .strip_prefix(flag)
+                .is_some_and(|rest| rest.starts_with('='))
+    })
 }
 
 fn given_tools(args: &[String]) -> Vec<&str> {
@@ -174,17 +216,36 @@ fn given_tools(args: &[String]) -> Vec<&str> {
 pub(crate) struct CallerNote {
     /// Arguments with the caller's id filled in, when it was left out.
     pub(crate) args: Option<Vec<String>>,
+    /// Why the command must not run at all.
+    pub(crate) refused: Option<String>,
     unresolved: Option<String>,
     mismatch: Option<(String, String)>,
 }
 
-pub(crate) fn prepare(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> CallerNote {
+/// `check_phase` is the phase the parser found when the command is `check`.
+pub(crate) fn prepare(
+    args: &[String],
+    check_phase: Option<&str>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> CallerNote {
     let mut note = CallerNote::default();
-    if !tool_means_caller(args) || args.iter().any(|arg| arg == "--help" || arg == "-h") {
+    if !tool_means_caller(args, check_phase)
+        || args.iter().any(|arg| arg == "--help" || arg == "-h")
+    {
         return note;
     }
     let given = given_tools(args);
     let caller = resolve(env);
+    // `--tool "$TOOL"` with TOOL unset. Recording facts under no name would
+    // leave claims nobody can release.
+    if given.iter().any(|tool| tool.trim().is_empty()) {
+        let hint = match &caller.tool {
+            Some(own) => format!("leave --tool out to act as {own}"),
+            None => caller.unresolved_reason(),
+        };
+        note.refused = Some(format!("--tool is empty; {hint}"));
+        return note;
+    }
     if given.is_empty() {
         match caller.tool {
             Some(tool) => {
@@ -200,13 +261,8 @@ pub(crate) fn prepare(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> 
         }
         return note;
     }
-    // Reading several inboxes, or another agent's, is a deliberate choice. An
-    // assigned id means a launcher is in charge of names, so only a plain host
-    // session is compared.
-    let assigned = |key: &str| env(key).is_some_and(|value| !value.trim().is_empty());
+    // Reading several inboxes, or another agent's, is a deliberate choice.
     if args[0] != "inbox"
-        && !assigned("RALLY_TOOL_ID")
-        && !assigned("RALLY_AGENT_ID")
         && let (Some(own), [used]) = (caller.tool, given.as_slice())
         && own != *used
     {
@@ -318,20 +374,27 @@ mod tests {
             "say claim --path a --json",
             "next --json",
             "inbox --json",
-            "check before-write --path a",
-            "check --path a",
+            "claims-refresh --lane x --manifest m",
+            "route-findings --file f --verified",
+            "mission --set x",
+            "lead relinquish",
+            "retract claim-1",
             "status post --state idle",
             "backlog add --title x",
             "ack",
         ] {
-            let args = prepare(&argv(line), &env(&me)).args.expect(line);
+            let args = prepare(&argv(line), None, &env(&me)).args.expect(line);
             assert_eq!(given_tools(&args), ["claude_code:aaa"], "{line}");
+            let used = crate::cli::reject_unknown_command(&args);
+            assert!(used.is_ok(), "{line} is not a command");
         }
         for line in [
             "recent --json",
             "room --json",
             "status read",
             "check liveness",
+            "mission --may x",
+            "mission --set x --may y",
             "watch",
             "run codex --task x",
             "inject peer --text hi",
@@ -340,27 +403,59 @@ mod tests {
             "say claim --tool codex:x",
             "say --help",
         ] {
-            assert!(prepare(&argv(line), &env(&me)).args.is_none(), "{line}");
+            assert!(
+                prepare(&argv(line), Some("liveness"), &env(&me))
+                    .args
+                    .is_none(),
+                "{line}"
+            );
         }
     }
 
     #[test]
-    fn a_contradicting_id_warns_and_a_launched_worker_does_not() {
+    fn a_contradicting_id_warns_against_the_id_rally_resolved() {
         let line = argv("say claim --tool codex --path a");
         let own = ("CLAUDE_CODE_SESSION_ID", "aaa");
         assert_eq!(
-            prepare(&line, &env(&[own])).mismatch,
+            prepare(&line, None, &env(&[own])).mismatch,
             Some(("claude_code:aaa".into(), "codex".into()))
         );
-        let managed = [own, ("RALLY_TOOL_ID", "claude_code:w")];
-        assert_eq!(prepare(&line, &env(&managed)).mismatch, None);
+        // A launcher-assigned name is the worker's own, not a contradiction.
+        let managed = [own, ("RALLY_TOOL_ID", "codex")];
+        assert_eq!(prepare(&line, None, &env(&managed)).mismatch, None);
+        let helper = [own, ("RALLY_AGENT_ID", "helper")];
+        assert_eq!(
+            prepare(&line, None, &env(&helper)).mismatch,
+            Some(("claude_code:helper".into(), "codex".into()))
+        );
         let same = argv("say claim --tool=claude_code:aaa --path a");
-        assert_eq!(prepare(&same, &env(&[own])).mismatch, None);
+        assert_eq!(prepare(&same, None, &env(&[own])).mismatch, None);
+    }
+
+    #[test]
+    fn a_codex_subagent_acts_as_its_parent_like_its_hook_does() {
+        let caller = resolve(&env(&[
+            ("CODEX_SESSION_ID", "parent"),
+            ("CODEX_THREAD_ID", "child"),
+        ]));
+        assert_eq!(caller.tool.as_deref(), Some("codex:parent"));
+    }
+
+    #[test]
+    fn naming_one_of_several_sessions_selects_its_lease() {
+        let both = [
+            ("CLAUDE_CODE_SESSION_ID", "aaa"),
+            ("CODEX_THREAD_ID", "bbb"),
+        ];
+        let session = |tool| session_for(tool, &env(&both));
+        assert_eq!(session("codex:bbb").as_deref(), Some("bbb"));
+        assert_eq!(session("claude_code:aaa").as_deref(), Some("aaa"));
+        assert_eq!(session("codex:other"), None);
     }
 
     #[test]
     fn an_unresolved_caller_explains_the_missing_id() {
-        let none = prepare(&argv("next"), &env(&[]));
+        let none = prepare(&argv("next"), None, &env(&[]));
         assert!(
             none.explain("expected --tool=TOOL".into())
                 .contains("no agent session")
