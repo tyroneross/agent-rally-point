@@ -2116,17 +2116,11 @@ fn run_inner_with(args: &[String]) -> Result<Output> {
         return Err(error);
     }
 
-    // `check` accepts its phase after its flags, and the phase decides whose id
-    // --tool is, so the parser answers first.
-    let phase = match (args.first().map(String::as_str), parse_cli(args)) {
-        (Some("check"), Ok(CliParse::Command(command))) => match *command {
-            CliCommand::Check(check) => Some(check.phase),
-            _ => None,
-        },
-        _ => None,
-    };
-    let caller = caller_identity::prepare(args, phase.as_deref(), &|key| env::var(key).ok());
+    let caller = caller_identity::prepare(args, &|key| env::var(key).ok());
     if let Some(reason) = &caller.refused {
+        if hook_before_write {
+            return Ok(hook_before_write_parse_abort(args));
+        }
         return Err(RallyError::Usage(reason.clone()));
     }
     let args: &[String] = caller.args.as_deref().unwrap_or(args);
@@ -7789,25 +7783,20 @@ fn command_version(args: VersionArgs) -> Result<Output> {
 /// registry-backed lease exists.
 fn current_protocol_session(tool: Option<&str>) -> session_identity::ProtocolSessionIdentity {
     let mut inputs = session_identity::EndpointInputs::from_env();
-    // A hook transaction carries the host's own session id. Use it as the
-    // parent lease unless the environment already supplied one, so the hook's
-    // claims carry the same lease as `RALLY_SESSION_ID=<host-session> rally ...`
-    // from that agent. See `HostSessionScope`.
-    if inputs.managed_session_id.is_none()
-        && inputs.parent_session_id.is_none()
-        && let Some(host_session) = HOOK_HOST_SESSION.with(|cell| cell.borrow().clone())
+    // Without RALLY_SESSION_ID the lease comes from the host session. A hook
+    // transaction carries that id itself (see `HostSessionScope`). A command the
+    // agent types has no envelope, so when it acts under an id this environment
+    // supports, it gets the session behind that id, which is the lease the hook
+    // would use. Either one outranks the general Antigravity fallback, which may
+    // be the launcher's session. Any other id keeps the previous derivation:
+    // Rally cannot know that a chosen name belongs to this session.
+    let env_lease = env::var("RALLY_SESSION_ID").is_ok_and(|value| !value.is_empty());
+    if !env_lease
+        && let Some(session) = HOOK_HOST_SESSION
+            .with(|cell| cell.borrow().clone())
+            .or_else(|| caller_identity::session_for(tool?, &|key| env::var(key).ok()))
     {
-        inputs.parent_session_id = Some(host_session);
-    }
-    // A command the agent types has no hook envelope. When it acts under the
-    // id its own host session implies, it gets the lease the hook would use.
-    // Any other id keeps the previous derivation: Rally cannot know that a
-    // chosen name belongs to this session.
-    if inputs.managed_session_id.is_none()
-        && inputs.parent_session_id.is_none()
-        && let Some(tool) = tool
-    {
-        inputs.parent_session_id = caller_identity::session_for(tool, &|key| env::var(key).ok());
+        inputs.parent_session_id = Some(session);
     }
     // In hook/non-interactive invocations the short-lived `rally` child pid is
     // not a stable session endpoint. The host-supplied observer pid identifies

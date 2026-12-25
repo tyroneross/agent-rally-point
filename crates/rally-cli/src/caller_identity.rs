@@ -16,6 +16,9 @@
 //! "ambiguous" and never a guess. This prevents mistakes; it does not
 //! authenticate anyone (see docs/security/TRUST-MODEL.md).
 
+use crate::cli::{
+    BacklogSubcommand, CliCommand, CliParse, LeadSubcommand, StatusSubcommand, parse_cli,
+};
 use crate::hook_runtime;
 use crate::output::Output;
 use serde::Serialize;
@@ -128,10 +131,14 @@ pub(crate) fn resolve(env: &dyn Fn(&str) -> Option<String>) -> CallerIdentity {
     // A launcher-assigned id wins, exactly as it does in the hook.
     if let Some(tool) = get("RALLY_TOOL_ID") {
         let family = tool.split(':').next().unwrap_or_default();
+        let known = |name: &str| HOST_SESSION_VARS.iter().any(|(host, _)| *host == name);
+        // A free-form name such as `reviewer:one` says nothing about the host,
+        // so a sole host session is the one behind it.
         let session = get("RALLY_SESSION_ID").or_else(|| {
             hosts
                 .iter()
-                .find(|(host, _, session)| *host == family && named(host, session) == tool)
+                .find(|(host, _, _)| *host == family)
+                .or_else(|| hosts.first().filter(|_| hosts.len() == 1 && !known(family)))
                 .map(|(_, _, session)| session.clone())
         });
         return CallerIdentity {
@@ -167,35 +174,46 @@ pub(crate) fn resolve(env: &dyn Fn(&str) -> Option<String>) -> CallerIdentity {
 /// Is `--tool` on this command the agent running it? On every other command it
 /// is a filter, a target, or a child's new id, and leaving it out has a
 /// meaning of its own, so Rally must not fill it in.
-fn tool_means_caller(args: &[String], phase: Option<&str>) -> bool {
-    let word = |index: usize| args.get(index).map(String::as_str).unwrap_or_default();
-    match word(0) {
-        "enter" | "say" | "next" | "inbox" | "ack" | "retract" | "self-exit-check"
-        | "claims-refresh" | "route-findings" => true,
-        "status" => word(1) == "post",
-        "backlog" => matches!(word(1), "add" | "update" | "done"),
-        "lead" => matches!(word(1), "handoff" | "assign" | "relinquish"),
+fn tool_means_caller(command: &CliCommand) -> bool {
+    match command {
+        CliCommand::Enter(_)
+        | CliCommand::Say(_)
+        | CliCommand::Next(_)
+        | CliCommand::Inbox(_)
+        | CliCommand::Ack(_)
+        | CliCommand::Retract(_)
+        | CliCommand::SelfExitCheck(_)
+        | CliCommand::ClaimsRefresh(_)
+        | CliCommand::RouteFindings(_) => true,
+        CliCommand::Status(args) => matches!(args.subcommand, StatusSubcommand::Post(_)),
+        CliCommand::Backlog(args) => !matches!(args.subcommand, BacklogSubcommand::List),
+        CliCommand::Lead(args) => !matches!(args.subcommand, LeadSubcommand::Show),
         // With an envelope flag, `--tool` is the agent the envelope is for.
-        "mission" => {
-            has_flag(args, "--set") && !has_flag(args, "--may") && !has_flag(args, "--must-check")
+        CliCommand::Mission(args) => {
+            args.set.is_some() && args.may.is_none() && args.must_check.is_none()
         }
-        // Under `liveness`, `--tool` is the agent to act on. The phase can
-        // follow the flags, so only the parser can say which phase this is.
-        "check" => matches!(
-            phase,
-            Some("before-write" | "before-complete" | "coordination")
+        // Under `liveness`, `--tool` is the agent to act on.
+        CliCommand::Check(args) => matches!(
+            args.phase.as_str(),
+            "before-write" | "before-complete" | "coordination"
         ),
+        // `inject` is left out on purpose. A sender Rally can name must hold
+        // the lead seat and an unnamed one need not, so filling the name in
+        // would start refusing messages that are delivered today.
         _ => false,
     }
 }
 
-fn has_flag(args: &[String], flag: &str) -> bool {
-    args.iter().any(|arg| {
-        arg == flag
-            || arg
-                .strip_prefix(flag)
-                .is_some_and(|rest| rest.starts_with('='))
-    })
+/// `args` with `--tool <tool>` added after everything the user typed, but
+/// ahead of a `--` separator.
+fn with_tool(args: &[String], tool: &str) -> Vec<String> {
+    let at = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    let mut filled = args.to_vec();
+    filled.splice(at..at, ["--tool".to_string(), tool.to_string()]);
+    filled
 }
 
 fn given_tools(args: &[String]) -> Vec<&str> {
@@ -222,19 +240,21 @@ pub(crate) struct CallerNote {
     mismatch: Option<(String, String)>,
 }
 
-/// `check_phase` is the phase the parser found when the command is `check`.
-pub(crate) fn prepare(
-    args: &[String],
-    check_phase: Option<&str>,
-    env: &dyn Fn(&str) -> Option<String>,
-) -> CallerNote {
+/// The parser decides which command this is, because subcommands and phases may
+/// follow flags. A missing `--tool` can itself be the parse error, so a stand-in
+/// takes its place for that question only.
+pub(crate) fn prepare(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> CallerNote {
     let mut note = CallerNote::default();
-    if !tool_means_caller(args, check_phase)
-        || args.iter().any(|arg| arg == "--help" || arg == "-h")
-    {
-        return note;
-    }
     let given = given_tools(args);
+    let probe = if given.is_empty() {
+        with_tool(args, "caller")
+    } else {
+        args.to_vec()
+    };
+    match parse_cli(&probe) {
+        Ok(CliParse::Command(command)) if tool_means_caller(&command) => {}
+        _ => return note,
+    }
     let caller = resolve(env);
     // `--tool "$TOOL"` with TOOL unset. Recording facts under no name would
     // leave claims nobody can release.
@@ -248,15 +268,9 @@ pub(crate) fn prepare(
     }
     if given.is_empty() {
         match caller.tool {
-            Some(tool) => {
-                let at = args
-                    .iter()
-                    .position(|arg| arg.starts_with('-'))
-                    .unwrap_or(args.len());
-                let mut filled = args.to_vec();
-                filled.splice(at..at, ["--tool".to_string(), tool]);
-                note.args = Some(filled);
-            }
+            Some(tool) => note.args = Some(with_tool(args, &tool)),
+            // Acting as nobody would check nothing and sign facts "unknown".
+            None if caller.ambiguous => note.refused = Some(caller.unresolved_reason()),
             None => note.unresolved = Some(caller.unresolved_reason()),
         }
         return note;
@@ -378,15 +392,17 @@ mod tests {
             "route-findings --file f --verified",
             "mission --set x",
             "lead relinquish",
-            "retract claim-1",
+            "retract claim-1 --reason x",
             "status post --state idle",
-            "backlog add --title x",
+            "status --json post --state idle",
+            "lead --json relinquish",
+            "backlog --json done --id x",
+            "check --strict coordination",
             "ack",
         ] {
-            let args = prepare(&argv(line), None, &env(&me)).args.expect(line);
+            let args = prepare(&argv(line), &env(&me)).args.expect(line);
             assert_eq!(given_tools(&args), ["claude_code:aaa"], "{line}");
-            let used = crate::cli::reject_unknown_command(&args);
-            assert!(used.is_ok(), "{line} is not a command");
+            assert!(parse_cli(&args).is_ok(), "{line} does not parse");
         }
         for line in [
             "recent --json",
@@ -403,12 +419,7 @@ mod tests {
             "say claim --tool codex:x",
             "say --help",
         ] {
-            assert!(
-                prepare(&argv(line), Some("liveness"), &env(&me))
-                    .args
-                    .is_none(),
-                "{line}"
-            );
+            assert!(prepare(&argv(line), &env(&me)).args.is_none(), "{line}");
         }
     }
 
@@ -417,19 +428,41 @@ mod tests {
         let line = argv("say claim --tool codex --path a");
         let own = ("CLAUDE_CODE_SESSION_ID", "aaa");
         assert_eq!(
-            prepare(&line, None, &env(&[own])).mismatch,
+            prepare(&line, &env(&[own])).mismatch,
             Some(("claude_code:aaa".into(), "codex".into()))
         );
         // A launcher-assigned name is the worker's own, not a contradiction.
         let managed = [own, ("RALLY_TOOL_ID", "codex")];
-        assert_eq!(prepare(&line, None, &env(&managed)).mismatch, None);
+        assert_eq!(prepare(&line, &env(&managed)).mismatch, None);
         let helper = [own, ("RALLY_AGENT_ID", "helper")];
         assert_eq!(
-            prepare(&line, None, &env(&helper)).mismatch,
+            prepare(&line, &env(&helper)).mismatch,
             Some(("claude_code:helper".into(), "codex".into()))
         );
         let same = argv("say claim --tool=claude_code:aaa --path a");
-        assert_eq!(prepare(&same, None, &env(&[own])).mismatch, None);
+        assert_eq!(prepare(&same, &env(&[own])).mismatch, None);
+    }
+
+    #[test]
+    fn an_ambiguous_caller_is_refused_instead_of_acting_as_nobody() {
+        let both = [
+            ("CLAUDE_CODE_SESSION_ID", "aaa"),
+            ("CODEX_THREAD_ID", "bbb"),
+        ];
+        for line in ["check before-complete --strict", "mission --set x"] {
+            let refused = prepare(&argv(line), &env(&both)).refused.expect(line);
+            assert!(refused.contains("claude_code:aaa, codex:bbb"), "{refused}");
+        }
+        let read = prepare(&argv("room --json"), &env(&both));
+        assert_eq!(read.refused, None);
+    }
+
+    #[test]
+    fn a_free_form_assigned_name_keeps_the_sole_hosts_lease() {
+        let codex = ("CODEX_SESSION_ID", "fresh");
+        let session = |tool| resolve(&env(&[codex, ("RALLY_TOOL_ID", tool)])).session;
+        assert_eq!(session("reviewer:one").as_deref(), Some("fresh"));
+        assert_eq!(session("claude_code:other"), None);
     }
 
     #[test]
@@ -455,7 +488,7 @@ mod tests {
 
     #[test]
     fn an_unresolved_caller_explains_the_missing_id() {
-        let none = prepare(&argv("next"), None, &env(&[]));
+        let none = prepare(&argv("next"), &env(&[]));
         assert!(
             none.explain("expected --tool=TOOL".into())
                 .contains("no agent session")

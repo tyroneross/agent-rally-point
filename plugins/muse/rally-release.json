@@ -3,5 +3,5 @@
   "version": "0.2.13",
   "canonical_provider": "agent-rally-point@agent-rally-point",
   "source": "https://github.com/tyroneross/agent-rally-point.git",
-  "generated_surface_digest": "sha256:d35cd9d0ef7865efc6efb48653a58dbba5c5d3592d99d0bb0463b7f0a2104c20"
+  "generated_surface_digest": "sha256:cd372ecf24c7b5570d38c11fac6098c84aecf84e681d11cde520d33609bbfa51"
 }

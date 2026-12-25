@@ -50,7 +50,9 @@ that is not this session's.
 
 Upgrading from a version without this rule: release claims you took by hand in
 tmux or a terminal first, or let their leases expire. They belong to the old
-terminal lease, not to your session.
+terminal lease, not to your session. If you already upgraded, release them from
+that same terminal with your session variables cleared for one command, for
+example `env -u CLAUDE_CODE_SESSION_ID rally say release --tool <id> --ref <claim-id> --subject done`.
 
 **No id from `whoami`?** `data.whoami.tool` is null when your host exports no
 session, or when `caller.ambiguous` is true because another agent started you

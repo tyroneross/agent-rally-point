@@ -203,6 +203,57 @@ fn claims_refresh_and_authored_facts_name_the_caller() {
 
     let mission = repo.ok(&["mission", "--set", "ship", "--json"], &[CLAUDE]);
     assert!(mission.to_string().contains(SID), "{mission}");
+
+    // The subcommand may follow a flag, and an empty author is refused there too.
+    let post = ["status", "--json", "post", "--state", "idle"];
+    let posted = repo.ok(&post, &[CLAUDE]);
+    assert!(posted.to_string().contains(SID), "{posted}");
+    let empty = ["status", "--json", "post", "--tool=", "--state", "idle"];
+    assert!(!repo.run(&empty, &[CLAUDE]).status.success());
+}
+
+#[test]
+fn an_ambiguous_caller_cannot_pass_its_completion_check_as_nobody() {
+    let repo = Repo::new("ambiguous");
+    let nested = [CLAUDE, ("CODEX_THREAD_ID", "kid"), ("TMUX_PANE", "%4")];
+    let output = repo.run(&["check", "before-complete", "--strict", "--json"], &nested);
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(error.contains("codex:kid"), "{error}");
+}
+
+#[test]
+fn claims_from_the_old_terminal_lease_can_still_be_released_after_upgrading() {
+    let repo = Repo::new("upgrade");
+    let tool = format!("claude_code:{SID}");
+    let pane = ("TMUX_PANE", "%4");
+    // Without a host session Rally derives the lease the old version used.
+    let claim = [
+        "say",
+        "claim",
+        "--tool",
+        &tool,
+        "--subject",
+        "x",
+        "--path",
+        "a",
+        "--json",
+    ];
+    let claim = repo.ok(&claim, &[pane]);
+    let id = claim["data"]["say"]["fact"]["event_id"].as_str().unwrap();
+    let release = [
+        "say",
+        "release",
+        "--tool",
+        &tool,
+        "--ref",
+        id,
+        "--subject",
+        "done",
+        "--json",
+    ];
+    assert!(!repo.run(&release, &[pane, CLAUDE]).status.success());
+    repo.ok(&release, &[pane]);
 }
 
 #[test]
@@ -210,6 +261,14 @@ fn naming_yourself_among_several_sessions_uses_that_sessions_lease() {
     let repo = Repo::new("nested");
     let nested = [CLAUDE, ("CODEX_THREAD_ID", "kid"), ("TMUX_PANE", "%4")];
     let who = repo.ok(&["whoami", "--tool", "codex:kid", "--json"], &nested);
+    let identity = &who["data"]["whoami"]["session_identity"];
+    assert_eq!(identity["session_id"], "sess:parent:kid#live");
+    // A launcher's Antigravity session must not take over the named session.
+    let outer = [
+        ("ANTIGRAVITY_CONVERSATION_ID", "outer"),
+        ("CODEX_THREAD_ID", "kid"),
+    ];
+    let who = repo.ok(&["whoami", "--tool", "codex:kid", "--json"], &outer);
     let identity = &who["data"]["whoami"]["session_identity"];
     assert_eq!(identity["session_id"], "sess:parent:kid#live");
     let who = repo.ok(&["whoami", "--tool", "codex:other", "--json"], &nested);

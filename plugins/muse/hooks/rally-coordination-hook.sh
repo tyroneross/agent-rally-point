@@ -2521,7 +2521,7 @@ if (handoffs) {
       const ev = (Array.isArray(h.evidence) ? h.evidence : []).slice(0, 2).map(e => prose(e, 80)).join(", ");
       return `[${ident(h.event_id || "?", 60)}] from ${ident(h.tool || "?", 60)} subject ${prose(h.subject || "(no subject)", 120)}${ev ? ` evidence ${ev}` : ""}`;
     }).join(" | ");
-    msg += `INBOUND HANDOFF${forMe.length > 1 ? "S" : ""} ADDRESSED TO YOU — ACK before doing the work: ${detail}${forMe.length > 3 ? ` (+${forMe.length - 3} more)` : ""}. ACK with \`rally say handoff --tool ${hostId(tool, 60)} --ref <event-id> --target <sender-tool>\`, then open the item from the ledger and read the brief yourself. `;
+    msg += `INBOUND HANDOFF${forMe.length > 1 ? "S" : ""} ADDRESSED TO YOU — ACK before doing the work: ${detail}${forMe.length > 3 ? ` (+${forMe.length - 3} more)` : ""}. ACK with \`rally say handoff --tool ${hostId(tool, 64)} --ref <event-id> --target <sender-tool>\`, then open the item from the ledger and read the brief yourself. `;
   }
   if (others) msg += `${others} other open handoff(s) (not addressed to you). `;
 }
@@ -3121,7 +3121,7 @@ const BRIEF_MAX = 420;
 const BRIEF_PROSE = 100;
 const BRIEF_PROSE_SHORT = 60;
 // One clause only: `briefLadder` owns the ` · ` grammar between clauses.
-const BRIEF_SELF = hostId(tool, 60);
+const BRIEF_SELF = hostId(tool, 64);
 // The agent has no other way to learn its own id, and SessionStart also runs
 // after compaction, when it has just forgotten it.
 const BRIEF_BANNER = "Agent Rally active; you are " + BRIEF_SELF + " in Rally; frame: rally help frame";
