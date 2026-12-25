@@ -18196,6 +18196,7 @@ mod tests {
 
     #[test]
     fn ensure_presence_registers_same_tool_sibling_session() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("ensure-presence-sibling");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
