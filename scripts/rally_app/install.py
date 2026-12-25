@@ -100,10 +100,19 @@ def activate(release, old_core, old_engine):
                 switch(current, dest)
         else:
             backup = BASE / "before-bundle"
-            backup.mkdir()
+            backup.mkdir(exist_ok=True)
+            if backup.is_symlink():
+                raise ValueError("Unexpected backup directory link")
             for name in paths:
-                if (BIN / name).exists():
-                    shutil.copy2(BIN / name, backup / name)
+                original, saved = BIN / name, backup / name
+                if saved.exists() or saved.is_symlink():
+                    if saved.is_symlink() or not original.is_file() or digest(saved) != digest(original):
+                        raise ValueError("Preserve and inspect different backup for " + name)
+                elif original.exists():
+                    with tempfile.TemporaryDirectory(dir=BASE) as scratch:
+                        copy = Path(scratch) / name
+                        shutil.copy2(original, copy)
+                        os.replace(copy, saved)
             switch(current, dest)
             changed = []
             try:

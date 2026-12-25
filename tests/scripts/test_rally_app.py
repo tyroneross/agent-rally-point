@@ -33,6 +33,7 @@ class WakeTests(unittest.TestCase):
         self.agent.renew = 0
         self.agent.deferred = None
         self.agent.retry = {}
+        self.agent.refusals = {}
         self.app.answer = Mock(return_value="ok")
 
     def test_ambiguous_call_held_across_restart(self):
@@ -52,6 +53,27 @@ class WakeTests(unittest.TestCase):
         self.app.answer.assert_called_once()
         self.assertEqual(self.agent.call_args_list[0], self.agent.call_args_list[1])
         self.assertIsNone(self.db.execute("SELECT answer FROM calls").fetchone()[0])
+
+    def test_repeated_finish_refusal_holds_saved_answer(self):
+        self.agent.side_effect = [self.app.Refused()] * 3 + [dict(state="blocked")]
+        for _ in range(2):
+            with self.assertRaises(self.app.Refused):
+                self.app.execute(self.db, self.agent, self.job)
+        self.app.execute(self.db, self.agent, self.job)
+        self.agent.assert_called_with("block", id="job1", reason="finish_refused")
+        self.assertEqual(tuple(self.db.execute("SELECT state,answer FROM calls").fetchone()),
+                         ("held", "ok"))
+        self.app.answer.assert_called_once()
+
+    def test_malformed_reply_does_not_starve_next_request(self):
+        for key in ("a", "b"):
+            self.db.execute("""INSERT INTO requests VALUES
+                (?,?,?,?,'lead','studio-claude','task',NULL,'queued',0)""",
+                (key, key, str(self.root), self.root.stat().st_ino))
+        self.app.deliver = Mock(side_effect=[TypeError(), None])
+        self.app.dispatch(self.db, self.agent)
+        self.assertEqual(self.app.deliver.call_count, 2)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM requests WHERE state='held'").fetchone()[0], 1)
 
     def test_unenrolled_sender(self):
         with self.assertRaises(ValueError):
@@ -123,7 +145,18 @@ class WakeTests(unittest.TestCase):
         first = self.root / "first"
         version = installer.build(first, core, engine)
         installer.HERE = first
-        installer.activate(version, None, None)
+        installer.BIN.mkdir()
+        old = installer.BIN / "rally"
+        old.write_text("old core")
+        backup = installer.BASE / "before-bundle"
+        backup.mkdir(parents=True, mode=0o700)
+        installer.BASE.chmod(0o700)
+        (backup / "rally").write_text("unrelated backup")
+        with self.assertRaisesRegex(ValueError, "different backup"):
+            installer.activate(version, installer.digest(old), None)
+        self.assertEqual((backup / "rally").read_text(), "unrelated backup")
+        shutil.copy2(old, backup / "rally")
+        installer.activate(version, installer.digest(old), None)
         second = self.root / "second"
         engine.write_text("#!/bin/sh\necho rally-engine 2 agent consult rpc bind grant\n")
         second_version = installer.build(second, core, engine)

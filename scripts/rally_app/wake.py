@@ -37,6 +37,10 @@ def require(test, reason):
         raise ValueError(reason)
 
 
+class Refused(ValueError):
+    """A negative Engine receipt, distinct from transport failure."""
+
+
 class Hold(Exception):
     """The original room or assignment no longer matches."""
 
@@ -119,6 +123,7 @@ class Agent:
         self.name = name
         self.child = None
         self.deferred = None
+        self.refusals = {}
 
     def close(self):
         if self.child:
@@ -141,7 +146,9 @@ class Agent:
         self.child.stdin.flush()
         require(select.select([self.child.stdout], [], [], 35)[0], "Engine timeout")
         reply = json.loads(self.child.stdout.readline())
-        require(reply.get("ok"), "Engine refused " + op)
+        if reply.get("ok") is False:
+            raise Refused("Engine refused " + op)
+        require(reply.get("ok") is True, "Invalid Engine reply")
         return reply["data"]
 
 
@@ -203,7 +210,17 @@ def execute(db, agent, work):
     record = db.execute("SELECT * FROM calls WHERE job=?", (job,)).fetchone()
     require(record["route"] == route, "Mismatched job owner")
     if record["state"] == "ready":
-        result = agent("finish", id=job, result=record["answer"])
+        try:
+            result = agent("finish", id=job, result=record["answer"])
+        except Refused:
+            agent.refusals[job] = agent.refusals.get(job, 0) + 1
+            if agent.refusals[job] < 3:
+                raise
+            agent("block", id=job, reason="finish_refused")
+            db.execute("UPDATE calls SET state='held',updated=? WHERE job=?", (int(time.time()), job))
+            agent.refusals.pop(job)
+            return
+        agent.refusals.pop(job, None)
         require(result["state"] == "done" and result["id"] == job, "Missing finish receipt")
         db.execute("UPDATE calls SET state='done',answer=NULL,updated=? WHERE job=?",
                    (int(time.time()), job))
@@ -341,9 +358,10 @@ def dispatch(db, agent):
                 recover(db, req)
             else:
                 deliver(db, agent, req)
-        except Hold as exc:
+        except (Hold, TypeError, AttributeError) as exc:
             db.execute("UPDATE requests SET state='held',updated=? WHERE token=?", (int(time.time()), key))
-            print("Held", req["ref"] or key, exc, file=sys.stderr, flush=True)
+            print("Held", req["ref"] or key, exc if isinstance(exc, Hold) else "Invalid reply",
+                  file=sys.stderr, flush=True)
         except (ValueError, OSError, subprocess.SubprocessError, KeyError) as exc:
             agent.close()
             delay = min(60, 2 * delay or 2)
