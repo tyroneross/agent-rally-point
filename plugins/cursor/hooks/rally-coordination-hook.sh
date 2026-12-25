@@ -2499,6 +2499,7 @@ const showPrompt = promptMode !== "off";
 if (!showPrompt && peers.length === 0 && claims.length === 0 && handoffs === 0 && statusLines.length === 0) { process.stdout.write("{}"); process.exit(0); }
 let msg = "";
 if (showPrompt) {
+  msg += `You are ${hostId(tool, 64)} in Rally. `;
   msg += "Agent Rally Point is active in this repo. Agents will enter the room, check coordination before edits, and surface handoffs. Message frames separate sender, intent, control attempt, responsibility, and authority; non-controlling messages leave action to the receiver. Decode with `rally help frame`. Turn off this session: `RALLY_HOOKS=off`; repo: `rally hooks off --scope repo`; status: `rally hooks status`. ";
 }
 // SEC-004: ledgerData is the PROVENANCE FLAG. It is computed from the shape of
@@ -3927,7 +3928,7 @@ function rosterLine(lines) {
 
 if (!briefMode && visible?.present) {
   const roster = rosterLine(peerStatusLines);
-  const nextCmd = `rally next --tool ${ident(tool || "<you>", 60)}`;
+  const nextCmd = `rally next --tool ${ident(tool || "<you>", 64)}`;
   const parts = [visible.message];
   if (visible.why) parts.push(`  Why: ${visible.why}`);
   parts.push(`  Next: ${nextCmd}${roster ? ` · ${roster}` : ""}`);

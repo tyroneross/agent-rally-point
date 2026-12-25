@@ -17,7 +17,8 @@
 //! authenticate anyone (see docs/security/TRUST-MODEL.md).
 
 use crate::cli::{
-    BacklogSubcommand, CliCommand, CliParse, LeadSubcommand, StatusSubcommand, parse_cli,
+    BacklogSubcommand, CliCommand, CliParse, LeadSubcommand, SessionLifecycleSubcommand,
+    StatusSubcommand, parse_cli,
 };
 use crate::hook_runtime;
 use crate::output::Output;
@@ -188,6 +189,12 @@ fn tool_means_caller(command: &CliCommand) -> bool {
         CliCommand::Status(args) => matches!(args.subcommand, StatusSubcommand::Post(_)),
         CliCommand::Backlog(args) => !matches!(args.subcommand, BacklogSubcommand::List),
         CliCommand::Lead(args) => !matches!(args.subcommand, LeadSubcommand::Show),
+        CliCommand::SessionLifecycle(args) => {
+            matches!(args.subcommand, SessionLifecycleSubcommand::Close(_))
+        }
+        CliCommand::Routes(args) => args.probe.is_some(),
+        // The compact view is the caller's own; the full room takes a filter.
+        CliCommand::Room(args) => args.compact,
         // With an envelope flag, `--tool` is the agent the envelope is for.
         CliCommand::Mission(args) => {
             args.set.is_some() && args.may.is_none() && args.must_check.is_none()
@@ -212,7 +219,8 @@ fn with_tool(args: &[String], tool: &str) -> Vec<String> {
         .position(|arg| arg == "--")
         .unwrap_or(args.len());
     let mut filled = args.to_vec();
-    filled.splice(at..at, ["--tool".to_string(), tool.to_string()]);
+    // One argument, so an id that looks like an option stays a value.
+    filled.insert(at, format!("--tool={tool}"));
     filled
 }
 
@@ -398,6 +406,9 @@ mod tests {
             "lead --json relinquish",
             "backlog --json done --id x",
             "check --strict coordination",
+            "routes --probe peer",
+            "room --compact",
+            "session close",
             "ack",
         ] {
             let args = prepare(&argv(line), &env(&me)).args.expect(line);
@@ -407,6 +418,7 @@ mod tests {
         for line in [
             "recent --json",
             "room --json",
+            "routes --json",
             "status read",
             "check liveness",
             "mission --may x",

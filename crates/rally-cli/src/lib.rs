@@ -2141,7 +2141,8 @@ fn run_inner_with(args: &[String]) -> Result<Output> {
     };
 
     let mut output = run_command(command).map_err(explain)?;
-    caller.attach(&mut output, wants_json);
+    let json = output.json;
+    caller.attach(&mut output, json);
     Ok(output)
 }
 

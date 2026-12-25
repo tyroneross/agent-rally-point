@@ -93,6 +93,9 @@ pub fn rally_command() -> Command {
         "CODEX_SESSION_ID",
         "CODEX_THREAD_ID",
         "ANTIGRAVITY_CONVERSATION_ID",
+        "RALLY_TOOL_ID",
+        "RALLY_AGENT_ID",
+        "RALLY_SESSION_ID",
     ] {
         cmd.env_remove(key);
     }

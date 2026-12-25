@@ -40,8 +40,8 @@ rally next --json
 Leave out `--tool` on commands where you are the one acting: `enter`, `ack`,
 `next`, `inbox`, `say`, `status post`, `check before-write|before-complete|coordination`,
 `backlog add|update|done`, `retract`, `lead handoff|assign|relinquish` and
-`claims-refresh`. On other commands, such as `recent` and `room`, `--tool` is a
-filter or a target.
+`claims-refresh`, `room --compact`, `routes --probe` and `session close`. On other
+commands, such as `recent` and the full `room`, `--tool` is a filter or a target.
 
 Examples below pass `--tool "$TOOL"`. If your shell does not keep variables
 between commands, leave the flag out or write the id itself; an empty `--tool`
@@ -51,13 +51,20 @@ that is not this session's.
 Upgrading from a version without this rule: release claims you took by hand in
 tmux or a terminal first, or let their leases expire. They belong to the old
 terminal lease, not to your session. If you already upgraded, release them from
-that same terminal with your session variables cleared for one command, for
-example `env -u CLAUDE_CODE_SESSION_ID rally say release --tool <id> --ref <claim-id> --subject done`.
+that same terminal with every host session variable cleared for one command:
 
-**No id from `whoami`?** `data.whoami.tool` is null when your host exports no
-session, or when `caller.ambiguous` is true because another agent started you
-and its session variables came along. Choose one name and register one lease,
-then reuse both for the whole session:
+```bash
+env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_SESSION_ID -u CODEX_SESSION_ID -u CODEX_THREAD_ID \
+  rally say release --tool <id> --ref <claim-id> --subject done
+```
+
+**More than one candidate?** `caller.ambiguous` is true when another agent
+started you and its session variables came along. Set `TOOL` to the entry in
+`caller.candidates` for the host you run in, and pass `--tool "$TOOL"` on every
+command. That keeps the lease your hooks use, so do not register a new one.
+
+**No id and no candidates?** Your host exports no session. Choose one name and
+register one lease, then reuse both for the whole session:
 
 ```bash
 HOST="${RALLY_HOST_FAMILY:-codex}"  # claude_code, cursor, gemini, etc.

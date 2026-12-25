@@ -37,14 +37,7 @@ impl Repo {
     fn command(&self, args: &[&str], env: &[(&str, &str)]) -> Command {
         let mut command = rally_cmd::rally_command();
         // GITHUB_RUN_ID makes the CI job the session, ahead of any host session.
-        for key in [
-            "RALLY_TOOL_ID",
-            "RALLY_AGENT_ID",
-            "RALLY_SESSION_ID",
-            "GITHUB_RUN_ID",
-        ] {
-            command.env_remove(key);
-        }
+        command.env_remove("GITHUB_RUN_ID");
         command
             .args(args)
             .current_dir(&self.0)
@@ -286,4 +279,14 @@ fn an_empty_tool_is_refused_and_names_the_way_out() {
         error.contains("--tool is empty") && error.contains(SID),
         "{error}"
     );
+}
+
+#[test]
+fn an_id_that_looks_like_an_option_cannot_skip_the_check() {
+    let repo = Repo::new("option-id");
+    let odd = [("RALLY_TOOL_ID", "--help"), ("RALLY_SESSION_ID", "s1")];
+    let args = ["check", "before-complete", "--strict", "--json"];
+    let output = repo.run(&args, &odd);
+    let body: Value = serde_json::from_slice(&output.stdout).expect("a check result, not help");
+    assert_eq!(body["data"]["check"]["tool"], "--help");
 }
