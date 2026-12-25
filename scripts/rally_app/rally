@@ -1,0 +1,40 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+set -eu
+root=$(dirname "$(/bin/realpath "$0")")
+if [ ! -x "$root/rally-core" ] || [ ! -x "$root/rally-engine" ]; then
+  echo "Rally Point installation incomplete. Restore the last complete bundle." >&2
+  exit 1
+fi
+case "${1-}" in
+  --help|-h)
+    "$root/rally-core" "$@"
+    printf '\n  rally wake --help  Send an unattended review or check worker status\n  rally engine --help  Manage the included Engine\n'
+    exit 0 ;;
+  engine) shift; exec "$root/rally-engine" "$@" ;;
+  wake) shift
+    if [ "${1-}" = engine ]; then
+      shift
+      export RALLY_ENGINE_HOME="$HOME/.local/share/rally-point/engine"
+      exec "$root/rally-engine" "$@"
+    fi
+    exec /usr/bin/python3 -I -B "$root/wake.py" "$@" ;;
+  say)
+    if [ "${2-}" = handoff ]; then
+      previous=''
+      wake=no
+      for arg in "$@"; do
+        case "$previous/$arg" in
+          --target/wake:*|*/--target=wake:*) wake=yes ;;
+        esac
+        case "$arg" in
+          --ref|--ref=*|--audit-only) exec "$root/rally-core" "$@" ;;
+        esac
+        previous=$arg
+      done
+      if [ "$wake" = yes ]; then
+        exec /usr/bin/python3 -I -B "$root/wake.py" handoff "$@"
+      fi
+    fi ;;
+esac
+exec "$root/rally-core" "$@"

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2025-2026 Tyrone Ross, Jr <46267523+tyroneross@users.noreply.github.com>
 # SPDX-License-Identifier: Apache-2.0
 #
-# install-rally.sh — the only way the rally CLI gets installed.
+# install-rally.sh — standalone CLI installer. See docs/UNIFIED-APP.md for paired installs.
 #
 # WHY THIS EXISTS (ARP-001). Coordination hooks used to provision the binary on
 # SessionStart. That meant opening or trusting the repo could download an
@@ -104,6 +104,9 @@ _say_rejection_log() {
 
 if [ -z "${HOME:-}" ]; then
   fail "HOME is not set. There is nowhere safe to install."
+fi
+if [ -L "$HOME/.local/lib/rally-point/current" ] && [ "$DRY_RUN" != 1 ]; then
+  fail "This Mac uses the unified Rally Point app. Update the complete bundle as described in docs/UNIFIED-APP.md."
 fi
 if [ ! -x "$ENGINE" ]; then
   fail "provisioning engine missing at $ENGINE. Run this from a checkout of $GH_REPO."
