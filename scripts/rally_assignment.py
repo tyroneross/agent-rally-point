@@ -22,14 +22,24 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def call(*argv, data=None):
-    return subprocess.run(argv, input=data, stdout=subprocess.PIPE, check=True).stdout
+def call(*argv, data=None, env=None):
+    return subprocess.run(argv, input=data, env=env, stdout=subprocess.PIPE, check=True).stdout
 
 
-def rally(*args):
-    row = json.loads(call("rally", *args, "--json"))
+def rally(*args, env=None):
+    row = json.loads(call("rally", *args, "--json", env=env))
     require(row.get("ok") is True, "Rally rejected the operation")
     return row["data"]
+
+
+def proxy_say(session, proxy, kind, *args):
+    # A shell may also be the requester or worker. Give only the proxy child
+    # a separate, stable lease across imports, acceptance and completion.
+    env = os.environ.copy()
+    env.pop("RALLY_MANAGED_SESSION_MODE", None)
+    key = json.dumps([session, proxy]).encode()
+    env["RALLY_SESSION_ID"] = "transfer-" + hashlib.sha256(key).hexdigest()
+    return rally("say", kind, "--tool", proxy, *args, env=env)
 
 
 def once(directory, identity, operation=None):
@@ -78,15 +88,15 @@ def record_report(report, proxy, directory):
     digest = hashlib.sha256(content).hexdigest()
 
     def append():
-        common = ["--tool", proxy, "--ref", link["event_id"],
+        common = ["--ref", link["event_id"],
                   "--subject=Peer reported: " + report["subject"],
                   "--evidence", "peer-reply:" + report["reply_id"],
                   "--evidence", "report-sha256:" + digest]
         if state == "accepted":
-            data = rally("say", "handoff", *common, "--target", link["sender"],
-                         "--handoff-state", "accepted", "--deliver", "record")
+            data = proxy_say(link["session"], proxy, "handoff", *common, "--target", link["sender"],
+                             "--handoff-state", "accepted", "--deliver", "record")
         else:
-            data = rally("say", "artifact", *common)
+            data = proxy_say(link["session"], proxy, "artifact", *common)
         return {"event_id": data["say"]["fact"]["event_id"], "digest": digest}
 
     result = once(directory, ["record", link["session"], report["reply_id"]], append)
@@ -148,9 +158,9 @@ def transfer(a):
     marker = "remote:" + a.event
 
     def receive():
-        result = rally("say", "handoff", "--tool", proxy, "--target", a.worker,
-                       "--deliver", "local", "--subject=" + frame["subject"],
-                       "--evidence", marker, "--evidence", "base:" + a.base)
+        result = proxy_say(a.session, proxy, "handoff", "--target", a.worker,
+                           "--deliver", "local", "--subject=" + frame["subject"],
+                           "--evidence", marker, "--evidence", "base:" + a.base)
         return {"binding": binding, "local_id": result["say"]["fact"]["event_id"]}
 
     # One import per local session, even if a later caller changes the worker.

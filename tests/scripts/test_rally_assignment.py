@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: 2026 Tyrone Ross, Jr
 # SPDX-License-Identifier: Apache-2.0
-"""Offline assignment checks. Real Git with controlled room and Engine responses."""
+"""Assignment checks with real Git, optional Rally CLI and controlled Engine responses."""
 import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,46 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import rally_assignment as adapter
+
+
+@unittest.skipUnless(shutil.which("rally"), "requires Rally CLI")
+class ProxyTest(unittest.TestCase):
+    def test_same_shell_can_record_acceptance_and_completion(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {
+                "HOME": root, "PATH": os.environ["PATH"], "RALLY_SESSION_ID": "sender",
+                "RALLY_DAEMON_AUTOSTART": "0"}, clear=True):
+            before = os.getcwd()
+            try:
+                os.chdir(root)
+                adapter.call("git", "init", "-q")
+                adapter.rally("init")
+                # The operator importing the request can also be the local worker.
+                imported = adapter.proxy_say("enrolled", "peer:lead", "handoff", "--target", "worker",
+                                             "--subject", "check", "--deliver", "local")
+                local_id = imported["say"]["fact"]["event_id"]
+                adapter.rally("say", "handoff", "--tool", "worker", "--target", "peer:lead",
+                              "--ref", local_id, "--handoff-state", "accepted",
+                              "--subject", "received", "--deliver", "local")
+                self.assertEqual(adapter.handoff(local_id, "peer:lead", "worker")["reply"]["state"],
+                                 "accepted")
+
+                proxy = "peer:worker"
+                fact = adapter.rally("say", "handoff", "--tool", "lead", "--target", proxy,
+                                     "--deliver", "local", "--subject", "check")["say"]["fact"]
+                link = dict(session="enrolled", event_id=fact["event_id"], sender="lead")
+                report = dict(binding=link, subject="received", state="accepted", reply_id="r1")
+                journal = Path(".git/rally-transfer")
+                adapter.record_report(report, proxy, journal)
+                os.environ["RALLY_SESSION_ID"] = "new-shell"
+                report.update(state="done", completion="evidenced", candidate={"text": "ok"},
+                              reply_id="r2", subject="tested")
+                adapter.record_report(report, proxy, journal)
+                self.assertTrue(adapter.record_report(report, proxy, journal)["replayed"])
+                row = adapter.handoff(fact["event_id"], "lead", proxy)
+                self.assertEqual([r["state"] for r in row["reply"]["history"]], ["accepted", "done"])
+                self.assertEqual(row["completion_status"], "evidenced")
+            finally:
+                os.chdir(before)
 
 
 class AssignmentTest(unittest.TestCase):
@@ -53,8 +94,10 @@ class AssignmentTest(unittest.TestCase):
         self.sent.append(json.loads(data))
         return '{"seq":1}'
 
-    def room(self, action, *args):
+    def room(self, action, *args, env=None):
         if action == "say":
+            self.assertNotIn("RALLY_MANAGED_SESSION_MODE", env)
+            self.assertNotEqual(env["RALLY_SESSION_ID"], os.getenv("RALLY_SESSION_ID"))
             if "peer:b" in args:
                 self.assertIn("original", args)
                 self.assertEqual(args[0], "artifact")
@@ -69,6 +112,25 @@ class AssignmentTest(unittest.TestCase):
                     evidence=tags if remote else ["remote:original"])
         return {"replies":{"rows":[dict(fact=fact, reply_fact=self.reply, reply={"state":"done"},
                                        completion_status="evidenced")]}}
+
+    def test_proxy_lease_survives_caller_change_and_is_scoped(self):
+        leases = []
+
+        def capture(action, *args, env):
+            self.assertNotIn("RALLY_MANAGED_SESSION_MODE", env)
+            leases.append(env["RALLY_SESSION_ID"])
+
+        with patch.object(adapter, "rally", capture), patch.dict(os.environ, {
+                "RALLY_SESSION_ID": "caller", "RALLY_MANAGED_SESSION_MODE": "task"}):
+            adapter.proxy_say("s", "peer:b", "handoff")
+            self.assertEqual(os.environ["RALLY_SESSION_ID"], "caller")
+            self.assertEqual(os.environ["RALLY_MANAGED_SESSION_MODE"], "task")
+            os.environ["RALLY_SESSION_ID"] = "another"
+            adapter.proxy_say("s", "peer:b", "artifact")
+            adapter.proxy_say("other", "peer:b", "artifact")
+            adapter.proxy_say("s", "peer:a", "handoff")
+        self.assertEqual(leases[0], leases[1])
+        self.assertEqual(len(set(leases)), 3)
 
     def test_roundtrip_and_changed_candidate(self):
         adapter.transfer(self.args)
