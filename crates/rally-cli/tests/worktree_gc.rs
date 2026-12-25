@@ -1075,10 +1075,15 @@ fn bundle_failure_skips_unmerged_worktree() {
 /// resolved `--show-toplevel` via `-C repo_root`, so a linked worktree that
 /// happened to be the process cwd was not protected.
 ///
-/// We simulate this by setting the process cwd via `std::env::set_current_dir`
-/// to the linked worktree and then invoking gc.
+/// The working directory belongs to the whole process, so changing it here
+/// would race the other tests in this binary. The test instead runs itself
+/// again as a child process that starts inside the linked worktree.
 #[test]
 fn gc_from_linked_worktree_protects_cwd() {
+    const CHILD_REPO: &str = "RALLY_TEST_GC_CWD_REPO";
+    if let Some(repo) = std::env::var_os(CHILD_REPO) {
+        return assert_gc_protects_cwd(Path::new(&repo));
+    }
     if !git_available() {
         eprintln!("skipping: git not on PATH");
         return;
@@ -1089,16 +1094,35 @@ fn gc_from_linked_worktree_protects_cwd() {
     let linked_wt = make_rally_worktree(&repo, "claude-linked-cwd-01");
     add_commit_in_worktree(&linked_wt); // give it an unmerged commit so it's a candidate
 
-    // Change the process cwd to the linked worktree.
-    let original_cwd = std::env::current_dir().expect("current_dir");
-    std::env::set_current_dir(&linked_wt).expect("set_current_dir to linked worktree");
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["gc_from_linked_worktree_protects_cwd", "--exact"])
+        .arg("--nocapture")
+        .current_dir(&linked_wt)
+        .env(CHILD_REPO, &repo)
+        .output()
+        .expect("run this test again inside the linked worktree");
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    let stderr = String::from_utf8_lossy(&child.stderr);
+    // A name that matched nothing would also exit 0.
+    assert!(
+        child.status.success() && stdout.contains("1 passed"),
+        "child failed\n{stdout}\n{stderr}"
+    );
+    assert!(
+        linked_wt.exists(),
+        "f4: cwd linked worktree must still exist after gc"
+    );
+}
 
+/// The child half: this process's own working directory is the worktree.
+fn assert_gc_protects_cwd(repo: &Path) {
+    let linked_wt = std::env::current_dir().unwrap().canonicalize().unwrap();
     let now_ts = "2026-06-07T12:00:00Z";
     let stale_ts = "2026-06-05T12:00:00Z"; // owner stale — would reap without f4
     let facts = vec![make_presence_fact("claude", 1, "state=idle", stale_ts)];
 
     let report = rally_cli::worktree_gc::run_gc(rally_cli::worktree_gc::GcConfig {
-        repo_root: repo.clone(),
+        repo_root: repo.to_path_buf(),
         apply: true,
         ttl_secs: 24 * 3600,
         now_ts: Some(now_ts.to_string()),
@@ -1107,9 +1131,6 @@ fn gc_from_linked_worktree_protects_cwd() {
         git_bin: "git".to_string(),
         backend_liveness_probe: None,
     });
-
-    // Restore cwd unconditionally.
-    std::env::set_current_dir(&original_cwd).ok();
 
     assert!(report.is_ok(), "must not error: {:?}", report);
     let report = report.unwrap();
@@ -1120,11 +1141,6 @@ fn gc_from_linked_worktree_protects_cwd() {
         "f4: linked worktree that is the process cwd must not be reaped; reaped={:?}",
         report.reaped
     );
-    assert!(
-        linked_wt.exists(),
-        "f4: cwd linked worktree must still exist after gc"
-    );
-
     // It must appear in skipped with a protection reason.
     let skipped = report.skipped.iter().find(|s| s.worktree_path == linked_wt);
     assert!(
