@@ -3121,8 +3121,13 @@ const BRIEF_MAX = 420;
 const BRIEF_PROSE = 100;
 const BRIEF_PROSE_SHORT = 60;
 // One clause only: `briefLadder` owns the ` · ` grammar between clauses.
-const BRIEF_BANNER = "Agent Rally active; frame: rally help frame";
 const BRIEF_SELF = hostId(tool, 60);
+// The agent has no other way to learn its own id, and SessionStart also runs
+// after compaction, when it has just forgotten it.
+const BRIEF_BANNER = "Agent Rally active; you are " + BRIEF_SELF + " in Rally; frame: rally help frame";
+// The id outranks the rest of the banner, and a peer claim outranks both
+// hints, so a full message sheds those words before it sheds a clause.
+const BRIEF_BANNER_SHORT = "You are " + BRIEF_SELF + " in Rally";
 // `rally next --tool <you> --json` WRITES ledger facts (docs/COMMAND-SEMANTICS.md);
 // only --audit does not. A message that calls itself advisory may not suggest a
 // fact-writing command as the next step, so the fallback always carries --audit.
@@ -3768,7 +3773,7 @@ function composeBrief() {
   // dropped.
   function briefLadder(step) {
     const segs = [];
-    if (banner) segs.push(banner);
+    if (banner) segs.push(step < 1 ? banner : BRIEF_BANNER_SHORT);
     segs.push(big);
     if (step < 4) {
       const w = why(step >= 3 ? BRIEF_PROSE_SHORT : BRIEF_PROSE);

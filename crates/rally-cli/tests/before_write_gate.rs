@@ -1,13 +1,15 @@
 // SPDX-FileCopyrightText: 2025-2026 Tyrone Ross, Jr <46267523+tyroneross@users.noreply.github.com>
 // SPDX-License-Identifier: Apache-2.0
 
+#[path = "support/rally_cmd.rs"]
+mod rally_cmd;
 #[path = "../../test-support/temp_root.rs"]
 mod temp_root;
 use temp_root::TempRoot;
 
 use serde_json::Value;
 use std::fs;
-use std::process::{Command, Output};
+use std::process::Output;
 
 struct Workspace {
     cwd: TempRoot,
@@ -56,7 +58,7 @@ impl Workspace {
     }
 
     fn output(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_rally"))
+        rally_cmd::rally_command()
             .current_dir(&self.cwd)
             .env("HOME", self.home.path())
             .env("RALLY_OBSERVER_PID", std::process::id().to_string())

@@ -264,8 +264,14 @@ fn unpinned_process_lifecycle_fails_closed_instead_of_hiding_a_stranded_claim() 
 }
 
 #[test]
-fn manual_skill_exports_one_session_for_claim_check_and_release_children() {
+fn skill_uses_the_host_session_and_keeps_one_lease_as_the_fallback() {
     let skill = include_str!("../../../skills/agent-rally-point/SKILL.md");
+    assert!(
+        !skill.contains("uuidgen"),
+        "an invented id is not the hook's id"
+    );
+    assert!(skill.contains("rally whoami --json"));
+    assert!(skill.contains("rally session ensure --tool"));
     assert!(skill.contains("export RALLY_SESSION_ID"));
     assert!(
         skill.contains("rally enter --tool \"$TOOL\" --session-id \"$RALLY_SESSION_ID\" --json")

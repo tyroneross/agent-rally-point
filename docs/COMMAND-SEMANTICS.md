@@ -25,7 +25,7 @@ Definitions:
 
 | Command | Ledger write | Cache write | Runtime write | Audit-safe | Notes |
 |---|---:|---:|---:|---:|---|
-| `rally whoami` | no | yes | no | yes | Self-locates repo, host runtime, lead, mission, and build id; may open/rebuild the room cache. |
+| `rally whoami` | no | yes | no | yes | Self-locates the caller's Rally id and its source, repo, host runtime, lead, mission, and build id; may open/rebuild the room cache. |
 | `rally enter` | yes | yes | no | no | Records presence, lead context, build-id drift, duplicate tool risks, and read cursor advancement. Attention is capped at 128 rows and reports total/emitted/omitted counts. |
 | `rally ack` | yes | yes | no | no | Records that the tool ingested current rules, guardrails, lead, and mission. |
 | `rally next` | yes | yes | no | no | Projects actionable work and records wake/read state for the calling tool. |

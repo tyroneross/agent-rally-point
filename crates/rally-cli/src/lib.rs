@@ -124,6 +124,7 @@ mod assignment;
 mod backends;
 mod backlog;
 mod board;
+mod caller_identity;
 mod check;
 mod check_ci;
 mod claim_authority;
@@ -2115,6 +2116,13 @@ fn run_inner_with(args: &[String]) -> Result<Output> {
         return Err(error);
     }
 
+    let caller = caller_identity::prepare(args, &|key| env::var(key).ok());
+    let args: &[String] = caller.args.as_deref().unwrap_or(args);
+    let explain = |error| match error {
+        RallyError::Usage(message) => RallyError::Usage(caller.explain(message)),
+        other => other,
+    };
+
     let command = match parse_cli(args) {
         Ok(CliParse::Command(command)) => *command,
         Ok(CliParse::Help(text)) => return Ok(Output::new(false, text, json!({}))),
@@ -2122,10 +2130,16 @@ fn run_inner_with(args: &[String]) -> Result<Output> {
             if hook_before_write {
                 return Ok(hook_before_write_parse_abort(args));
             }
-            return Err(error);
+            return Err(explain(error));
         }
     };
 
+    let mut output = run_command(command).map_err(explain)?;
+    caller.attach(&mut output, wants_json);
+    Ok(output)
+}
+
+fn run_command(command: CliCommand) -> Result<Output> {
     match command {
         CliCommand::Init(args) => command_init(args),
         CliCommand::Setup(args) => {
@@ -7773,6 +7787,19 @@ fn current_protocol_session(tool: Option<&str>) -> session_identity::ProtocolSes
     {
         inputs.parent_session_id = Some(host_session);
     }
+    // A command the agent types has no hook envelope. When it acts under the
+    // id its own host session implies, it gets the lease the hook would use.
+    // Any other id keeps the previous derivation: Rally cannot know that a
+    // chosen name belongs to this session.
+    if inputs.managed_session_id.is_none()
+        && inputs.parent_session_id.is_none()
+        && let Some(tool) = tool
+    {
+        let caller = caller_identity::from_env();
+        if caller.tool.as_deref() == Some(tool) {
+            inputs.parent_session_id = caller.session;
+        }
+    }
     // In hook/non-interactive invocations the short-lived `rally` child pid is
     // not a stable session endpoint. The host-supplied observer pid identifies
     // the long-lived agent process and therefore keeps presence, claims, and
@@ -7942,7 +7969,11 @@ fn fact_protocol_envelope(fact: &store::Fact) -> event_envelope::EventEnvelope {
     env
 }
 
-fn command_whoami(args: WhoamiArgs) -> Result<Output> {
+fn command_whoami(mut args: WhoamiArgs) -> Result<Output> {
+    let caller = caller_identity::from_env();
+    if args.tool.is_none() {
+        args.tool = caller.tool.clone();
+    }
     let repo_root_path = repo_root().ok();
     let repo_root = repo_root_path
         .as_ref()
@@ -7985,7 +8016,12 @@ fn command_whoami(args: WhoamiArgs) -> Result<Output> {
         .map(|path| path.to_string_lossy().into_owned());
     let distribution = detect_rally_distribution(executable_path.as_deref());
     let text = format!(
-        "repo_root={repo_root} repo_id={repo_id} room_id={room_id} build_id={BUILD_ID} distribution={distribution} wire_version={} branch={} ptyd_ambiguous={} lead={}",
+        "tool={} repo_root={repo_root} repo_id={repo_id} room_id={room_id} build_id={BUILD_ID} distribution={distribution} wire_version={} branch={} ptyd_ambiguous={} lead={}",
+        args.tool.as_deref().unwrap_or(if caller.ambiguous {
+            "<ambiguous>"
+        } else {
+            "<none>"
+        }),
         rally_protocol::store_wire::WIRE_VERSION,
         branch.as_deref().unwrap_or("<none>"),
         host_runtime.ambiguous,
@@ -7997,6 +8033,7 @@ fn command_whoami(args: WhoamiArgs) -> Result<Output> {
         WhoamiData {
             whoami: WhoamiPayload {
                 tool: args.tool,
+                caller,
                 repo_root,
                 repo_id,
                 room_id,
@@ -9915,13 +9952,18 @@ fn managed_agent_command(agent: &AgentSpec, session: &ManagedSession) -> Result<
     } else {
         "persistent"
     };
-    let mut command = vec![
-        "env".to_string(),
+    let mut command = vec!["env".to_string()];
+    // The launcher may itself be an agent. Its session ids must not reach the
+    // child, where they would name the wrong agent.
+    for key in caller_identity::INHERITED_SESSION_VARS {
+        command.extend(["-u".to_string(), key.to_string()]);
+    }
+    command.extend([
         format!("RALLY_SESSION_ID={}", session.session_id),
         format!("RALLY_AGENT_ID={}", session.session_id),
         format!("RALLY_TOOL_ID={}", session.tool),
         format!("RALLY_MANAGED_SESSION_MODE={mode}"),
-    ];
+    ]);
     #[cfg(debug_assertions)]
     if session.task_scoped {
         for key in [
@@ -18745,17 +18787,25 @@ mod tests {
         };
         let spec = AgentSpec::from_name("codex").unwrap();
         let command = managed_agent_command(&spec, &session).unwrap();
+        // A child must not inherit the session ids of the agent launching it.
+        let cleared: Vec<&str> = command[1..15].iter().map(String::as_str).collect();
+        for (pair, key) in cleared
+            .chunks(2)
+            .zip(caller_identity::INHERITED_SESSION_VARS)
+        {
+            assert_eq!(pair, ["-u", key]);
+        }
+        assert_eq!(command[0], "env");
         assert_eq!(
-            &command[..5],
+            &command[15..19],
             &[
-                "env",
                 "RALLY_SESSION_ID=lease-1",
                 "RALLY_AGENT_ID=lease-1",
                 "RALLY_TOOL_ID=codex:graph-worker",
                 "RALLY_MANAGED_SESSION_MODE=task",
             ]
         );
-        assert_eq!(&command[6..], &["task-worker", "--session-id", "lease-1"]);
+        assert_eq!(&command[20..], &["task-worker", "--session-id", "lease-1"]);
         assert!(!command.iter().any(|arg| arg == "inspect"));
     }
 
@@ -18775,7 +18825,7 @@ mod tests {
             .unwrap();
         let command = managed_agent_command(&spec, &session).unwrap();
         assert_eq!(
-            &command[5..],
+            &command[19..],
             &[
                 "codex",
                 "-c",
@@ -23686,7 +23736,10 @@ struct VersionData {
 /// Payload for `whoami`, nested under `data.whoami`.
 #[derive(JsonSchema, Serialize)]
 struct WhoamiPayload {
+    /// `--tool` when given, otherwise the caller Rally resolved.
     tool: Option<String>,
+    /// What this environment says about who is calling, and why.
+    caller: caller_identity::CallerIdentity,
     repo_root: String,
     /// Stable repo identity from `.rally/manifest.json` when present, else the
     /// repo-root directory name. This is intentionally not the engagement label.

@@ -43,6 +43,10 @@ rally say release --tool <you> --ref <claim-id> --subject "done" --json
 rally room --json
 ```
 
+`<you>` is the id the session-start message gives you and `rally whoami --json`
+returns as `data.whoami.tool`. In a host that exports its session, leave out
+`--tool` on these commands and Rally fills it in.
+
 That is the core loop. `whoami` identifies the active host, room, lead, and
 mission before any action, `enter` shows the room, `ack` confirms the startup
 rules were ingested, `next` gives a concrete action contract, `check` protects
