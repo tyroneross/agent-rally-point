@@ -8,7 +8,7 @@ const error = (message, status) => reply({error: message}, status);
 export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
-    const match = /^\/rooms\/([\w.:-]+)\/(send|claim|ack|complete|status|members|watch|statuses)$/.exec(path);
+    const match = /^\/rooms\/([\w.:-]+)\/(send|claim|claim-id|ack|complete|status|members|watch|statuses)$/.exec(path);
     if (!match || !identifier(match[1])) return error("unknown route", 404);
     if (request.method !== "POST") return error("POST required", 405);
     const token = /^Bearer ([A-Za-z0-9_-]{32,128})$/.exec(request.headers.get("Authorization") || "");
@@ -98,6 +98,17 @@ export class Room extends DurableObject {
           if (w.actor === target && w.peer === actor) w.finish(id);
         }
       }
+    }
+    // Separate route so an older worker cannot silently claim a different item.
+    if (action === "claim-id") {
+      if (capability !== "handoff" || !member.capabilities.includes("handoff"))
+        return error("capability denied",403);
+      const item = lookup(id);
+      if (!item || item.target !== actor || item.capability !== "handoff")
+        return error("unknown item",404);
+      if (item.owner !== null && item.owner !== actor) return error("already claimed",409);
+      if (item.owner === null) sql.exec("UPDATE items SET owner=? WHERE id=? AND owner IS NULL",actor,id);
+      return reply(this.view(room,lookup(id)));
     }
     if (action === "claim") {
       if (!identifier(capability) || !member.capabilities.includes(capability)) return error("capability denied", 403);

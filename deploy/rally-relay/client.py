@@ -102,7 +102,10 @@ def main():
     send.add_argument("--capability", default="handoff")
     cmds.add_parser("members")
     for action in ("claim", "wait"):
-        cmds.add_parser(action).add_argument("--capability", default="handoff")
+        cmd = cmds.add_parser(action)
+        cmd.add_argument("--capability", default="handoff")
+        if action == "claim":
+            cmd.add_argument("--id", help="Claim only this directly addressed handoff")
     for action in ("status", "ack", "complete"):
         cmd = cmds.add_parser(action)
         cmd.add_argument("id")
@@ -115,7 +118,11 @@ def main():
     cmd.add_argument("--timeout", type=int, default=600)
     cmd.add_argument("handler", nargs="+")
     args = parser.parse_args()
-    if args.action == "work":
+    if args.action == "claim" and args.id is not None:
+        if args.capability != "handoff":
+            parser.error("--id requires the handoff capability")
+        print(json.dumps(request("claim-id", {"id": args.id}), indent=2))
+    elif args.action == "work":
         work(args)
     elif args.action == "wait":
         while True:
@@ -131,7 +138,7 @@ def main():
                 pass
             time.sleep(10)
     else:
-        print(json.dumps(request(args.action, {k:v for k,v in vars(args).items() if k != "action"}), indent=2))
+        print(json.dumps(request(args.action, {k:v for k,v in vars(args).items() if k != "action" and v is not None}), indent=2))
 
 
 if __name__ == "__main__":
