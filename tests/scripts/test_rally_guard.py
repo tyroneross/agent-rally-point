@@ -177,7 +177,7 @@ class GuardTests(unittest.TestCase):
             self.assertEqual(label.read_bytes(), self.guard.plist(self.base))
             call.assert_called_once_with(["/usr/bin/python3", "-IB",
                                           self.base / self.first / "session.py", "maintain"],
-                                         timeout=15, check=True)
+                                         stdout=subprocess.DEVNULL, timeout=15, check=True)
         with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("session", 15)):
             result = self.guard.run(self.base, self.bin, self.home, maintain=True)
             self.assertFalse(result["ok"])

@@ -158,3 +158,30 @@ class PairTests(unittest.TestCase):
             self.sync(self.new, self.root / "2")
         for p in (self.studio, self.book):
             self.assertEqual(p.read("approved-release")["release"], self.old["release"])
+
+    def test_enrolled_worker_alias_is_repaired_and_original_preserved(self):
+        p = self.studio
+        guard = load(p.HERE / "guard.py")
+        worker = p.HOME / ".rally-engine/worker/bin/rally-engine"
+        worker.parent.mkdir(parents=True)
+        worker.write_bytes(b"retained")
+        binary = p.HOME / ".local/bin"
+        self.assertTrue(guard.run(p.BASE, binary)["ok"])
+        self.assertFalse(worker.is_symlink())
+        (p.BASE / "legacy-engine-link").write_bytes(b"worker/bin/rally-engine\n")
+        report = guard.run(p.BASE, binary)
+        self.assertTrue(report["ok"])
+        self.assertEqual(worker.resolve(), p.HERE / "rally-engine")
+        self.assertEqual(Path(report["last_repair"]["backups"][0]).read_bytes(), b"retained")
+        worker.unlink()
+        self.assertFalse(guard.run(p.BASE, binary, check_only=True)["ok"])
+        self.assertTrue(guard.run(p.BASE, binary)["ok"])
+        self.assertEqual(worker.resolve(), p.HERE / "rally-engine")
+
+    def test_modified_confirmation_is_rejected(self):
+        self.sync(self.old)
+        p = self.book
+        lease = p.read("pair-lease.json")
+        lease["checked"] -= 1
+        (p.BASE / "pair-lease.json").write_bytes(p.encode(lease))
+        self.assertFalse(p.ready())

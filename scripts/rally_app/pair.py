@@ -312,11 +312,14 @@ def enroll(peer):
 
 def main():
     os.umask(0o077)
-    parser = argparse.ArgumentParser(description=__doc__)
-    actions = parser.add_subparsers(dest="action", required=True)
-    for name in ("status", "ready", "reconcile", "receive"):
+    parser = argparse.ArgumentParser(prog="rally release", description=__doc__)
+    actions = parser.add_subparsers(dest="action", required=True,
+                                    metavar="{status,reconcile,enroll,publish}")
+    actions.add_parser("status", help="Check this Mac and the last confirmation")
+    actions.add_parser("reconcile", help="Retry the recorded decision")
+    for name in ("ready", "receive"):
         actions.add_parser(name)
-    actions.add_parser("enroll").add_argument("--peer")
+    actions.add_parser("enroll", help="Pair this Mac with the key on stdin").add_argument("--peer")
     publish = actions.add_parser("publish", help="Activate an exact version, including a rollback")
     publish.add_argument("generation", type=int)
     publish.add_argument("release")
@@ -330,6 +333,10 @@ def main():
         d = decision(read("desired.json"))
         result = dict(ready=ready(), decision=d, active=read("approved-release")["release"],
                       node=config()["node"])
+        try:
+            result["local"] = runtime(d)
+        except ERRORS as exc:
+            result.update(ready=False, reason=str(exc))
         if os.path.lexists(BASE / "pair-lease.json"):
             result["last_confirmation"] = read("pair-lease.json")
         if os.path.lexists(BASE / "pair-error.json"):
@@ -351,12 +358,18 @@ def main():
         if args.action == "publish":
             requested = decision(dict(generation=args.generation, release=args.release))
             compatible(d, requested)
+            changing = d != requested
             d = requested
         try:
             output = reconcile(cfg, d, getattr(args, "source", None))
         except ERRORS as error:
             (BASE / "pair-lease.json").unlink(missing_ok=True)
             save("pair-error.json", dict(at=int(time.time()), error=str(error)))
+            if args.action == "publish" and changing and read("desired.json") == d:
+                # The intent is durable. An operator can retry this exact command.
+                print(json.dumps(dict(ok=False, state="pending", decision=d,
+                                      reason=str(error), check="rally release status")))
+                sys.exit(2)
             raise
         (BASE / "pair-error.json").unlink(missing_ok=True)
         return output

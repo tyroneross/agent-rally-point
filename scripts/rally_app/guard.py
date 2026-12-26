@@ -189,6 +189,16 @@ def repair(base, binary, home, report, check_only=False):
 
     current = base / "current"
     links = {current: dest, **{binary / name: current / name for name in COMMANDS}}
+    # Only migrate the fixed legacy worker entry point after explicit opt-in.
+    # Its work directory, jobs and credentials stay under the existing owner.
+    if os.path.lexists(base / "legacy-engine-link"):
+        marker = base / "legacy-engine-link"
+        if not regular(marker) or marker.read_bytes() != b"worker/bin/rally-engine\n":
+            raise ValueError("Invalid worker link enrollment")
+        location = binary.parent.parent / ".rally-engine"
+        for folder in (location, location / "worker", location / "worker/bin"):
+            check_dir(folder)
+        links[location / "worker/bin/rally-engine"] = current / "rally-engine"
     if approved["previous"]:
         links[base / "previous"] = base / approved["previous"]
     for link, target in links.items():
@@ -248,7 +258,7 @@ def run(base, binary, home=None, check_only=False, maintain=False):
                 release = base / report["release"]
                 if "session.py" in json.loads((release / "manifest.json").read_bytes()):
                     subprocess.run(["/usr/bin/python3", "-IB", release / "session.py", "maintain"],
-                                   timeout=15, check=True)
+                                   stdout=subprocess.DEVNULL, timeout=15, check=True)
         except (ValueError, KeyError, OSError, TypeError, subprocess.SubprocessError) as exc:
             report["ok"] = False
             report["error"] = str(exc)
