@@ -96,6 +96,24 @@ class ConformanceTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
 
+    def test_wrapper_commands_only_apply_to_the_bundle_guide(self):
+        binary = make_fixture(self.root, COMPLETE_HELP)
+        guide = self.root / "docs/UNIFIED-APP.md"
+        launcher = self.root / "scripts/rally_app/rally"
+        launcher.parent.mkdir(parents=True)
+        launcher.write_text("  wake) shift\n      nested) shift ;;\n")
+        guide.write_text("`rally wake status`")
+        self.assertEqual(run_checker(self.root, binary).returncode, 0)
+        (self.root / "docs/guide.md").write_text(guide.read_text())
+        guide.write_text("`rally nested`")
+        result = run_checker(self.root, binary)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("`rally wake` does not parse", result.stderr)
+        self.assertIn("`rally nested` does not parse", result.stderr)
+        launcher.unlink()
+        guide.write_text("`rally wake status`")
+        self.assertIn("UNIFIED-APP.md:1", run_checker(self.root, binary).stderr)
+
     def test_clean_fixture_passes(self):
         binary = make_fixture(self.root, COMPLETE_HELP)
         (self.root / "docs/guide.md").write_text(

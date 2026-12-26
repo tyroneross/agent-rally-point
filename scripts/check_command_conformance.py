@@ -181,6 +181,15 @@ def scanned_files(repo_root: Path) -> list[Path]:
     return files
 
 
+def bundled_commands(repo_root: Path) -> set[str]:
+    """Only the unified app guide can rely on top-level shell dispatch."""
+    launcher = repo_root / "scripts/rally_app/rally"
+    if not launcher.is_file():
+        return set()
+    text = launcher.read_text(encoding="utf-8")
+    return set(re.findall(r"^  ([a-z][a-z0-9-]*)\) shift(?:;|$)", text, re.M))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
@@ -208,8 +217,11 @@ def main() -> int:
     if not files:
         failures.append("no scannable files found — surface layout changed?")
     for path in files:
+        valid = accepted
+        if path == repo_root / "docs/UNIFIED-APP.md":
+            valid = accepted | bundled_commands(repo_root)
         for number, token in scan_file(path):
-            if token not in accepted:
+            if token not in valid:
                 where = f"{path.relative_to(repo_root)}:{number}"
                 failures.append(
                     f"{where}: `rally {token}` does not parse — not in the "
