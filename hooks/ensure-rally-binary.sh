@@ -96,6 +96,19 @@ fi
 : "${HOME:=$XDG_CACHE_HOME}"   # last-resort so $HOME/.local stays well-formed
 
 # ---------------------------------------------------------------------------
+# The engine can also be invoked directly with RALLY_EXPLICIT_INSTALL=1.
+_managed_install() {
+  local marker
+  for marker in "$HOME/.local/lib/rally-point"/{current,approved-release,pair.json,desired.json,pair-lease.json}; do
+    if [ -e "$marker" ] || [ -L "$marker" ]; then return 0; fi
+  done
+  return 1
+}
+if _managed_install; then
+  printf '%s\n' 'Use the unified Rally Point app to update this installation.' >&2
+  exit 1
+fi
+
 # 0. Resolve plugin root
 # ---------------------------------------------------------------------------
 if [ -n "${1:-}" ]; then
@@ -454,6 +467,7 @@ _do_download() {
   chmod +x "$tmp" 2>/dev/null || true
   if ! _timed 5 "$tmp" version >/dev/null 2>&1; then rm -f "$tmp" 2>/dev/null || true; return 1; fi
   mkdir -p "$LOCAL_BIN" 2>/dev/null || true
+  if _managed_install; then rm -f "$tmp"; return 1; fi
   # Preserve the previous executable (or symlink) until the final verification
   # succeeds. The private backup is beside the destination for atomic rollback.
   local backup_dir="" backup="" move_failed=0
@@ -494,6 +508,7 @@ _do_download() {
 }
 
 _do_cargo() {
+  if _managed_install; then return 1; fi
   command -v cargo >/dev/null 2>&1 || return 1
   [ -d "$PLUGIN_ROOT/crates/rally-cli" ] || return 1
   if cargo install --path "$PLUGIN_ROOT/crates/rally-cli" --root "$HOME/.local" --quiet >/dev/null 2>&1 \
