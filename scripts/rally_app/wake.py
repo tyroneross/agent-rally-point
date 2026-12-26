@@ -135,7 +135,9 @@ def read_reply(stream, timeout=35):
 
 class Agent:
     """One persistent Engine stream. Reconnect with the same scoped binding."""
-    def __init__(self, name):
+    def __init__(self, name, pair_ready):
+        self.pair_ready = pair_ready
+        self.waiting_for_pair = False
         self.name = name
         self.child = None
         self.deferred = None
@@ -204,6 +206,15 @@ def capacity_reserved(route):
                for row in json.loads(plan)["local"])
 
 
+def paused(agent, sender, route, job=None):
+    # Engine runs on Studio. Even a Book-to-Book job crosses Macs.
+    if (sender == "send-book" or route.startswith("book-")) and not agent.pair_ready():
+        agent.waiting_for_pair = True
+        agent.deferred = job
+        return True
+    return False
+
+
 def execute(db, agent, work):
     job, route = work["id"], agent.name
     require(work["sender"] in SENDERS and route in ROUTES, "Unknown enrollment")
@@ -211,6 +222,9 @@ def execute(db, agent, work):
         if capacity_reserved(route):
             agent.deferred = job
             return
+    # A running job can be resumed. Do not reserve its call until eligible.
+    if paused(agent, work["sender"], route, job):
+        return
     agent.deferred = None
     reserved = db.execute("INSERT OR IGNORE INTO calls VALUES (?,?,'calling',NULL,?)",
                           (job, route, int(time.time()))).rowcount
@@ -224,6 +238,9 @@ def execute(db, agent, work):
                        (value, int(time.time()), job))
     record = db.execute("SELECT * FROM calls WHERE job=?", (job,)).fetchone()
     require(record["route"] == route, "Mismatched job owner")
+    # A release may have changed during a long provider call.
+    if paused(agent, work["sender"], route, job):
+        return
     if record["state"] == "ready":
         try:
             result = agent("finish", id=job, result=record["answer"])
@@ -280,6 +297,8 @@ def deliver(db, agent, req):
         db.execute("""UPDATE requests SET state=?,updated=?,
             prompt=CASE WHEN ? IN ('done','cancelled') THEN NULL ELSE prompt END WHERE ref=?""",
                    (state, int(time.time()), state, ref))
+    if paused(agent, agent.name, route):
+        return
     if not req["job"]:
         row, = point(room, "replies", "--ref", ref)["data"]["replies"]["rows"]
         fact = row.get("fact") or {}
@@ -289,6 +308,8 @@ def deliver(db, agent, req):
             return
         require(fact["tool"] == req["sender"] and fact["target"] == target
                 and "wake-request:" + req["token"] in fact["evidence"], "Request differs")
+        if paused(agent, agent.name, route):
+            return
         job = agent("work", pool=route, key=req["token"], text=req["prompt"])["id"]
         db.execute("UPDATE requests SET job=?,state='sent',updated=? WHERE ref=?",
                    (job, int(time.time()), ref))
@@ -388,9 +409,9 @@ def dispatch(db, agent):
     return bool(rows)
 
 
-def loop(role, sender=False):
+def loop(role, pair_ready, sender=False):
     db = database()
-    agent = Agent(role)
+    agent = Agent(role, pair_ready)
     delay = 1
     last = time.time()
     # Finish the current operation, then yield to launchd on a release switch.
@@ -402,10 +423,19 @@ def loop(role, sender=False):
                 agent.renew = 0
                 agent.retry = {}
                 delay = 1
-            busy = dispatch(db, agent) if sender else receive(db, agent)
+            # Close even idle SSH streams while paused. A resumed worker
+            # must bind to the current RPC on Studio.
+            agent.waiting_for_pair = False
+            busy = False
+            if not paused(agent, role, role, agent.deferred):
+                busy = dispatch(db, agent) if sender else receive(db, agent)
             state = "retrying" if getattr(agent, "retry", {}) else "online"
             delay = 1 if sender or busy else min(4, delay + 1)
-            if agent.deferred:
+            if agent.waiting_for_pair:
+                agent.close()
+                agent.renew = 0
+                state, delay = "waiting_for_pair", 1 if sender else 4
+            elif agent.deferred:
                 state, delay = "waiting_for_memory", 15
         except Exception as exc:
             with contextlib.suppress(OSError):
@@ -437,7 +467,8 @@ def serve(node):
         with contextlib.closing(database()) as db:
             db.execute("INSERT OR REPLACE INTO runtime VALUES (?,?,?)", (node, ROOT.name, os.getpid()))
             db.execute("DELETE FROM health")
-        threads = [threading.Thread(target=loop, args=(r, r in SENDERS), daemon=True)
+        pair_ready = runpy.run_path(str(ROOT / "pair.py"))["ready"]
+        threads = [threading.Thread(target=loop, args=(r, pair_ready, r in SENDERS), daemon=True)
                    for r in roles(node)]
         for t in threads:
             t.start()

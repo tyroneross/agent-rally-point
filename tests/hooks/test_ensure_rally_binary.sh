@@ -59,6 +59,22 @@ _make_fake_rally() {
 }
 
 # ---------------------------------------------------------------------------
+T="standalone tools refuse even partial unified installations"
+(
+  for marker in current approved-release pair.json desired.json pair-lease.json; do
+    export HOME="$TMPDIR_ROOT/$marker" PATH="/usr/bin:/bin"
+    export XDG_CACHE_HOME="$HOME/.cache"
+    mkdir -p "$HOME/.local/lib/rally-point"
+    ln -s "$HOME/missing" "$HOME/.local/lib/rally-point/$marker"
+    for tool in "$HOOK" "$REPO_ROOT/scripts/install-rally.sh"; do
+      "$tool" --yes --source >"$HOME/out" 2>&1 && exit 1
+      grep -q 'unified Rally Point' "$HOME/out" || exit 1
+      [ ! -e "$HOME/.local/bin/rally" ] && [ ! -e "$XDG_CACHE_HOME/rally" ] || exit 1
+    done
+  done
+)
+if [ "$?" = "0" ]; then ok "$T"; else bad "$T"; fi
+
 # Test 1: Triple detection — uname output maps to a non-empty triple on macOS
 # ---------------------------------------------------------------------------
 T="triple-detection: macOS host produces a non-empty HOST_TRIPLE"

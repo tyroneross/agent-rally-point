@@ -2,5 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 set -eu
 [ "$#" = 1 ] && [ "$1" = rpc ] || exit 2
+root=$(dirname "$(/bin/realpath "$0")")
+/usr/bin/python3 -IB "$root/pair.py" ready
 export RALLY_ENGINE_HOME="$HOME/.local/share/rally-point/engine"
-exec "$(dirname "$(/bin/realpath "$0")")/rally-engine" rpc
+exec "$root/rally-engine" rpc

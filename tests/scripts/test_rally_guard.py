@@ -115,7 +115,7 @@ class GuardTests(unittest.TestCase):
         self.assertTrue(self.guard.run(self.base, self.bin)["ok"])
         self.assertEqual(self.live.resolve().name, second)
         self.assertEqual((self.base / "previous").resolve().name, self.first)
-        self.app.activate(None, None, None)
+        self.app.rollback(self.first)
         self.assertEqual(self.live.resolve().name, self.first)
         self.assertEqual(self.guard.run(self.base, self.bin)["repaired"], [])
         (self.base / "approved-release").write_text('{"release":"../oops","previous":null,"guard":""}')
@@ -136,7 +136,7 @@ class GuardTests(unittest.TestCase):
         for name in self.guard.COMMANDS:
             (self.bin / name).symlink_to(self.live / name)
         self.activate()
-        self.app.activate(None, None, None)
+        self.app.rollback(prior.name)
         self.assertEqual(self.live.resolve(), prior)
         with patch.object(subprocess, "run", side_effect=AssertionError("no legacy maintenance")):
             self.assertTrue(self.guard.run(self.base, self.bin, maintain=True)["ok"])

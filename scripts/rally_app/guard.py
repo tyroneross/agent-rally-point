@@ -264,5 +264,16 @@ if __name__ == "__main__":
     args = parser.parse_args()
     user = Path.home()
     result = run(user / ".local/lib/rally-point", user / ".local/bin", user, args.check, maintain=True)
+    # Never hold install.lock while the pair manager takes its own lock or activates.
+    base = user / ".local/lib/rally-point"
+    if (result["ok"] and not args.check and os.path.lexists(base / "pair.json")
+            and "pair.py" in json.loads((base / result["release"] / "manifest.json").read_bytes())):
+        try:
+            process = subprocess.run(["/usr/bin/python3", "-IB", base / result["release"] / "pair.py",
+                                      "reconcile"], capture_output=True, timeout=90)
+            result["pair"] = (json.loads(process.stdout) if not process.returncode else
+                              dict(ok=False, error=process.stderr.decode(errors="replace")[-300:]))
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            result["pair"] = dict(ok=False, error=str(exc))
     print(json.dumps(result))
     raise SystemExit(0 if result["ok"] else 1)

@@ -465,7 +465,34 @@ fn exchange(pair: &Pair, host: &str) -> Outcome<()> {
         return Err("peer connection unavailable".into());
     }
     writer.join().map_err(|_| "peer writer failed")??;
-    pair.receive(reader.join().map_err(|_| "peer reader failed")??)
+    let packet = reader.join().map_err(|_| "peer reader failed")??;
+    peer_ready()?;
+    pair.receive(packet)
+}
+
+// Check the bundle that actually runs this service. The current pointer can
+// already name a newer release while launchd is recycling the old process.
+fn peer_ready() -> Outcome<()> {
+    let base = PathBuf::from(env::var_os("HOME").ok_or("no home")?).join(".local/lib/rally-point");
+    if ["pair.json", "desired.json", "pair-lease.json"].iter().all(|name| {
+        matches!(fs::symlink_metadata(base.join(name)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    }) {
+        return Ok(());
+    }
+    let exe = env::current_exe()?.canonicalize()?;
+    if exe.parent().and_then(Path::parent) == Some(base.canonicalize()?.as_path())
+        && Command::new("/usr/bin/python3")
+            .arg("-IB")
+            .arg(exe.with_file_name("pair.py"))
+            .arg("ready")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status()?
+            .success()
+    {
+        return Ok(());
+    }
+    Err("Waiting for matching Rally releases".into())
 }
 
 pub(super) fn run(args: &[String]) -> Outcome<()> {
@@ -479,7 +506,10 @@ pub(super) fn run(args: &[String]) -> Outcome<()> {
             if pair.cfg.peer.is_some() || env::var_os("SSH_CONNECTION").is_none() {
                 return Err("exchange requires the passive room over SSH".into());
             }
-            pair.receive(load(std::io::stdin().lock())?)?;
+            peer_ready()?;
+            let packet = load(std::io::stdin().lock())?;
+            peer_ready()?;
+            pair.receive(packet)?;
             serde_json::to_writer(std::io::stdout().lock(), &pair.offer()?)?;
             return Ok(());
         }
@@ -499,6 +529,7 @@ pub(super) fn run(args: &[String]) -> Outcome<()> {
             })? {
                 return Err("unmatched import".into());
             }
+            peer_ready()?;
             delivery_local::deliver(&r.sender, &r.target, id, &r.receiver.binding)?;
             return Ok(());
         }
@@ -535,7 +566,7 @@ pub(super) fn run(args: &[String]) -> Outcome<()> {
         if let Err(e) = delivery_local::tick(floor, &sessions) {
             eprintln!("local delivery: {e}")
         }
-        if !pair.cfg.remote.is_empty() {
+        if !pair.cfg.remote.is_empty() && peer_ready().is_ok() {
             if let Err(e) = sync_room(&pair, floor, &sessions) {
                 eprintln!("peer delivery: {e}")
             }

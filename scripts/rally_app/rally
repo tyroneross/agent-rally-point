@@ -9,8 +9,9 @@ fi
 case "${1-}" in
   --help|-h)
     "$root/rally-core" "$@"
-    printf '\n  rally wake --help  Send an unattended review or check worker status\n  rally engine --help  Manage the included Engine\n'
+    printf '\n  rally wake --help  Send an unattended review or check worker status\n  rally release --help  Check or update both Macs\n  rally engine --help  Manage the included Engine\n'
     exit 0 ;;
+  release) shift; exec /usr/bin/python3 -IB "$root/pair.py" "$@" ;;
   engine) shift; exec "$root/rally-engine" "$@" ;;
   wake) shift
     case "${1-}" in

@@ -105,9 +105,15 @@ _say_rejection_log() {
 if [ -z "${HOME:-}" ]; then
   fail "HOME is not set. There is nowhere safe to install."
 fi
-if { [ -L "$HOME/.local/lib/rally-point/current" ] || [ -f "$HOME/.local/lib/rally-point/approved-release" ]; } && [ "$DRY_RUN" != 1 ]; then
-  fail "This Mac uses the unified Rally Point app. Update the complete bundle as described in docs/UNIFIED-APP.md."
-fi
+require_standalone() {
+  local marker
+  for marker in "$HOME/.local/lib/rally-point"/{current,approved-release,pair.json,desired.json,pair-lease.json}; do
+    if [ -e "$marker" ] || [ -L "$marker" ]; then
+      fail "This Mac uses the unified Rally Point app. Update the complete bundle as described in docs/UNIFIED-APP.md."
+    fi
+  done
+}
+if [ "$DRY_RUN" != 1 ]; then require_standalone; fi
 if [ ! -x "$ENGINE" ]; then
   fail "provisioning engine missing at $ENGINE. Run this from a checkout of $GH_REPO."
 fi
@@ -203,6 +209,7 @@ if [ "$ASSUME_YES" != "1" ]; then
 fi
 
 # --- do it ------------------------------------------------------------------
+require_standalone  # Enrollment may have happened while waiting for consent.
 # A stale "ok" record would make the engine exit early and report a success it
 # did not perform on this run. Clear it so the outcome below is this run.
 rm -f "$STATE_FILE" 2>/dev/null || true

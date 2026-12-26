@@ -142,6 +142,8 @@ printf '%s\n' "$release"
 COPYFILE_DISABLE=1 tar -C "$DEST" -czf "$ARCHIVE" .
 ```
 
+On an enrolled pair, publish from the Studio using the instructions below.
+Only use direct activation before release enrollment.
 Transfer that single private archive to both hosts. Verify its digest over a
 trusted channel and unpack into an empty private directory. From there, use the
 release ID printed by the build on both Macs.
@@ -157,16 +159,50 @@ Subsequent releases switch `current` as a unit. Workers finish their current
 operation before launchd reloads them. Check both worker releases and send a
 test each way. Never replace an individual binary or publish the private archive.
 
-For a paired rollback on each Mac, use the previous verified release.
+Keep the approved archive outside the installation directory. Direct rollback
+before enrollment requires an explicit previous digest with
+`install.py --rollback "$PREVIOUS"`. Enrollment blocks standalone installation,
+direct activation and direct rollback through the current installers.
+
+## Publish and recover a paired release
+
+Use `rally release status` on either Mac. One generation and one digest cover
+Point, Engine, workers and the manager. Studio publishes to the MacBook over
+authenticated SSH. A fresh confirmation requires both installations and their
+enrolled delivery and wake processes to load the release. Check provider
+health separately with `rally wake status`.
+
+After building the complete package on Studio, choose the next generation.
+Retain that number with the exact digest for retries.
 
 ```sh
-/usr/bin/python3 -IB "$HOME/.local/lib/rally-point/current/install.py" --rollback
+rally release publish "$GENERATION" "$release" --from "$DEST"
+rally release status
 ```
 
-Use the current guarded installer for rollback. The pre-guard release has
-no session management commands. Restart enrolled delivery agents manually
-if returning to that release. Keep the guarded installer and approved
-archive outside the release directory.
+Both Macs verify staged content before either switches. Studio records the
+decision, then the Book records it. Each invalidates its previous confirmation.
+A restart, lost reply or delayed worker may leave publication pending. The guard
+rechecks every 30 seconds after local repair, outside the installer lock.
+Use `rally release reconcile` on Studio to retry immediately. If staging failed
+before a decision was recorded, retry the same publish command. Conflicting,
+skipped or older generations are rejected. A timeout alone is never a reason
+to increase the generation.
+
+To roll back, publish the full digest of a retained, pair-capable release at
+the next generation. Repeat the exact command for any retry.
+
+```sh
+rally release publish "$NEXT_GENERATION" "$KNOWN_GOOD_DIGEST"
+```
+
+A release switch cannot be simultaneous across an outage. Each host requires
+a confirmation less than 85 seconds old to start cross-Mac transfers. A
+disconnected host can retain its last confirmation for this interval. Native
+local delivery continues. Queued peer work waits and in-flight calls may drain.
+Partial or missing trust records require inspection. Both accounts and their
+owner-only files are trusted. Keep pairing material outside source and logs.
+An older, unmanaged client cannot participate in this release protocol.
 
 ## Enroll a new pair once
 
@@ -187,3 +223,24 @@ Hub registry on the Studio. Retain existing bindings across app upgrades.
    Set the alias to the verified Studio host and use its absolute
    `~/.local/lib/rally-point/current/point-rpc` path. Never log grants.
 4. Run `rally wake start` on each Mac and verify the roles above.
+5. Verify the same full release digest and healthy workers on both hosts.
+   Check noninteractive SSH from Studio to the MacBook too. Pin both host keys.
+   Substitute the correct MacBook SSH alias for `mbp`. Generate one new secret
+   per pair. Pipe it privately to both commands. Run once on Studio.
+
+```sh
+/usr/bin/python3 -IB - <<'PY'
+import secrets, subprocess
+from pathlib import Path
+material = (secrets.token_hex(32) + "\n").encode()
+subprocess.run(["/usr/bin/ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+                "mbp", '~/.local/bin/rally release enroll'], input=material, check=True)
+subprocess.run([Path.home()/".local/bin/rally", "release", "enroll", "--peer", "mbp"],
+               input=material, check=True)
+PY
+rally release reconcile
+```
+
+If only the Book enrolled, keep its private pairing record. Resume Studio
+enrollment with the same key over the verified SSH channel. Do not generate
+a second key or delete existing release decisions.
