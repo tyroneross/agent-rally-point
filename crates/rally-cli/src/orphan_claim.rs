@@ -173,6 +173,7 @@ mod tests {
 
     #[test]
     fn orphan_recovery_previews_then_closes_only_the_exact_dead_claim() {
+        let _env = crate::lock_process_env();
         let root = crate::test_temp_root::TempRoot::new("rally-orphan-test");
         let room = RoomStore::open_at(root.path().to_path_buf()).unwrap();
         let mut child = std::process::Command::new("sh")

@@ -22,33 +22,59 @@ After joining, share the intended change, dependencies and base with affected pe
 
 ## Session Start
 
-From inside the repo, enter with a Rally id that identifies the working
-agent/session, not just the host family. The host family is metadata
-(`codex`, `claude_code`, `cursor`, etc.); the agent id is a unique string or
-number for this terminal/session/worker. Every concurrently working agent gets
-its own id. `--session-id` is not a substitute because Rally routes handoffs,
-claims, cursors, and presence by `--tool`.
+Your Rally id is `<host>:<session>`. Rally works it out from your host session,
+and the session-start message states it: "you are <id> in Rally". Do not make
+one up. Claims made under another name are not yours to your hooks or to
+`rally check`.
 
 ```bash
-HOST="${RALLY_HOST_FAMILY:-codex}"  # use claude_code, cursor, gemini, etc. as needed
-if [ -z "${RALLY_AGENT_ID:-}" ]; then
-  RALLY_AGENT_ID="$(uuidgen 2>/dev/null || printf 'agent-%s' "$$")"
-  RALLY_AGENT_ID="$(printf '%s' "$RALLY_AGENT_ID" | tr '[:upper:]' '[:lower:]')"
-  export RALLY_AGENT_ID
-fi
-if [ -z "${RALLY_SESSION_ID:-}" ]; then
-  RALLY_SESSION_ID="$(uuidgen 2>/dev/null || printf 'session-%s' "$$")"
-  RALLY_SESSION_ID="$(printf '%s' "$RALLY_SESSION_ID" | tr '[:upper:]' '[:lower:]')"
-fi
-export RALLY_SESSION_ID
-TOOL="${RALLY_TOOL_ID:-$HOST:$RALLY_AGENT_ID}"
-export TOOL
-rally whoami --tool "$TOOL" --json
-# Stop on host_runtime.actionable=false. Resolve the runtime binding first.
-rally enter --tool "$TOOL" --session-id "$RALLY_SESSION_ID" --json
+rally whoami --json   # data.whoami.tool is you; data.whoami.caller says why
+TOOL="$(rally whoami --json | jq -r '.data.whoami.tool // empty')"
+# Stop if TOOL is empty (see below) or host_runtime.actionable=false.
+rally enter --json
 # Read the room rules, mission and guardrails before acknowledging them.
-rally ack --tool "$TOOL"
-rally next --tool "$TOOL" --json
+rally ack
+rally next --json
+```
+
+Leave out `--tool` on commands where you are the one acting: `enter`, `ack`,
+`next`, `inbox`, `say`, `status post`, `check before-write|before-complete|coordination`,
+`backlog add|update|done`, `retract`, `lead handoff|assign|relinquish` and
+`claims-refresh`, `room --compact`, `routes --probe` and `session close`. On other
+commands, such as `recent` and the full `room`, `--tool` is a filter or a target.
+
+Examples below pass `--tool "$TOOL"`. If your shell does not keep variables
+between commands, leave the flag out or write the id itself; an empty `--tool`
+is refused. A `caller_identity_warning` in a result means you acted under a name
+that is not this session's.
+
+Upgrading from a version without this rule: release claims you took by hand in
+tmux or a terminal first, or let their leases expire. They belong to the old
+terminal lease, not to your session. If you already upgraded, release them from
+that same terminal with every host session variable cleared for one command:
+
+```bash
+env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_SESSION_ID -u CODEX_SESSION_ID \
+  -u CODEX_THREAD_ID -u ANTIGRAVITY_CONVERSATION_ID \
+  rally say release --tool <id> --ref <claim-id> --subject done
+```
+
+**More than one candidate?** `caller.ambiguous` is true when another agent
+started you and its session variables came along. Set `TOOL` to the entry in
+`caller.candidates` for the host you run in, and pass `--tool "$TOOL"` on the
+commands listed above where you are the one acting. Leave it off reads such as
+`status read`, where it would hide your peers. That keeps the lease your hooks
+use, so do not register a new one.
+
+**No id and no candidates?** Your host exports no session. Choose one name and
+register one lease, then reuse both for the whole session:
+
+```bash
+HOST="${RALLY_HOST_FAMILY:-codex}"  # claude_code, cursor, gemini, etc.
+eval "$(rally session ensure --tool "$HOST:<name>" --adapter "$HOST" --json | jq -r '.data.session.shell_export')"
+export RALLY_SESSION_ID RALLY_TOOL_ID
+TOOL="$RALLY_TOOL_ID"
+rally enter --tool "$TOOL" --session-id "$RALLY_SESSION_ID" --json
 ```
 
 `RALLY_SESSION_ID` is a stable parent lease, not transport registration. Ordinary
@@ -60,7 +86,8 @@ old binary first, then enter and acknowledge a fresh parent lease. Pending old
 handoffs need explicit rerouting; never silently transfer another lease's claims.
 
 
-Keep this export in the parent shell for the whole Rally lifecycle. Every
+When you registered a lease yourself, keep that export in the parent shell for
+the whole Rally lifecycle. Every
 separate `rally` process inherits the same session identity, so a claim created
 by this terminal is visible to strict `before-complete` and releasable by this
 terminal. A bare process-id fallback changes on every CLI invocation and is not

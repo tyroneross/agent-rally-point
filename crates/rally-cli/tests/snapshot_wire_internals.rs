@@ -901,6 +901,165 @@ fn locate_is_identical_direct_and_routed_for_hit_and_miss() {
     );
 }
 
+/// Agents hold shortened ids. A unique prefix resolves; an ambiguous or absent
+/// one says so in fields a script can read, in both store modes. The exit
+/// contract stays `ok:true`, which the published schema pins.
+#[test]
+fn locate_resolves_unique_prefixes_and_reports_absent_and_ambiguous() {
+    let room = Room::new("locate-prefix");
+    let first = room.say_risk("peer-one", "first");
+    let second = room.say_risk("peer-one", "second");
+    let shared = first
+        .bytes()
+        .zip(second.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    // Facts one process writes share all but the trailing clock digits.
+    let unique = &first[..first.len() - 2];
+    let ambiguous = &first[..shared];
+
+    let check = |mode: &str| {
+        let exact = room.json(&["locate", &first, "--json"])["data"]["locate"].clone();
+        assert_eq!(exact["found"], true, "{mode}: {exact}");
+        assert_eq!(exact["ambiguous"], false, "{mode}: {exact}");
+
+        let hit = room.json(&["locate", unique, "--json"])["data"]["locate"].clone();
+        assert_eq!(hit["found"], true, "{mode}: {hit}");
+        assert_eq!(hit["event_id"], unique, "{mode}: echoes the request");
+        assert_eq!(
+            hit["located"]["fact"]["event_id"],
+            first.as_str(),
+            "{mode}: {hit}"
+        );
+
+        let many = room.json(&["locate", ambiguous, "--json"]);
+        assert_eq!(many["ok"], true, "{mode}: {many}");
+        let many = &many["data"]["locate"];
+        assert_eq!(many["found"], false, "{mode}: {many}");
+        assert_eq!(many["ambiguous"], true, "{mode}: {many}");
+        assert!(many["located"].is_null(), "{mode}: never a guess: {many}");
+        let candidates = many["candidates"].as_array().unwrap();
+        for id in [&first, &second] {
+            assert!(
+                candidates.contains(&Value::from(id.as_str())),
+                "{mode}: {many}"
+            );
+        }
+
+        let miss = room.json(&["locate", "fact_absent_0000", "--json"]);
+        assert_eq!(miss["ok"], true, "{mode}: {miss}");
+        let miss = &miss["data"]["locate"];
+        assert_eq!(miss["found"], false, "{mode}: {miss}");
+        assert_eq!(miss["ambiguous"], false, "{mode}: {miss}");
+    };
+
+    check("direct");
+    let mut daemon = Daemon::start(&room)
+        .unwrap_or_else(|e| panic!("routed locate control requires rallyd: {e}"));
+    check("routed");
+    daemon.stop();
+}
+
+/// Two rooms of one workspace that know each other through the global index,
+/// each holding one risk with the given imported id.
+fn two_rooms(name: &str, first_id: &str, second_id: &str) -> (Room, Room) {
+    let first = Room::new(&format!("{name}-a"));
+    let mut second = Room::new(&format!("{name}-b"));
+    second.home = first.home.clone();
+    for (room, id) in [(&first, first_id), (&second, second_id)] {
+        let old = room.say_risk("peer-one", &format!("risk in {}", room.cwd.display()));
+        for segment in room.segments() {
+            let text = fs::read_to_string(&segment).unwrap();
+            fs::write(&segment, text.replace(&old, id)).unwrap();
+        }
+        room.reimport_segments();
+        room.json(&["room", "--json"]);
+    }
+    (first, second)
+}
+
+fn locate_data(room: &Room, id: &str) -> Value {
+    let v = room.json(&["locate", id, "--json"]);
+    assert_eq!(v["ok"], true, "{v}");
+    v["data"]["locate"].clone()
+}
+
+/// A room that could not be searched may hold the event that was asked for, so
+/// a match elsewhere is not reported as the only one.
+#[test]
+fn locate_does_not_call_a_match_unique_when_a_room_was_not_searched() {
+    let (first, second) = two_rooms("locate-unsearched", "zz_", "zz_bb");
+    let ledger = first.ledger_facts();
+    first.reimport_segments();
+
+    let partial = locate_data(&second, "zz_");
+    assert_eq!(partial["warnings"][0]["code"], "room_missing", "{partial}");
+    assert_eq!(partial["found"], false, "{partial}");
+    assert_eq!(partial["ambiguous"], true, "{partial}");
+    assert!(partial["located"].is_null(), "never a guess: {partial}");
+    assert_eq!(partial["candidates"], Value::from(vec!["zz_bb"]));
+
+    // A full id still returns its event, flagged as unconfirmed.
+    let exact = locate_data(&second, "zz_bb");
+    assert_eq!(exact["found"], true, "{exact}");
+    assert_eq!(exact["ambiguous"], true, "{exact}");
+    assert_eq!(exact["located"]["fact"]["event_id"], "zz_bb");
+
+    assert_eq!(first.ledger_facts(), ledger, "the ledger was never touched");
+    first.json(&["room", "--json"]);
+    let rebuilt = locate_data(&second, "zz_");
+    assert_eq!(rebuilt["found"], true, "{rebuilt}");
+    assert_eq!(rebuilt["ambiguous"], false, "{rebuilt}");
+    assert_eq!(rebuilt["located"]["fact"]["event_id"], "zz_");
+}
+
+/// Imported ids can collide: two different events are two matches, while a
+/// copy of one event in a second room is still one.
+#[test]
+fn locate_separates_different_events_that_share_an_id() {
+    let (first, second) = two_rooms("locate-shared-id", "zz_same", "zz_same");
+    for id in ["zz_same", "zz_sa"] {
+        let both = locate_data(&second, id);
+        assert_eq!(both["found"], false, "{id}: {both}");
+        assert_eq!(both["ambiguous"], true, "{id}: {both}");
+        assert!(both["located"].is_null(), "{id}: {both}");
+        let warnings = both["warnings"].to_string();
+        for room in [&first, &second] {
+            let name = room.cwd.file_name().unwrap().to_str().unwrap();
+            assert!(warnings.contains(name), "{id} names each room: {both}");
+        }
+    }
+
+    let original = first
+        .ledger_facts()
+        .into_iter()
+        .find(|fact| fact["event_id"] == "zz_same")
+        .unwrap();
+    for segment in second.segments() {
+        let text = fs::read_to_string(&segment).unwrap();
+        let lines: Vec<String> = text
+            .lines()
+            .map(|line| {
+                let mut row: Value = serde_json::from_str(line).unwrap();
+                if row["payload"]["event_id"] == "zz_same" {
+                    let seq = row["payload"]["seq"].clone();
+                    row["payload"] = original.clone();
+                    row["payload"]["seq"] = seq;
+                }
+                row.to_string()
+            })
+            .collect();
+        fs::write(&segment, lines.join("\n") + "\n").unwrap();
+    }
+    second.reimport_segments();
+    second.json(&["room", "--json"]);
+    for id in ["zz_same", "zz_sa"] {
+        let copy = locate_data(&second, id);
+        assert_eq!(copy["found"], true, "{id}: {copy}");
+        assert_eq!(copy["ambiguous"], false, "{id}: {copy}");
+    }
+}
+
 /// `rally locate` reply status (bounded `ReplyFacts` read) is identical in
 /// both store modes and follows the handoff from pending to done.
 #[test]

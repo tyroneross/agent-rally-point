@@ -1370,6 +1370,7 @@ mod tests {
     /// in `run_reap_stale_in_room` and this fails.
     #[test]
     fn over_ttl_handoff_is_expired_and_leaves_open_handoffs() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("handoff-ttl");
         let room = RoomStore::open_at(root.clone()).unwrap();
 
@@ -1392,6 +1393,7 @@ mod tests {
     /// that are over, not ones nobody has gotten to yet.
     #[test]
     fn fresh_handoff_is_not_expired() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("handoff-fresh");
         let room = RoomStore::open_at(root.clone()).unwrap();
 
@@ -1406,6 +1408,7 @@ mod tests {
     /// yields no age, so it yields no expiry verdict.
     #[test]
     fn handoff_with_unparseable_timestamp_is_never_expired() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("handoff-bad-ts");
         let room = RoomStore::open_at(root.clone()).unwrap();
 
@@ -1428,6 +1431,7 @@ mod tests {
     /// `--reap-stale` safe to run must survive handoff expiry.
     #[test]
     fn handoff_expiry_dry_run_writes_nothing() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("handoff-dry");
         let room = RoomStore::open_at(root.clone()).unwrap();
 
@@ -1454,6 +1458,7 @@ mod tests {
     /// `remaining` count forever.
     #[test]
     fn zero_budget_handoff_only_queue_makes_global_progress() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("handoff-budget-floor");
         let room = RoomStore::open_at(root.clone()).unwrap();
         let ago = DEFAULT_HANDOFF_EXPIRY_SECS + 60;
@@ -1507,6 +1512,7 @@ mod tests {
     /// three unbounded appends in one pass.
     #[test]
     fn zero_budget_is_global_across_claim_handoff_and_lead() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("mixed-budget-floor");
         let room = RoomStore::open_at(root.clone()).unwrap();
         let stale = 3 * 60 * 60;
@@ -1571,6 +1577,7 @@ mod tests {
     /// claim does; the explicit Full pass keeps the timestamp rule.
     #[test]
     fn automatic_pass_keeps_a_silent_lead_without_observed_death() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("lead-lease-only");
         let room = RoomStore::open_at(root.clone()).unwrap();
         let stale = 3 * 60 * 60;
@@ -1611,6 +1618,7 @@ mod tests {
 
     #[test]
     fn zero_budget_lead_only_queue_makes_progress() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("lead-budget-floor");
         let room = RoomStore::open_at(root.clone()).unwrap();
         let stale = 3 * 60 * 60;
@@ -1737,6 +1745,7 @@ mod tests {
 
     #[test]
     fn automatic_pass_starts_no_action_after_budget_is_spent() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("auto-reap-zero-budget");
         init_observed_worktree(&root);
         let room = RoomStore::open_at(root.clone()).unwrap();
@@ -1765,6 +1774,7 @@ mod tests {
 
     #[test]
     fn automatic_pass_preserves_quiet_live_agent_and_reaps_crashed_agent() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("observed-live-and-crashed");
         init_observed_worktree(&root);
         let room = RoomStore::open_at(root.clone()).unwrap();
@@ -1795,6 +1805,7 @@ mod tests {
 
     #[test]
     fn automatic_pass_only_processes_observer_eligible_expired_claims() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("automatic-claims-only");
         init_observed_worktree(&root);
         let room = RoomStore::open_at(root.clone()).unwrap();
@@ -1845,6 +1856,7 @@ mod tests {
 
     #[test]
     fn live_same_tool_sibling_does_not_protect_dead_claim_owner() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("session-observed-sibling");
         init_observed_worktree(&root);
         let room = RoomStore::open_at(root.clone()).unwrap();
@@ -1952,6 +1964,7 @@ mod tests {
     /// observation rule doing work rather than an inert fixture.
     #[test]
     fn automatic_reap_decision_is_three_way_on_observation() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("observed-three-way");
         init_observed_worktree(&root);
         let room = RoomStore::open_at(root.clone()).unwrap();
@@ -2058,6 +2071,7 @@ mod tests {
     ///    age.
     #[test]
     fn unstamped_observer_session_fails_closed_after_takeover_bar() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("unstamped-observer-takeover");
         init_observed_worktree(&root);
         // The probe now counts untracked non-ignored files as activity, and
@@ -2233,6 +2247,7 @@ mod tests {
     /// end-to-end pair in `tests/attribution.rs` covers that wiring.
     #[test]
     fn automatic_reap_preserves_a_silent_unstamped_session_on_an_unexpired_lease() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("unstamped-observer-automatic");
         init_observed_worktree(&root);
         // Same quiescent-worktree fixture as the Full-mode sibling: ignore the
@@ -2369,6 +2384,7 @@ mod tests {
     /// no operator anywhere in the sequence. Reds without the gate.
     #[test]
     fn automatic_reap_preserves_a_silent_unstamped_session_whose_lease_expired() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("unstamped-observer-expired");
         init_observed_worktree(&root);
         fs::write(root.join(".gitignore"), ".rally/\n").unwrap();
@@ -2479,6 +2495,7 @@ mod tests {
 
     #[test]
     fn expired_lease_authorizes_typed_cleanup_but_not_an_ordinary_peer_release() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("typed-expiry-authority");
         init_observed_worktree(&root);
         let room = RoomStore::open_at(root.clone()).unwrap();
@@ -2673,6 +2690,7 @@ mod tests {
 
     #[test]
     fn over_ttl_claim_is_reaped_and_leaves_active_claims() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("over-ttl");
         let room = RoomStore::open_at(root.clone()).unwrap();
 
@@ -2702,6 +2720,7 @@ mod tests {
 
     #[test]
     fn unparseable_owner_ts_is_never_staged() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("bad-ts");
         let room = RoomStore::open_at(root.clone()).unwrap();
 
@@ -2756,6 +2775,7 @@ mod tests {
 
     #[test]
     fn fresh_owner_claim_is_not_staged() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("fresh-owner");
         let room = RoomStore::open_at(root.clone()).unwrap();
 
@@ -2783,6 +2803,7 @@ mod tests {
 
     #[test]
     fn idempotent_second_run_finds_nothing() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("idempotent");
         let room = RoomStore::open_at(root.clone()).unwrap();
 
@@ -2806,6 +2827,7 @@ mod tests {
 
     #[test]
     fn o26_reaper_surfaces_committed_projection_warning() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("o26-projection-warning");
         let room = RoomStore::open_at(root.clone()).unwrap();
         append_presence(&room, "stale-tool", 3 * 60 * 60);
@@ -2841,6 +2863,7 @@ mod tests {
 
     #[test]
     fn o26_reaper_unknown_is_queryable_and_next_pass_does_not_duplicate() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("o26-outcome-unknown");
         let room = RoomStore::open_at(root.clone()).unwrap();
         append_presence(&room, "stale-tool", 3 * 60 * 60);
@@ -3115,6 +3138,7 @@ mod tests {
 
     #[test]
     fn dry_run_does_not_write_facts() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("dry-run");
         let room = RoomStore::open_at(root.clone()).unwrap();
 
@@ -3149,6 +3173,7 @@ mod tests {
 
     #[test]
     fn squads_idle_cleared_enumerates_stale_owners() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("idle-cleared");
         let room = RoomStore::open_at(root.clone()).unwrap();
 
@@ -3301,6 +3326,7 @@ mod tests {
 
     #[test]
     fn empty_scope_renew_expired_lease_preserves_live_presence_after_boundary() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("empty-scope-live-after-boundary");
         init_observed_worktree(&root);
         let room = RoomStore::open_at(root.clone()).unwrap();
@@ -3346,6 +3372,7 @@ mod tests {
 
     #[test]
     fn empty_scope_renew_lease_only_reaps_expired_observed_dead_owner() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("empty-scope-dead-expired");
         init_observed_worktree(&root);
         let room = RoomStore::open_at(root.clone()).unwrap();
@@ -3715,6 +3742,7 @@ mod tests {
 
     #[test]
     fn lease_expired_claim_with_live_owner_is_reaped() {
+        let _env = crate::lock_process_env();
         // This is the 76-claim case the old logic missed: the owner squad IS
         // active (fresh presence), but the claim's own lease_expires_at is in
         // the past. The dual-signal fix must reap it via the lease signal.
@@ -3756,6 +3784,7 @@ mod tests {
 
     #[test]
     fn exact_reap_closes_only_selected_expired_claim() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("exact-expired-claim");
         let room = RoomStore::open_at(root.clone()).unwrap();
         let expired = past_ts(3600);
@@ -3787,6 +3816,7 @@ mod tests {
 
     #[test]
     fn exact_reap_rejects_unexpired_or_unknown_claim_ids() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("exact-expired-claim-validation");
         let room = RoomStore::open_at(root.clone()).unwrap();
         let future = past_ts(-3600);
@@ -3806,6 +3836,7 @@ mod tests {
 
     #[test]
     fn durable_renewal_after_original_expiry_survives_reap() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("durable-renewal-survives-reap");
         let room = RoomStore::open_at(root.clone()).unwrap();
         append_presence(&room, "live-owner", 5);
@@ -3853,6 +3884,7 @@ mod tests {
 
     #[test]
     fn future_lease_with_live_owner_is_preserved() {
+        let _env = crate::lock_process_env();
         // The owner is active AND the lease is in the future: neither signal
         // fires → claim must be kept.
         let (root, _guard) = unique_root("future-lease-live-owner");

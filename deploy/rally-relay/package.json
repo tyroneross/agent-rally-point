@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
-    "test": "node --test integration.test.js"
+    "test": "python3 -m unittest test_client && node --test integration.test.js"
   },
   "devDependencies": {
     "wrangler": "4.164.0"

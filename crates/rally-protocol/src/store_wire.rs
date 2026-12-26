@@ -169,6 +169,10 @@ pub struct CallerProjectionRequest {
     /// Let inbox reuse the store's filesystem probe when paging preserves its inputs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reuse_inbox_probe: bool,
+    /// Optional bounded batch input for read-only inbox rendering. A peer
+    /// without this extension returns the ordinary single-target page.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inbox_targets: Vec<String>,
 }
 
 /// The closed set of ROUTED store operations — exactly one variant per

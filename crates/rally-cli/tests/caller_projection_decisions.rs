@@ -1116,3 +1116,63 @@ fn inbox_queue_filesystem_reasons_match_direct_and_routed_and_refresh() {
     assert_eq!(refreshed["open_queue"]["revalidate_total"], 0);
     assert_eq!(reasons(&refreshed), json!([]));
 }
+
+#[test]
+fn routed_multi_actor_cursor_preserves_sender_alerts() {
+    let mut room = Room::new("multi-actor-cursor");
+    let other = "worker-02";
+    for (id, actor) in [
+        ("first-a", ME),
+        ("first-b", other),
+        ("second-a", ME),
+        ("second-b", other),
+        ("excluded", "worker-03"),
+    ] {
+        room.fact(json!({
+            "kind": "handoff", "event_id": id, "tool": actor, "target": actor,
+            "subject": id, "created_at": ago(120), "evidence": [format!("ack-by:{}", ago(60))]
+        }));
+    }
+    room.fact(json!({
+        "kind": "handoff", "tool": "poster", "target": "all",
+        "scope": ["src/queue.rs"], "subject": "Queue work"
+    }));
+    room.fact(json!({
+        "kind": "receipt", "tool": "peer", "scope": ["src/queue.rs"], "subject": "work done"
+    }));
+    room.seal();
+
+    let read = || {
+        room.json(&[
+            "inbox", "--tool", ME, "--tool", other, "--before", "3", "--limit", "1", "--json",
+        ])["data"]
+            .clone()
+    };
+    let direct = read();
+    let _daemon = Daemon::start(&room);
+    let routed = read();
+    assert_eq!(
+        routed["delivery_alerts_by_tool"],
+        direct["delivery_alerts_by_tool"]
+    );
+    assert_eq!(routed["inboxes"].as_object().unwrap().len(), 2);
+    assert_eq!(
+        routed["delivery_alerts_by_tool"].as_object().unwrap().len(),
+        2
+    );
+    for (actor, first, second) in [(ME, "first-a", "second-a"), (other, "first-b", "second-b")] {
+        let inbox = &routed["inboxes"][actor];
+        assert_eq!(inbox["items"][0]["event_id"], first, "{inbox}");
+        assert_eq!(inbox["items"].as_array().unwrap().len(), 1);
+        assert_eq!(inbox["open_queue"]["revalidate_total"], 1, "{inbox}");
+        let alerts = routed["delivery_alerts_by_tool"][actor].as_array().unwrap();
+        assert_eq!(alerts.len(), 2);
+        for id in [first, second] {
+            assert!(
+                alerts
+                    .iter()
+                    .any(|a| a["event_id"] == id && a["reason"] == "ack_overdue")
+            );
+        }
+    }
+}

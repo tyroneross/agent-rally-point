@@ -54,7 +54,7 @@ nothing turned silence into an escalation.
   `record_only` with the reason.
   Result in `data.delivery {mode,status,detail,ack_by,pane_message_id?,wake_event_id?}`. The `say handoff`
   watchdog gets inject's default budget unless `--deliver record`.
-- `--ack-within 90s|10m|2h` stores an `ack-by:<iso>` evidence marker.
+- New named assignments default to five minutes. An explicit `--ack-within 90s|10m|2h` overrides that interval. Rally stores an `ack-by:<iso>` evidence marker.
 - Sender's `rally next`: open handoffs it authored past `ack-by` are listed in
   `data.overdue_handoffs`; one `risk` fact (`no-response: ...`, `ref` = handoff)
   is written per handoff (deduped via `current_risks`). `next --audit` reports
@@ -62,6 +62,6 @@ nothing turned silence into an escalation.
 
 ## Limits
 
-- Escalation is evaluated when the sender runs `rally next` (no daemon timer).
+- The sender’s `rally next` records the overdue risk. A running `watch --inbox` also reports sender alerts, including managed recipients that stopped before the deadline. See [sender checks](HANDOFFS-AND-LAUNCHING-AGENTS.md#detect-a-blocked-handoff).
 - The risk fact is a durable log; it is not auto-resolved on ack.
 - Ledger-only (termd-registered, non-managed) targets are not pane-injected.

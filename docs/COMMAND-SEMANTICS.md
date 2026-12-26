@@ -25,7 +25,7 @@ Definitions:
 
 | Command | Ledger write | Cache write | Runtime write | Audit-safe | Notes |
 |---|---:|---:|---:|---:|---|
-| `rally whoami` | no | yes | no | yes | Self-locates repo, host runtime, lead, mission, and build id; may open/rebuild the room cache. |
+| `rally whoami` | no | yes | no | yes | Self-locates the caller's Rally id and its source, repo, host runtime, lead, mission, and build id; may open/rebuild the room cache. |
 | `rally enter` | yes | yes | no | no | Records presence, lead context, build-id drift, duplicate tool risks, and read cursor advancement. Attention is capped at 128 rows and reports total/emitted/omitted counts. |
 | `rally ack` | yes | yes | no | no | Records that the tool ingested current rules, guardrails, lead, and mission. |
 | `rally next` | yes | yes | no | no | Projects actionable work and records wake/read state for the calling tool. |
@@ -102,7 +102,7 @@ therefore receive distinct operation identities.
 | `rally inject` | yes | yes | yes | no | Writes a directive and may deliver through ptyd/tmux/cmux; `--handoff` waits for target-authored evidence. |
 | `rally attach` | no | yes | yes | no | Attaches to a managed runtime surface when supported by that backend. |
 | `rally capture` | no | yes | yes | no | Reads managed session output through the backend. Treat as runtime-touching even though it does not mutate the ledger. |
-| `rally stop` | yes | yes | yes | no | Stops/tombstones a managed session. |
+| `rally stop` | yes | yes | yes | no | Stops/tombstones a managed session and releases its claims. When the target cannot be verified and is not confirmed gone, only the registration closes and the claims stay. |
 | `rally adopt` | yes | yes | yes | no | Registers an already-running tmux/cmux target as managed. |
 
 ## Inspection And Maintenance
@@ -110,7 +110,7 @@ therefore receive distinct operation identities.
 | Command | Ledger write | Cache write | Runtime write | Audit-safe | Notes |
 |---|---:|---:|---:|---:|---|
 | `rally recent` | no | yes | no | yes | Reads recent room facts; `--all` remains scoped by global-index settings. |
-| `rally locate` | no | yes | no | yes | Locates an event id in known room segments. |
+| `rally locate` | no | yes | no | yes | Locates an event id, or a unique prefix of one, in known room segments. A miss exits 0: check `data.locate.found`. `ambiguous` means that several different events match, or that a room could not be searched (see `warnings`); `candidates` lists the matching ids. |
 | `rally inbox` | no | yes | no | yes | Open obligations addressed to the tool: targeted handoffs and targeted `requires_ack` artifacts. Cleared only by a receiver-authored ack (`say receipt`/`resolve`/`artifact` referencing the item). Unaffected by age, read cursor, recency decay, or reaper expiry — a reaper-expired handoff leaves `open_handoffs` but stays here, annotated `stale`. `--limit` caps rendered rows only; `count` is exact. |
 | `rally status --global` | no | yes | no | yes | Workspace-scoped overview of indexed rooms; does not write facts. |
 | `rally hooks status` | no | no | no | yes | Shows effective settings and their sources. Explicit user off prevents repository or environment reactivation. Prompt and room detail use session, repo, user, then default precedence. |

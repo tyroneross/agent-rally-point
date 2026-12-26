@@ -61,10 +61,27 @@ test("offline handoff, competing clients, durable restart and unattended executi
   assert.equal((await call("mac-a","ack",item)).status,403);
   assert.equal((await ok("mac-b","ack",item)).state,"acknowledged");
   assert.equal((await ok("mac-b","ack",item)).state,"acknowledged");
+  const specific = {...item,id:"specific"};
+  await ok("mac-a","send",specific);
+  assert.equal((await call("mac-a","claim-id",specific)).status,404);
+  assert.equal((await call("cloud","claim-id",specific)).status,403);
+  assert.equal((await call("mac-b","claim-id",{id:"missing"})).status,404);
+  assert.equal((await call("mac-b","claim-id",{id:""})).status,400);
+  const claimed = await promisify(execFile)("python3",["client.py","claim","--id",specific.id],{
+    env:{...process.env,RALLY_RELAY_URL:String(await mf.ready),RALLY_ROOM:"org:project",RALLY_RELAY_TOKEN:tokens["mac-b"]}
+  });
+  assert.equal(JSON.parse(claimed.stdout).envelope.event_id,specific.id);
+  assert.equal((await ok("mac-b","claim-id",specific)).owner,"mac-b");
+  assert.equal((await ok("mac-b","claim")).envelope.event_id,item.id);
+  await ok("mac-b","ack",specific);
+  await ok("mac-b","complete",{id:specific.id,result:"done"});
+  assert.equal((await ok("mac-b","claim-id",specific)).state,"completed");
+  assert.equal((await ok("mac-a","status",item)).state,"acknowledged");
   await ok("mac-b","complete",{id:item.id,result:"reviewed"});
   assert.equal((await ok("mac-a","send",item)).state,"completed");
   assert.equal((await call("mac-a","send",{...item,text:"different"})).status,409);
   await ok("mac-a","send",{...item,id:"race",target:"*"});
+  assert.equal((await call("mac-b","claim-id",{id:"race"})).status,404);
   const claims = await Promise.all(["mac-a","mac-b"].map(id=>ok(id,"claim")));
   assert.equal(claims.filter(Boolean).length,1);
   assert.equal((await ok(claims.find(Boolean).owner,"claim")).envelope.event_id,"race");
@@ -79,6 +96,7 @@ test("offline handoff, competing clients, durable restart and unattended executi
   await ok("cloud","send",{...sealed,id:"other-peer"});
   await ok("mac-a","send",{...sealed,id:"other-target",target:"cloud"});
   await ok("mac-a","send",sealed);
+  assert.equal((await call("mac-b","claim-id",{id:sealed.id})).status,404);
   assert.deepEqual(await pending,{cursor:"first"});
   const second = ok("mac-b","watch",{...watch,cursor:"first"});
   await ok("mac-a","send",sealed);

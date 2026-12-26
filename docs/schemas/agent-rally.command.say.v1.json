@@ -13,6 +13,19 @@
       "type": "object",
       "required": ["say", "room", "verified"],
       "properties": {
+        "ack_summary": {
+          "type": "object",
+          "description": "Targeted handoff snapshot. Eligibility does not establish inbox presence or receipt.",
+          "required": ["event_id", "committed", "inbox_eligible", "delivery", "reply"],
+          "properties": {
+            "event_id": { "type": "string" },
+            "committed": { "type": "boolean" },
+            "inbox_eligible": { "type": "boolean" },
+            "delivery": { "type": "string" },
+            "reply": { "type": "string" },
+            "reply_event_id": { "type": "string" }
+          }
+        },
         "say": {
           "type": "object",
           "required": ["fact"],

@@ -2499,6 +2499,7 @@ const showPrompt = promptMode !== "off";
 if (!showPrompt && peers.length === 0 && claims.length === 0 && handoffs === 0 && statusLines.length === 0) { process.stdout.write("{}"); process.exit(0); }
 let msg = "";
 if (showPrompt) {
+  msg += `You are ${hostId(tool, 64)} in Rally. `;
   msg += "Agent Rally Point is active in this repo. Agents will enter the room, check coordination before edits, and surface handoffs. Message frames separate sender, intent, control attempt, responsibility, and authority; non-controlling messages leave action to the receiver. Decode with `rally help frame`. Turn off this session: `RALLY_HOOKS=off`; repo: `rally hooks off --scope repo`; status: `rally hooks status`. ";
 }
 // SEC-004: ledgerData is the PROVENANCE FLAG. It is computed from the shape of
@@ -2521,7 +2522,7 @@ if (handoffs) {
       const ev = (Array.isArray(h.evidence) ? h.evidence : []).slice(0, 2).map(e => prose(e, 80)).join(", ");
       return `[${ident(h.event_id || "?", 60)}] from ${ident(h.tool || "?", 60)} subject ${prose(h.subject || "(no subject)", 120)}${ev ? ` evidence ${ev}` : ""}`;
     }).join(" | ");
-    msg += `INBOUND HANDOFF${forMe.length > 1 ? "S" : ""} ADDRESSED TO YOU — ACK before doing the work: ${detail}${forMe.length > 3 ? ` (+${forMe.length - 3} more)` : ""}. ACK with \`rally say handoff --tool ${hostId(tool, 60)} --ref <event-id> --target <sender-tool>\`, then open the item from the ledger and read the brief yourself. `;
+    msg += `INBOUND HANDOFF${forMe.length > 1 ? "S" : ""} ADDRESSED TO YOU — ACK before doing the work: ${detail}${forMe.length > 3 ? ` (+${forMe.length - 3} more)` : ""}. ACK with \`rally say handoff --tool ${hostId(tool, 64)} --ref <event-id> --target <sender-tool>\`, then open the item from the ledger and read the brief yourself. `;
   }
   if (others) msg += `${others} other open handoff(s) (not addressed to you). `;
 }
@@ -3121,8 +3122,13 @@ const BRIEF_MAX = 420;
 const BRIEF_PROSE = 100;
 const BRIEF_PROSE_SHORT = 60;
 // One clause only: `briefLadder` owns the ` · ` grammar between clauses.
-const BRIEF_BANNER = "Agent Rally active; frame: rally help frame";
-const BRIEF_SELF = hostId(tool, 60);
+const BRIEF_SELF = hostId(tool, 64);
+// The agent has no other way to learn its own id, and SessionStart also runs
+// after compaction, when it has just forgotten it.
+const BRIEF_BANNER = "Agent Rally active; you are " + BRIEF_SELF + " in Rally; frame: rally help frame";
+// The id outranks the rest of the banner, and a peer claim outranks both
+// hints, so a full message sheds those words before it sheds a clause.
+const BRIEF_BANNER_SHORT = "You are " + BRIEF_SELF + " in Rally";
 // `rally next --tool <you> --json` WRITES ledger facts (docs/COMMAND-SEMANTICS.md);
 // only --audit does not. A message that calls itself advisory may not suggest a
 // fact-writing command as the next step, so the fallback always carries --audit.
@@ -3768,7 +3774,7 @@ function composeBrief() {
   // dropped.
   function briefLadder(step) {
     const segs = [];
-    if (banner) segs.push(banner);
+    if (banner) segs.push(step < 1 ? banner : BRIEF_BANNER_SHORT);
     segs.push(big);
     if (step < 4) {
       const w = why(step >= 3 ? BRIEF_PROSE_SHORT : BRIEF_PROSE);
@@ -3922,7 +3928,7 @@ function rosterLine(lines) {
 
 if (!briefMode && visible?.present) {
   const roster = rosterLine(peerStatusLines);
-  const nextCmd = `rally next --tool ${ident(tool || "<you>", 60)}`;
+  const nextCmd = `rally next --tool ${ident(tool || "<you>", 64)}`;
   const parts = [visible.message];
   if (visible.why) parts.push(`  Why: ${visible.why}`);
   parts.push(`  Next: ${nextCmd}${roster ? ` · ${roster}` : ""}`);

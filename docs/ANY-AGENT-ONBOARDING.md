@@ -56,11 +56,46 @@ assignment. Keep diagnostics on stderr.
   The client remains responsible for Rally replies, evidence and claim release.
   The requester verifies the result.
 
+A `handled` event reports the client decision and the current ledger diagnosis
+separately. When `attention_required` is true, follow `next_action` for the
+original ID. An unanswered item stays visible. The host checks handled items
+through closure even after they disappear from the inbox. Each pass reads up
+to two batches of 32 in rotation and emits `assignment_update` on a change.
+A failed batch produces `monitor_error` while other batches continue.
+It never invokes that client again for the same handled ID. Set
+`--progress-seconds N` before `--` to choose the checkpoint window. The default
+is 600 seconds and the supported range is 1 through 604800 seconds.
+
+#### Reconcile work after an interruption
+
+When a handoff needs review, the client receives a request like this one.
+
+```json
+{"event_id":"fact_example","tool":"agent:02","sender":"lead:01","reason":"reconcile","diagnosis":"ack_overdue","next_action":"check_owner_and_inbox","retry_allowed":false}
+```
+
+Handle `ack_overdue`, `acknowledged`, existing `accepted` work on a new host and `progress_overdue` as review requests.
+Read the original handoff and replies. Verify the base, current claims and
+existing changes before accepting or continuing. A missed deadline alone
+never authorizes another execution. The client chooses how to verify an
+existing change or escalate an ambiguous effect. Update clients to recognize
+this reason before enrollment.
+
+The host allows 900 seconds of silence by default, matching the project's
+15-minute threshold for a stalled worker. Set `--idle-seconds N` before
+`--` for a different budget. Send a flushed `{"progress":true}` line on
+stdout after each meaningful step to renew the budget. Send one final
+decision line and exit. On prolonged silence, the host stops the client
+process group and checks replies before moving to independent assignments.
+Model calls running on a remote service may outlive the local process.
+
 One process serves a repository and tool per user on this machine. It runs
 clients serially and reconnects a stopped watch with backoff. Ctrl-C stops
 the host. Restart it with the same identity after a host interruption.
 The private journal in `~/.rally-continue` suppresses duplicate calls across
-restarts. A failed or interrupted call emits `uncertain`. Inspect replies,
+restarts. After a failed call and at startup, a reported result produces
+`result_found` for independent verification. Otherwise the host records
+`uncertain` and suppresses replay. Inspect replies,
 claims and actual changes, then reconcile that ID manually. Other work can
 continue. Keep the journal intact. Separate machines do not share this lock.
 
@@ -90,6 +125,32 @@ moving it or changing clients. This preserves the journal and logs.
 ```sh
 rally-continue --service uninstall --tool agent:02
 ```
+
+### Find or move an enrollment
+
+From any folder, use the full ID returned by `list` to inspect a worker.
+The per-user LaunchAgent files are the registry.
+
+```sh
+rally-continue --service list
+rally-continue --service status --enrollment "$ID"
+```
+
+After renaming a checkout, run this from its new root with the same
+`RALLY_SESSION_ID`, sender and worker. Supply the trusted client and any
+custom idle limit again.
+
+```sh
+rally-continue --service migrate --enrollment "$ID" --tool agent:02 --sender lead:01 -- /absolute/path/to/your-client
+```
+
+Migration verifies the directory and Git identities, stops the old job and
+waits for its journal lock. It carries forward waiting and uncertain work.
+Use the returned enrollment ID for future lookups. A copy, a new clone or
+an existing destination journal requires separate reconciliation. To retire
+a missing checkout from any directory, run
+`rally-continue --service uninstall --enrollment "$ID"`. This keeps the
+journal and log.
 
 ## Work in parallel on one codebase
 
@@ -568,7 +629,8 @@ Historical records without either binding field remain unbound; replace them
 with newly bound sessions before relying on identity protection.
 `rally stop` can close a failed registration. When its target identity cannot
 be verified, it sends no stop command and retains worktree/task files; the
-response explicitly reports that the backend was not stopped.
+response explicitly reports that the backend was not stopped. The worker's
+claims stay too, unless its backend is confirmed gone.
 Pane existence does not establish host prompt readiness.
 
 Small messages queue clear, bracketed paste and submit in one tmux command.

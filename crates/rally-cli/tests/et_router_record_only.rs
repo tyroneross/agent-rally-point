@@ -69,7 +69,7 @@ fn recording_tmux_stub(sandbox: &ChannelSandbox, tag: &str) -> (PathBuf, PathBuf
     let bin = sandbox.root().join(format!("tmux-{tag}-spy.sh"));
     let log = sandbox.root().join(format!("tmux-{tag}-spy.log"));
     let body = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1\" in\n  list-panes) printf '%s\\n%s\\n%s\\n' 'rally-claude-{tag}' '@1' '%1' ;;\n  display-message) printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' '%1' '101' '202' '/tmp/rally-test.sock' '0' '0' '0' '0' ;;\n  capture-pane) printf '%s\\n' 'unrelated pane content' ;;\nesac\nexit 0\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1\" in\n  list-panes) printf '%s\\n%s\\n%s\\n' 'rally-claude-{tag}' '@1' '%1' ;;\n  display-message) printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' '%1' '101' '202' '/tmp/rally-test.sock' '0' '0' '0' '0' ;;\n  capture-pane) printf '%s\\n' 'unrelated pane content' '❯' ;;\nesac\nexit 0\n",
         log.display()
     );
     fs::write(&bin, body).expect("write tmux spy");

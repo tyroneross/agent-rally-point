@@ -124,6 +124,7 @@ mod assignment;
 mod backends;
 mod backlog;
 mod board;
+mod caller_identity;
 mod check;
 mod check_ci;
 mod claim_authority;
@@ -173,7 +174,9 @@ mod open_queue;
 mod orphan_claim;
 mod output;
 mod pickup_threshold;
+mod projects;
 pub mod rallyd_core;
+mod readiness;
 mod reaper;
 mod relevance;
 mod resource_scope;
@@ -186,6 +189,7 @@ mod route_findings;
 mod run_worktree;
 mod runtime_routes;
 mod runtime_setup;
+mod sender_alerts;
 mod session_identity;
 mod source_grounding;
 mod store;
@@ -955,6 +959,28 @@ fn resolve_watchdog_timeout(args: &[String]) -> Duration {
         return Duration::from_millis(ms.clamp(MIN_WATCHDOG_TIMEOUT_MS, MAX_WATCHDOG_TIMEOUT_MS));
     }
 
+    // Cross-project reads can visit several stores. Respect caller overrides.
+    if args
+        .first()
+        .is_some_and(|a| a == "projects" || (a == "inbox" && args.iter().any(|v| v == "--global")))
+    {
+        return Duration::from_secs(30);
+    }
+
+    // A single inbox is hook-sized. Larger foreground actor sets may
+    // require separate scoped reads on older daemons and oversized rooms.
+    if args.first().is_some_and(|a| a == "inbox") {
+        let tools = args
+            .iter()
+            .filter(|a| *a == "--tool" || a.starts_with("--tool="))
+            .count();
+        if tools > 1 {
+            return Duration::from_millis(
+                DEFAULT_WATCHDOG_TIMEOUT_MS + 100 * (tools.min(MAX_INBOX_TOOLS) as u64 - 1),
+            );
+        }
+    }
+
     // (2) Keep inject's watchdog large enough for an explicitly requested ACK
     // wait. Ordinary handoffs return pending without consuming this budget.
     if first_positional_is_inject(args) {
@@ -1076,6 +1102,17 @@ mod local_stream;
 
 pub fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--project") {
+        if let Err(e) = projects::select(
+            args.get(1).map_or("", String::as_str),
+            args.get(2).map_or("", String::as_str),
+        ) {
+            let err = CliError::from_error(e, args.iter().any(|a| a == "--json"));
+            err.print();
+            return ExitCode::from(err.exit_code);
+        }
+        return run_with_watchdog(args.into_iter().skip(2).collect());
+    }
     if args.first().is_some_and(|a| a == "delivery") {
         return match delivery::run(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
@@ -2041,6 +2078,9 @@ fn run_inner_with(args: &[String]) -> Result<Output> {
         .filter(|arg| arg.as_str() != "--json")
         .map(String::as_str)
         .collect::<Vec<_>>();
+    if frame_args.first() == Some(&"projects") {
+        return projects::command(&frame_args, wants_json);
+    }
     if frame_args == ["help", "frame"] && args.len() == 2 + usize::from(wants_json) {
         let text = backends::message_frame_help_text();
         let body = envelope_value(
@@ -2076,6 +2116,19 @@ fn run_inner_with(args: &[String]) -> Result<Output> {
         return Err(error);
     }
 
+    let caller = caller_identity::prepare(args, &|key| env::var(key).ok());
+    if let Some(reason) = &caller.refused {
+        if hook_before_write {
+            return Ok(hook_before_write_parse_abort(args));
+        }
+        return Err(RallyError::Usage(reason.clone()));
+    }
+    let args: &[String] = caller.args.as_deref().unwrap_or(args);
+    let explain = |error| match error {
+        RallyError::Usage(message) => RallyError::Usage(caller.explain(message)),
+        other => other,
+    };
+
     let command = match parse_cli(args) {
         Ok(CliParse::Command(command)) => *command,
         Ok(CliParse::Help(text)) => return Ok(Output::new(false, text, json!({}))),
@@ -2083,10 +2136,17 @@ fn run_inner_with(args: &[String]) -> Result<Output> {
             if hook_before_write {
                 return Ok(hook_before_write_parse_abort(args));
             }
-            return Err(error);
+            return Err(explain(error));
         }
     };
 
+    let mut output = run_command(command).map_err(explain)?;
+    let json = output.json;
+    caller.attach(&mut output, json);
+    Ok(output)
+}
+
+fn run_command(command: CliCommand) -> Result<Output> {
     match command {
         CliCommand::Init(args) => command_init(args),
         CliCommand::Setup(args) => {
@@ -4167,6 +4227,65 @@ fn command_enter(args: EnterArgs) -> Result<Output> {
     Ok(Output::new(args.json, text, body))
 }
 
+/// Only handoffs that would disappear from the addressed queue need an
+/// explicit audit choice. An offline recipient can still pull an ordinary send.
+fn handoff_preflight(args: &SayArgs) -> Result<(Vec<String>, bool)> {
+    let referenced = args.ref_id.is_some() || args.ref_standby.is_some();
+    let directed = args.kind == FactKind::Handoff
+        && (args.target.as_deref().is_some_and(|t| t != "all") || referenced)
+        && !matches!(
+            args.handoff_state.as_deref(),
+            Some("acked" | "accepted" | "rejected")
+        );
+    let mut cause = None;
+    let mut paths = Vec::new();
+    for (flag, values) in [
+        ("--uri", args.uri.as_slice()),
+        ("--path", args.paths.as_slice()),
+        ("--scope", args.scopes.as_slice()),
+        ("--resource", args.resources.as_slice()),
+    ] {
+        if flag == "--resource" && !directed {
+            continue;
+        }
+        for value in values {
+            if classify_scope(value) == ScopeClass::External {
+                cause.get_or_insert(flag);
+                paths.push(value.clone());
+            } else if matches!(flag, "--scope" | "--resource") && value == "external-intake" {
+                cause.get_or_insert(flag);
+            }
+        }
+    }
+    // Existing ledger consumers explicitly request this exact audit marker.
+    let legacy_audit = directed
+        && !referenced
+        && paths.is_empty()
+        && args.scopes.iter().any(|s| s == "external-intake")
+        && args.deliver.as_deref() == Some("record")
+        && args.ack_within.is_none();
+    if args.audit_only {
+        if !directed
+            || referenced
+            || cause.is_none()
+            || args.ack_within.is_some()
+            || !matches!(args.deliver.as_deref(), None | Some("local"))
+        {
+            return Err(RallyError::Usage(
+                "--audit-only requires a new targeted external handoff, without --ack-within or live delivery. Omit --deliver or use --deliver local.".into(),
+            ));
+        }
+    } else if directed
+        && !legacy_audit
+        && let Some(flag) = cause
+    {
+        return Err(RallyError::Usage(format!(
+            "handoff_external_intake: {flag} would exclude this handoff from the recipient inbox. Nothing recorded. Cite outside documents with --evidence instead. For external work use its owning room. Use --audit-only to keep a local audit record without delivery."
+        )));
+    }
+    Ok((paths, args.audit_only || legacy_audit))
+}
+
 fn command_say(args: SayArgs) -> Result<Output> {
     // `--tool rally` and `--role system` are reserved AUTHORITY markers, not
     // free-text labels. Between them they are what authorizes the reaper to
@@ -4201,17 +4320,31 @@ fn command_say(args: SayArgs) -> Result<Output> {
              To close a stale claim, run `rally doctor --reap-stale --apply`."
         )));
     }
+    // Classify once, before path normalization, presence, peer routing or a write.
+    // A document cited as evidence does not change the room's work scope.
+    let (external_paths, audit_only) = handoff_preflight(&args)?;
+    let is_external = !external_paths.is_empty();
     let kind = args.kind;
+    let mut scope = scopes_from(args.scopes, args.resources, args.paths);
+    if is_external && !scope.iter().any(|s| s == "external-intake") {
+        scope.push("external-intake".to_string());
+    }
     let mut handoff_delivery_mode = parse_handoff_delivery_flags(
         &kind,
-        args.target.is_some() || args.ref_id.is_some(),
-        args.deliver.as_deref(),
+        args.target.is_some() || args.ref_id.is_some() || args.ref_standby.is_some(),
+        if audit_only {
+            Some("local")
+        } else {
+            args.deliver.as_deref()
+        },
         args.ack_within.as_deref(),
     )?;
-    let peer = if matches!(
-        handoff_delivery_mode,
-        Some((HandoffDeliveryMode::Inject, _))
-    ) && args.ref_id.is_none()
+    let peer = if !projects::pinned()
+        && matches!(
+            handoff_delivery_mode,
+            Some((HandoffDeliveryMode::Inject, _))
+        )
+        && args.ref_id.is_none()
         && args.ref_standby.is_none()
     {
         args.target
@@ -4229,26 +4362,6 @@ fn command_say(args: SayArgs) -> Result<Output> {
     let subject = args
         .subject
         .unwrap_or_else(|| default_subject(kind.as_str()));
-
-    // B18: detect external-intake BEFORE normalisation so absolute paths are
-    // still distinguishable.  Collect every raw path + URI that classifies External.
-    let external_paths: Vec<String> = args
-        .paths
-        .iter()
-        .chain(args.scopes.iter())
-        .chain(args.uri.iter())
-        .filter(|v| classify_scope(v) == ScopeClass::External)
-        .cloned()
-        .collect();
-    let is_external = !external_paths.is_empty();
-
-    let mut scope = scopes_from(args.scopes, args.resources, args.paths);
-
-    // Tag the scope with the quarantine sentinel so the snapshot projection
-    // can exclude this fact from the repo-local active backlog.
-    if is_external {
-        scope.push("external-intake".to_string());
-    }
 
     // F4: refuse a claim that reserves nothing, at the argument boundary.
     //
@@ -4277,6 +4390,7 @@ fn command_say(args: SayArgs) -> Result<Output> {
     let (route, mut probed_binding) = match args.target.as_deref() {
         Some(target)
             if kind == FactKind::Handoff
+                && !projects::pinned()
                 && args.ref_id.is_none()
                 && args.ref_standby.is_none()
                 && !matches!(handoff_delivery_mode, Some((HandoffDeliveryMode::Local, _)))
@@ -4388,6 +4502,20 @@ fn command_say(args: SayArgs) -> Result<Output> {
     }
     // Merge lineage into scope (before external-intake check, which runs later).
     scope.extend(lineage_scope);
+
+    if kind == FactKind::Release && args.ref_standby.is_some() {
+        return Err(RallyError::Usage(
+            "--ref-standby acknowledges a standby on `rally say wake`; to release a claim use --ref <claim-id>"
+                .to_string(),
+        ));
+    }
+    if kind == FactKind::Release
+        && let Some(ref_id) = args.ref_id.as_deref()
+    {
+        refuse_release_of_a_second_claim(&room, ref_id, &scope)?;
+        // `--ref` alone decides what closes; the caller's entries are evidence.
+        resource_scope::record_release_scope(&mut evidence, std::mem::take(&mut scope));
+    }
 
     // #6 source-grounding: at claim, snapshot content hashes of all claimed file
     // paths and store them as `claimhash:<rel>=<hash>` in evidence.
@@ -4561,8 +4689,15 @@ fn command_say(args: SayArgs) -> Result<Output> {
     // The ACK deadline is a wall-clock marker, deliberately appended AFTER the
     // referenced-handoff idempotency key: a retry minutes later must not mint a
     // second retry identity just because its deadline moved.
+    let default_deadline = kind == FactKind::Handoff
+        && !audit_only
+        && ref_id.is_none()
+        && target
+            .as_deref()
+            .is_some_and(|t| t != "all" && t != args.tool);
     let ack_by = handoff_delivery_mode
         .and_then(|(_, secs)| secs)
+        .or_else(|| default_deadline.then_some(300))
         .map(|secs| {
             (rally_time::Timestamp::now_utc() + rally_time::Duration::seconds(secs)).utc_seconds()
         });
@@ -4575,7 +4710,7 @@ fn command_say(args: SayArgs) -> Result<Output> {
     //
     // In a room the handoff was ROUTED to, the sender is a visitor: record
     // its presence but never let it take that room's open lead seat.
-    if routed_pane_cwd.is_some() {
+    if routed_pane_cwd.is_some() || audit_only || projects::pinned() {
         ensure_presence_without_lead_seat(&room, &args.tool)?;
     } else {
         ensure_presence(&room, &args.tool)?;
@@ -4777,7 +4912,7 @@ fn command_say(args: SayArgs) -> Result<Output> {
         });
     }
 
-    if is_external {
+    if is_external && !reused_request {
         let root_display = repo_root()
             .map(|r| r.display().to_string())
             .unwrap_or_else(|_| "<unknown>".to_string());
@@ -4794,7 +4929,16 @@ fn command_say(args: SayArgs) -> Result<Output> {
             Vec::new(),
             None,
         );
-        room.append_fact(&risk_fact)?.into_fact_reporting();
+        // A secondary warning must never turn a committed write into a retry.
+        match room.append_fact(&risk_fact) {
+            Ok(outcome) => {
+                outcome.into_fact_reporting();
+            }
+            Err(e) => say_warnings.push(SayWarning {
+                code: "external-intake:risk_failed".into(),
+                message: format!("Recorded the fact but could not append the audit warning: {e}"),
+            }),
+        }
         say_warnings.push(SayWarning {
             code: "external-intake".to_string(),
             message: risk_summary,
@@ -4891,6 +5035,28 @@ fn command_say(args: SayArgs) -> Result<Output> {
             RoomSnapshot::default()
         }
     };
+    // Bare labels are valid actors, but they never address qualified peers.
+    if fact.kind == FactKind::Handoff
+        && fact.ref_id.is_none()
+        && let Some(name) = fact.target.as_deref()
+        && !matches!(name, "all" | "*" | "")
+        && !name.contains(':')
+        && snapshot.squads.iter().any(|s| {
+            s.tool
+                .split_once(':')
+                .is_some_and(|(family, _)| family == name)
+        })
+    {
+        let message = format!(
+            "Only the exact actor {} can answer this assignment. Qualified actors in the same family have separate inboxes. Check the target before sending another request.",
+            obligations::single_line(name)
+        );
+        eprintln!("rally: warning: {message}");
+        say_warnings.push(SayWarning {
+            code: "handoff:bare_target".into(),
+            message,
+        });
+    }
     // Stale-target advisory. The fact is already committed — this ranks and
     // warns, it never gates: a stale peer may be exactly who the sender means
     // (a returning session, a scheduled agent). It names the freshest peers so
@@ -4921,6 +5087,7 @@ fn command_say(args: SayArgs) -> Result<Output> {
     } else if fact.kind == FactKind::Handoff
         && fact.ref_id.is_none()
         && !sender_pane_bound
+        && !projects::pinned()
         && !matches!(handoff_delivery_mode, Some((HandoffDeliveryMode::Local, _)))
         && let Some(target) = fact.target.as_deref()
         && target != "all"
@@ -4986,6 +5153,15 @@ fn command_say(args: SayArgs) -> Result<Output> {
         room: room.room_id().to_string(),
         seq: fact.seq,
     };
+    let ack_summary = delivery
+        .as_ref()
+        .map(|d| handoff_summary(&room, &fact, append_outcome.committed, d));
+    let summary_text = ack_summary.as_ref().map_or_else(String::new, |s| {
+        format!(
+            " committed={} inbox_eligible={} reply={}",
+            s.committed, s.inbox_eligible, s.reply
+        )
+    });
     let delivery_text = delivery
         .as_ref()
         .map(|d| format!(" delivery={} ({})", d.status, d.detail))
@@ -4994,6 +5170,7 @@ fn command_say(args: SayArgs) -> Result<Output> {
         "say",
         SCHEMA_SAY,
         SayData {
+            ack_summary,
             say: SayPayload {
                 fact: fact.clone(),
                 committed: append_outcome.committed,
@@ -5007,7 +5184,7 @@ fn command_say(args: SayArgs) -> Result<Output> {
         },
     )?;
     let text = format!(
-        "said {} {} room={} seq={}{delivery_text}",
+        "said {} {}{summary_text}{delivery_text} room={} seq={}",
         fact.kind.as_str(),
         fact.event_id,
         room.room_id(),
@@ -5070,6 +5247,54 @@ fn protocol_evidence<'a>(fact: &'a Fact, name: &str) -> Option<&'a str> {
     fact.evidence
         .iter()
         .find_map(|entry| entry.strip_prefix(&prefix))
+}
+
+/// Refuse `say release --ref A` when a named path is not part of A but is held
+/// by another active claim: the command names two claims, and closing either
+/// one silently would be a guess. A path nobody else holds is harmless.
+fn refuse_release_of_a_second_claim(
+    room: &RoomStore,
+    ref_id: &str,
+    scope: &[String],
+) -> Result<()> {
+    let resources = || {
+        scope
+            .iter()
+            .filter(|s| !resource_scope::is_lineage_or_marker_scope(s))
+    };
+    if resources().next().is_none() {
+        return Ok(());
+    }
+    // A ref that is unknown, closed or not a claim is refused, with its own
+    // message, by the append.
+    let Some(named) = room
+        .facts_by_event_id(ref_id)?
+        .into_iter()
+        .find(|fact| fact.kind == FactKind::Claim)
+    else {
+        return Ok(());
+    };
+    let outside: Vec<&String> = resources().filter(|s| !named.scope.contains(s)).collect();
+    if outside.is_empty() {
+        return Ok(());
+    }
+    let snapshot = room.snapshot()?;
+    for entry in outside {
+        if let Some(other) = snapshot
+            .active_claims
+            .iter()
+            .find(|c| c.event_id != ref_id && c.scope.contains(entry))
+        {
+            return Err(RallyError::Usage(format!(
+                "release refused: {entry} is not part of claim {ref_id}; it is held by claim {} \
+                 (owner {}). Nothing was released. Drop the path to release {ref_id}, or name \
+                 the other claim with --ref if it is yours.",
+                other.event_id,
+                other.tool.as_deref().unwrap_or("<unknown>"),
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn resolve_referenced_handoff_binding(
@@ -5461,26 +5686,65 @@ fn command_release_by_path(
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        let live_hint = if blocking_live.is_empty() {
-            String::new()
-        } else {
-            let owners: Vec<String> = blocking_live
-                .iter()
-                .filter_map(|c| c.tool.clone())
-                .collect();
-            format!(
+        // The caller's own label held by another session is not a peer.
+        let (siblings, peers): (Vec<&Fact>, Vec<&Fact>) = blocking_live
+            .into_iter()
+            .partition(|c| c.tool.as_deref() == Some(tool));
+        let mut live_hint = String::new();
+        for claim in siblings {
+            let owner_session = claim.from_session_id.as_deref().unwrap_or("<none>");
+            live_hint.push_str(&format!(
+                "\nNote: claim {} on those paths belongs to another {tool} session \
+                 (claim from_session_id={owner_session}; caller from_session_id={caller_session}). {}",
+                claim.event_id,
+                write_authority::same_label_release_remedy(owner_session, &caller_session)
+            ));
+        }
+        if !peers.is_empty() {
+            let owners: Vec<String> = peers.iter().filter_map(|c| c.tool.clone()).collect();
+            live_hint.push_str(&format!(
                 "\nNote: those paths are claimed by peer(s) [{}] that are not \
                  takeover-eligible; an authorized takeover release is only \
                  permitted once an owner has been totally silent >2h (a 15m idle \
                  window is advisory only, not enough to reclaim a claim).",
                 owners.join(", ")
-            )
-        };
+            ));
+        }
         return Err(RallyError::Usage(format!(
             "rally say release: no live claim by {tool} matches paths [{paths}]; nothing to release.\n{tool}'s open claims:\n{listing}{live_hint}",
             paths = want_paths.join(", ")
         )));
     }
+
+    // A claim closes whole, and a release closes every claim that holds any of
+    // its scope entries. So the release carries only the entries that cover a
+    // named path: another claim that merely overlaps a match stays open.
+    let mut release_scope: Vec<String> = Vec::new();
+    for claim in &matches {
+        let exact = |entry: &&String| want_paths.contains(&entry.as_str());
+        let covering = |entry: &&String| {
+            want_paths
+                .iter()
+                .filter_map(|path| path.strip_prefix("file:"))
+                .any(|path| path_matches_scope(entry, path))
+        };
+        let mut entries: Vec<&String> = claim.scope.iter().filter(exact).collect();
+        if entries.is_empty() {
+            entries = claim.scope.iter().filter(covering).collect();
+        }
+        for entry in entries {
+            if !release_scope.contains(entry) {
+                release_scope.push(entry.clone());
+            }
+        }
+    }
+    let (matches, remaining): (Vec<&Fact>, Vec<&Fact>) =
+        snapshot.active_claims.iter().partition(|claim| {
+            claim
+                .scope
+                .iter()
+                .any(|entry| release_scope.contains(entry))
+        });
 
     // Snapshot the matched claim metadata before mutating — we want stable
     // event_ids + subjects + owners to populate warnings + takeover provenance
@@ -5504,9 +5768,9 @@ fn command_release_by_path(
     // claim's "is_live" check because the first release already swept it.
     //
     // The contract-correct shape is: ONE release fact per call, carrying the
-    // first matched claim's event_id as `ref_id` AND the union of every
-    // matched claim's scope. The verified path's readback then asserts the
-    // primary claim flipped — and the projection naturally sweeps the rest.
+    // first matched claim's event_id as `ref_id` AND `release_scope`. The
+    // verified path's readback then asserts the primary claim flipped — and
+    // the projection naturally sweeps the rest.
     // We surface every claim that the call closed via `warnings[]` so a host
     // sees the full audit trail.
     let primary = match_meta
@@ -5521,6 +5785,15 @@ fn command_release_by_path(
             }
         }
     }
+    let also_freed: Vec<String> = union_scope
+        .iter()
+        .filter(|entry| {
+            !resource_scope::is_lineage_or_marker_scope(entry)
+                && !want_paths.contains(&entry.as_str())
+                && !remaining.iter().any(|claim| claim.scope.contains(entry))
+        })
+        .cloned()
+        .collect();
     // Record an authorized-takeover provenance trail when the caller reclaimed a
     // stale peer's claim (rather than releasing their own). The annotation lands
     // on the durable release fact itself, which is the decision record (the fix
@@ -5573,6 +5846,7 @@ fn command_release_by_path(
             ));
         }
     }
+    resource_scope::record_release_scope(&mut evidence, union_scope);
     let fact = Fact {
         from_session_id: Some(caller_session),
         schema: FACT_SCHEMA.to_string(),
@@ -5583,7 +5857,7 @@ fn command_release_by_path(
         tool: Some(tool.to_string()),
         role,
         subject,
-        scope: union_scope,
+        scope: release_scope,
         created_at: now_string(),
         summary,
         evidence,
@@ -5608,6 +5882,15 @@ fn command_release_by_path(
             message: format!(
                 "released claim {} (\"{}\") via path-only resolution{}; release seq={}",
                 id, subj, takeover_note, appended.fact.seq
+            ),
+        });
+    }
+    if !also_freed.is_empty() {
+        warnings.push(SayWarning {
+            code: "released-unnamed-scope".to_string(),
+            message: format!(
+                "a claim closes whole, so this release also freed {}; claim again what you still need",
+                also_freed.join(", ")
             ),
         });
     }
@@ -5646,6 +5929,7 @@ fn command_release_by_path(
         "say",
         SCHEMA_SAY,
         SayData {
+            ack_summary: None,
             say: SayPayload {
                 fact: last_fact.clone(),
                 committed: appended.committed,
@@ -5658,13 +5942,16 @@ fn command_release_by_path(
             verified,
         },
     )?;
-    let text = format!(
+    let mut text = format!(
         "said release {} released={} room={} last_seq={}",
         last_fact.event_id,
         total,
         room.room_id(),
         last_fact.seq
     );
+    if !also_freed.is_empty() {
+        text.push_str(&format!("\nalso freed: {}", also_freed.join(", ")));
+    }
     Ok(Output::new(json, text, body))
 }
 
@@ -5806,7 +6093,11 @@ fn command_next(args: NextArgs) -> Result<Output> {
     // explicit coordination-fact observation contract used by hooks and
     // reviewers; opening the derived cache may still repair/rebuild it.
     if !audit {
-        ensure_presence(&room, &tool)?;
+        if projects::pinned() {
+            ensure_presence_without_lead_seat(&room, &tool)?;
+        } else {
+            ensure_presence(&room, &tool)?;
+        }
     }
     let snapshot = room.snapshot_for_obligation_target(&tool, 128)?;
     // #7: always read the backlog store and surface ready items in next output.
@@ -5860,6 +6151,20 @@ fn command_next(args: NextArgs) -> Result<Output> {
         );
     }
     let lead_context = build_lead_context(&snapshot, Some(&tool), role.as_deref());
+    let delivery_alerts = sender_alerts::collect(&room, &snapshot, &tool)?;
+    let alert_text = delivery_alerts
+        .iter()
+        .map(|a| {
+            format!(
+                " {} {} for {}. Check {} --ref {} before retrying.",
+                a.reason,
+                obligations::single_line(&a.event_id),
+                obligations::single_line(&a.target),
+                projects::scoped("rally replies"),
+                obligations::single_line(&a.event_id)
+            )
+        })
+        .collect::<String>();
     let overdue_handoffs = escalate_overdue_handoffs(&room, &snapshot, &tool, !audit)?;
     let (peers_fresh, peers_stale) = (next.peer_targets.fresh, next.peer_targets.stale);
     let overdue_text = if overdue_handoffs.is_empty() {
@@ -5891,6 +6196,7 @@ fn command_next(args: NextArgs) -> Result<Output> {
             room: RoomSummary::from(&snapshot),
             lead_context,
             overdue_handoffs,
+            delivery_alerts,
             overdue_handoffs_total: snapshot
                 .caller_projection
                 .as_ref()
@@ -5898,7 +6204,7 @@ fn command_next(args: NextArgs) -> Result<Output> {
         },
     )?;
     let text = format!(
-        "next action={action} target={target_event_id} peers_fresh={} peers_stale={}{overdue_text}",
+        "next action={action} target={target_event_id} peers_fresh={} peers_stale={}{alert_text}{overdue_text}",
         peers_fresh, peers_stale
     );
     Ok(Output::new(args.json, text, body))
@@ -5909,6 +6215,8 @@ fn command_next(args: NextArgs) -> Result<Output> {
 struct InboxData {
     tool: String,
     inbox: InboxResult,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    delivery_alerts: Vec<sender_alerts::Alert>,
 }
 
 /// `rally inbox --tool <id>` — the pull-based obligation inbox.
@@ -5942,6 +6250,14 @@ struct InboxData {
 /// own, `serde_json` escapes a newline inside a string, and giving a consumer a
 /// mangled `subject` where the ledger holds the real one would be its own defect.
 fn command_inbox(args: cli::InboxArgs) -> Result<Output> {
+    if args.global {
+        return projects::list(Some(&args), args.json);
+    }
+    if !args.expected_projects.is_empty() {
+        return Err(RallyError::Usage(
+            "--expect-project requires --global".into(),
+        ));
+    }
     if args.tools.len() > MAX_INBOX_TOOLS {
         return Err(RallyError::Usage(format!(
             "inbox-too-many-tools: {} --tool values given; at most {MAX_INBOX_TOOLS} per call",
@@ -5968,32 +6284,40 @@ fn command_inbox(args: cli::InboxArgs) -> Result<Output> {
             coord.stale_wait_secs,
             room.repo_root(),
         );
-        let text = inbox_text(&tool, &inbox);
-        let body = envelope("inbox", SCHEMA_INBOX, InboxData { tool, inbox })?;
+        let delivery_alerts = sender_alerts::collect(&room, &snapshot, &tool)?;
+        let text = inbox_with_alerts(&tool, &inbox, &delivery_alerts);
+        let body = envelope(
+            "inbox",
+            SCHEMA_INBOX,
+            InboxData {
+                tool,
+                inbox,
+                delivery_alerts,
+            },
+        )?;
         return Ok(Output::new(args.json, text, body));
     }
 
-    // Many tools, one store open. A direct store projects ONE snapshot and
-    // narrows a copy per tool — the same `for_obligation_target` the single
-    // form runs, so each entry equals what `--tool <that one>` returns. A
-    // daemon-routed store keeps the per-target wire op (its full-snapshot reply
-    // is bounded and could fail where a narrowed one succeeds), but every
-    // request rides the connection this process already opened.
+    // Share one snapshot and row-size cache, then narrow independently.
+    // Older daemons and batches over the wire limit keep per-target reads.
     let tools = args.tools.into_iter().collect::<BTreeSet<_>>();
-    let base = match &room {
+    let batch = match &room {
         RoomStore::Direct(direct) => Some(direct.snapshot()?),
-        RoomStore::Routed(_) => None,
+        RoomStore::Routed(routed) => routed.inbox_batch(&tools)?,
+    };
+    let (base, mut delivery_alerts_by_tool) = match batch {
+        Some(snapshot) => {
+            let alerts =
+                sender_alerts::collect_for(&room, &snapshot, |sender| tools.contains(sender))?;
+            (Some(snapshot.inbox_reader()), alerts)
+        }
+        None => (None, BTreeMap::new()),
     };
     let mut inboxes = BTreeMap::new();
     let mut errors = BTreeMap::new();
     for tool in tools {
         let snapshot = match &base {
-            Some(base) => base.clone().for_obligation_page_at(
-                &tool,
-                row_limit,
-                Some(&request),
-                Some(room.repo_root()),
-            ),
+            Some(read) => read(&tool, row_limit, &request, room.repo_root()),
             None => room.snapshot_for_obligation_page(&tool, row_limit, &request),
         };
         // One tool over its own bound must not hide the others' inboxes.
@@ -6011,17 +6335,40 @@ fn command_inbox(args: cli::InboxArgs) -> Result<Output> {
             coord.stale_wait_secs,
             room.repo_root(),
         );
+        if base.is_none() {
+            let alerts = sender_alerts::collect(&room, &snapshot, &tool)?;
+            if !alerts.is_empty() {
+                delivery_alerts_by_tool.insert(tool.clone(), alerts);
+            }
+        }
         inboxes.insert(tool, inbox);
     }
     let text = inboxes
         .iter()
-        .map(|(tool, inbox)| inbox_text(tool, inbox))
+        .map(|(tool, inbox)| {
+            inbox_with_alerts(
+                tool,
+                inbox,
+                delivery_alerts_by_tool
+                    .get(tool)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+            )
+        })
         .chain(errors.iter().map(|(tool, error)| {
             format!("inbox {tool} — error: {}", obligations::single_line(error))
         }))
         .collect::<Vec<_>>()
         .join("\n");
-    let body = envelope("inbox", SCHEMA_INBOX, InboxManyData { inboxes, errors })?;
+    let body = envelope(
+        "inbox",
+        SCHEMA_INBOX,
+        InboxManyData {
+            inboxes,
+            errors,
+            delivery_alerts_by_tool,
+        },
+    )?;
     Ok(Output::new(args.json, text, body))
 }
 
@@ -6065,10 +6412,29 @@ pub(crate) const MAX_INBOX_TOOLS: usize = 128;
 #[derive(JsonSchema, Serialize)]
 struct InboxManyData {
     inboxes: BTreeMap<String, InboxResult>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    delivery_alerts_by_tool: BTreeMap<String, Vec<sender_alerts::Alert>>,
     /// Tools whose own rows exceeded the caller-projection bound
     /// (`caller-projection-too-large`), keyed by tool; absent when none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     errors: BTreeMap<String, String>,
+}
+
+fn inbox_with_alerts(
+    tool: &str,
+    inbox: &InboxResult,
+    delivery_alerts: &[sender_alerts::Alert],
+) -> String {
+    let mut text = inbox_text(tool, inbox);
+    for alert in delivery_alerts {
+        text.push_str(&format!(
+            "\n  sent {} to {} · {} · check ownership before retrying",
+            obligations::single_line(&alert.event_id),
+            obligations::single_line(&alert.target),
+            alert.reason,
+        ));
+    }
+    text
 }
 
 /// Human render of one tool's inbox. Every peer-authored value goes through
@@ -6196,6 +6562,7 @@ mod inbox_render_fixture_tests {
             InboxData {
                 tool: "codex:07".into(),
                 inbox: fixture(),
+                delivery_alerts: vec![],
             },
         )
         .unwrap();
@@ -6223,8 +6590,16 @@ struct LocateEnvelope {
 
 fn command_locate(args: LocateArgs) -> Result<Output> {
     let data = discovery::locate(&args.event_id)?;
-    let found = data.located.is_some();
-    let mut text = format!("locate event={} found={}", args.event_id, found);
+    let mut text = format!("locate event={} found={}", args.event_id, data.found);
+    if data.ambiguous {
+        text.push_str(&format!(
+            "\nambiguous: not confirmed as the only match; candidates: {}",
+            data.candidates.join(", ")
+        ));
+        for warning in &data.warnings {
+            text.push_str(&format!("\nwarning: {}", warning.message));
+        }
+    }
     if let Some(fact) = data.located.as_ref().and_then(|r| r.fact.as_ref()) {
         let who = match (&fact.tool, &fact.target) {
             (Some(tool), Some(target)) => format!("{tool} → {target}"),
@@ -6576,19 +6951,49 @@ fn retract_in_room(
             )));
         }
     }
+    let withdrawals = retraction::index(&facts);
     if let Some(by) = superseded_by {
         if by == target {
             return Err(RallyError::Usage(format!(
                 "--superseded-by must name the corrected fact, not the withdrawn one ({target})"
             )));
         }
-        if !facts.iter().any(|f| f.event_id == by) {
+        let Some(replacement) = facts.iter().find(|f| f.event_id == by) else {
             return Err(RallyError::Usage(format!(
                 "unknown --superseded-by fact id {by} — post the corrected fact first, then retract with its event id. Nothing was posted."
             )));
+        };
+        // A revision may replace the assignment. It may never silently
+        // redirect the receiver, turn a response into work, or close a cycle.
+        if !withdrawals.contains_key(target)
+            && target_fact.kind == FactKind::Handoff
+            && target_fact.ref_id.is_none()
+            && crate::store::fact_is_addressed_obligation(target_fact)
+            && (target_fact.tool.as_deref() != Some(tool)
+                || replacement.tool != target_fact.tool
+                || replacement.target != target_fact.target
+                || replacement.kind != FactKind::Handoff
+                || !store::fact_is_addressed_obligation(replacement)
+                || replacement.ref_id.is_some()
+                || replacement.seq <= target_fact.seq
+                || withdrawals.contains_key(by)
+                || !discovery::project_batch_replies(
+                    std::slice::from_ref(&replacement.event_id),
+                    &facts,
+                    None,
+                )
+                .first()
+                .and_then(|row| row.reply.as_ref())
+                .is_some_and(|reply| {
+                    matches!(reply.state.as_str(), "pending" | "acked" | "accepted")
+                }))
+        {
+            return Err(RallyError::Usage(
+                "Only the sender can supersede an assignment with a newer, open assignment to the same recipient. For a transfer, reconcile ownership first.".into()
+            ));
         }
     }
-    if let Some(prior) = retraction::index(&facts).get(target) {
+    if let Some(prior) = withdrawals.get(target) {
         return Ok(RetractData {
             target: target.to_string(),
             status: "noop_already_retracted".to_string(),
@@ -7222,6 +7627,7 @@ fn claim_say_args(tool: &str, lane: &str, path: &str, json: bool) -> SayArgs {
         wake_after: None,
         ref_standby: None,
         deliver: None,
+        audit_only: false,
         ack_within: None,
         bins: BackendBins::default(),
     }
@@ -7378,15 +7784,20 @@ fn command_version(args: VersionArgs) -> Result<Output> {
 /// registry-backed lease exists.
 fn current_protocol_session(tool: Option<&str>) -> session_identity::ProtocolSessionIdentity {
     let mut inputs = session_identity::EndpointInputs::from_env();
-    // A hook transaction carries the host's own session id. Use it as the
-    // parent lease unless the environment already supplied one, so the hook's
-    // claims carry the same lease as `RALLY_SESSION_ID=<host-session> rally ...`
-    // from that agent. See `HostSessionScope`.
-    if inputs.managed_session_id.is_none()
-        && inputs.parent_session_id.is_none()
-        && let Some(host_session) = HOOK_HOST_SESSION.with(|cell| cell.borrow().clone())
+    // Without RALLY_SESSION_ID the lease comes from the host session. A hook
+    // transaction carries that id itself (see `HostSessionScope`). A command the
+    // agent types has no envelope, so when it acts under an id this environment
+    // supports, it gets the session behind that id, which is the lease the hook
+    // would use. Either one outranks the general Antigravity fallback, which may
+    // be the launcher's session. Any other id keeps the previous derivation:
+    // Rally cannot know that a chosen name belongs to this session.
+    let env_lease = env::var("RALLY_SESSION_ID").is_ok_and(|value| !value.is_empty());
+    if !env_lease
+        && let Some(session) = HOOK_HOST_SESSION
+            .with(|cell| cell.borrow().clone())
+            .or_else(|| caller_identity::session_for(tool?, &|key| env::var(key).ok()))
     {
-        inputs.parent_session_id = Some(host_session);
+        inputs.parent_session_id = Some(session);
     }
     // In hook/non-interactive invocations the short-lived `rally` child pid is
     // not a stable session endpoint. The host-supplied observer pid identifies
@@ -7557,7 +7968,11 @@ fn fact_protocol_envelope(fact: &store::Fact) -> event_envelope::EventEnvelope {
     env
 }
 
-fn command_whoami(args: WhoamiArgs) -> Result<Output> {
+fn command_whoami(mut args: WhoamiArgs) -> Result<Output> {
+    let caller = caller_identity::from_env();
+    if args.tool.is_none() {
+        args.tool = caller.tool.clone();
+    }
     let repo_root_path = repo_root().ok();
     let repo_root = repo_root_path
         .as_ref()
@@ -7600,7 +8015,12 @@ fn command_whoami(args: WhoamiArgs) -> Result<Output> {
         .map(|path| path.to_string_lossy().into_owned());
     let distribution = detect_rally_distribution(executable_path.as_deref());
     let text = format!(
-        "repo_root={repo_root} repo_id={repo_id} room_id={room_id} build_id={BUILD_ID} distribution={distribution} wire_version={} branch={} ptyd_ambiguous={} lead={}",
+        "tool={} repo_root={repo_root} repo_id={repo_id} room_id={room_id} build_id={BUILD_ID} distribution={distribution} wire_version={} branch={} ptyd_ambiguous={} lead={}",
+        args.tool.as_deref().unwrap_or(if caller.ambiguous {
+            "<ambiguous>"
+        } else {
+            "<none>"
+        }),
         rally_protocol::store_wire::WIRE_VERSION,
         branch.as_deref().unwrap_or("<none>"),
         host_runtime.ambiguous,
@@ -7612,6 +8032,7 @@ fn command_whoami(args: WhoamiArgs) -> Result<Output> {
         WhoamiData {
             whoami: WhoamiPayload {
                 tool: args.tool,
+                caller,
                 repo_root,
                 repo_id,
                 room_id,
@@ -8358,8 +8779,8 @@ fn watch_emit_heartbeat(
 /// (detection is not delivery — this is the ack an external adapter, e.g. a
 /// tmux doorbell, can tail to confirm the handoff was actually run, not
 /// just noticed). When `--ack-file` is set, the same line is additionally
-/// appended to that file; a write error there is logged to stderr and
-/// ignored — never fatal to the watch loop.
+/// appended to that file. A failed append must leave the interrupted range
+/// reserved. Stop before overwriting the checkpoint with another attempt.
 #[allow(clippy::too_many_arguments)]
 fn watch_emit_delivery(
     room_id: &str,
@@ -8370,7 +8791,7 @@ fn watch_emit_delivery(
     duration_ms: u64,
     ack_file: Option<&str>,
     repo: &Path,
-) {
+) -> Result<()> {
     let line = serde_json::json!({
         "event": "delivery",
         "outcome": if exit_code == Some(0) { "exited_ok" } else { "uncertain" },
@@ -8383,27 +8804,25 @@ fn watch_emit_delivery(
         "ts": now_string(),
     });
     let text = line.to_string();
-    crate::output::write_line_or_exit_on_broken_pipe(&text);
     if let Some(ack_file) = ack_file {
         let path = if Path::new(ack_file).is_absolute() {
             PathBuf::from(ack_file)
         } else {
             repo.join(ack_file)
         };
-        if let Err(err) = watch_append_ack_line(&path, &text) {
-            eprintln!(
-                "rally watch: --ack-file append error ({}): {err}",
-                path.display()
-            );
-        }
+        watch_append_ack_line(&path, &text).map_err(RallyError::io(format!(
+            "append --ack-file {} (checkpoint retained)",
+            path.display()
+        )))?;
     }
+    crate::output::write_line_or_exit_on_broken_pipe(&text);
+    Ok(())
 }
 
 /// Append one line to `path`, creating the file if it does not already
 /// exist. Append-only; never truncates. The parent directory (typically the
 /// repo's `.rally/`) is expected to already exist — this does not create
-/// directories, matching the "best-effort, never fatal" contract at the
-/// call site.
+/// directories.
 fn watch_append_ack_line(path: &Path, line: &str) -> std::io::Result<()> {
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new()
@@ -8678,16 +9097,18 @@ fn watch_inbox(tool: &str, seq: i64) -> Result<()> {
         ..Default::default()
     };
     let snapshot = room.snapshot_for_obligation_page(tool, 64, &request)?;
+    let alerts = sender_alerts::collect(&room, &snapshot, tool)?;
     // Direct access normally lasts for the process lifetime. Finish the read
     // before writing to a possibly slow pipe or waiting for another change.
     room.release_direct_ownership_for_daemon_handover()?;
     drop(room);
-    let page = snapshot
+    let mut page = snapshot
         .caller_projection
         .ok_or_else(|| RallyError::Usage("addressed inbox unavailable".into()))?
         .addressed_page;
+    projects::scope_page(&mut page);
     crate::output::write_line_or_exit_on_broken_pipe(
-        &serde_json::json!({"event":"inbox","tool":tool,"through":seq,"page":page}).to_string(),
+        &serde_json::json!({"event":"inbox","tool":tool,"through":seq,"page":page,"delivery_alerts":alerts}).to_string(),
     );
     Ok(())
 }
@@ -8839,8 +9260,32 @@ fn command_watch(args: WatchArgs) -> Result<Output> {
         Some(log_watch::LogWatcher::new(&log_dir, &index_file))
     };
 
-    // Start cursor at the current max_seq so we react only to NEW activity.
-    let mut last_seq = watch_read_max_seq(&log_dir);
+    // First launch starts at the head. An existing callback resumes from
+    // its last attempted range, independent of the --once poll cursor.
+    let head = watch_read_max_seq(&log_dir);
+    let mut last_seq = head;
+    let checkpoint = if let Some(cmd) = &args.on_activity {
+        let (checkpoint, pos) =
+            watch_delivery::Checkpoint::open(&rally_dir, args.tool.as_deref(), cmd, head)?;
+        last_seq = pos.resume_after_interruption(&log_dir, head);
+        if let Some((from, _)) = pos.attempting {
+            watch_emit_delivery(
+                &room_id,
+                args.tool.as_deref(),
+                from,
+                pos.through,
+                None,
+                0,
+                args.ack_file.as_deref(),
+                &repo,
+            )?;
+            checkpoint.save(last_seq, None)?;
+        }
+        Some(checkpoint)
+    } else {
+        None
+    };
+    let mut recovering = last_seq < head;
     if let Some(tool) = inbox_tool {
         watch_inbox(tool, last_seq)?;
     }
@@ -8865,6 +9310,8 @@ fn command_watch(args: WatchArgs) -> Result<Output> {
         let wait_started = Instant::now();
         let ceiling = if retries.is_some() {
             Duration::from_secs(1)
+        } else if inbox_tool.is_some() {
+            Duration::from_secs(current_interval.min(5))
         } else {
             Duration::from_secs(current_interval)
         };
@@ -8887,6 +9334,10 @@ fn command_watch(args: WatchArgs) -> Result<Output> {
         // Collapsing "timeout" into "event" is what hid a watcher that never
         // armed at all: it reported event delivery while delivering nothing.
         let mode: &str = match watcher {
+            _ if recovering => {
+                recovering = false;
+                "recovery"
+            }
             _ if budget.is_zero() => "deferred",
             None => {
                 thread::sleep(budget);
@@ -8933,8 +9384,11 @@ fn command_watch(args: WatchArgs) -> Result<Output> {
                 mode,
                 wait_ms,
             );
-            if args.on_activity.is_some() {
+            if let Some(cursor) = &checkpoint {
                 let external = delivery.observe(&log_dir, last_seq, new_seq);
+                if !external {
+                    cursor.save(new_seq, None)?;
+                }
                 if args.json && (!external || delivery.throttled()) {
                     crate::output::write_line_or_exit_on_broken_pipe(
                             &json!({"event": if external {"delivery_throttled"} else {"delivery_self"},
@@ -8968,10 +9422,11 @@ fn command_watch(args: WatchArgs) -> Result<Output> {
         }
         // Dispatch on expiry as well as activity. Consume the range before
         // invoking the adapter, including failed or ambiguous invocations.
-        if let Some(cmd) = &args.on_activity
+        if let (Some(cmd), Some(cursor)) = (&args.on_activity, &checkpoint)
             && deadline.is_none_or(|end| Instant::now() < end)
             && let Some((from, to)) = delivery.take_ready(&log_dir)
         {
+            cursor.save(to, Some((from, delivery.origin.clone())))?;
             let (code, ms) = watch_run_on_activity(
                 cmd,
                 &room_id,
@@ -8981,7 +9436,7 @@ fn command_watch(args: WatchArgs) -> Result<Output> {
                 &delivery.origin,
                 &repo,
             );
-            delivery.finished(watch_read_max_seq(&log_dir));
+            let through = delivery.finished(&log_dir, to, watch_read_max_seq(&log_dir));
             watch_emit_delivery(
                 &room_id,
                 args.tool.as_deref(),
@@ -8991,7 +9446,8 @@ fn command_watch(args: WatchArgs) -> Result<Output> {
                 ms,
                 args.ack_file.as_deref(),
                 &repo,
-            );
+            )?;
+            cursor.save(through, None)?;
         }
     }
 
@@ -9175,6 +9631,11 @@ fn command_check(args: CheckArgs) -> Result<Output> {
             if enforce_eligible {
                 let _commit_guard = arm_watchdog_command_commit();
                 for claim in &held {
+                    let mut evidence = vec![format!("conflicted-out:{}", sq_tool)];
+                    resource_scope::record_release_scope(
+                        &mut evidence,
+                        resource_scope::without_lineage(&claim.scope),
+                    );
                     let release = Fact {
                         from_session_id: Some(
                             current_protocol_session(Some(&release_actor))
@@ -9189,13 +9650,15 @@ fn command_check(args: CheckArgs) -> Result<Output> {
                         tool: Some(release_actor.clone()),
                         role: None,
                         subject: format!("liveness conflict-out: release {} claim", sq_tool),
-                        scope: claim.scope.clone(),
+                        // The ref alone closes this claim. A scope would also
+                        // sweep a live peer that shares a read resource.
+                        scope: Vec::new(),
                         created_at: now_string(),
                         summary: Some(format!(
                             "{} released by liveness conflict-out (unacknowledged + idle)",
                             sq_tool
                         )),
-                        evidence: vec![format!("conflicted-out:{}", sq_tool)],
+                        evidence,
                         target: None,
                         ref_id: Some(claim.event_id.clone()),
                         status: None,
@@ -9488,13 +9951,18 @@ fn managed_agent_command(agent: &AgentSpec, session: &ManagedSession) -> Result<
     } else {
         "persistent"
     };
-    let mut command = vec![
-        "env".to_string(),
+    let mut command = vec!["env".to_string()];
+    // The launcher may itself be an agent. Its session ids must not reach the
+    // child, where they would name the wrong agent.
+    for key in caller_identity::INHERITED_SESSION_VARS {
+        command.extend(["-u".to_string(), key.to_string()]);
+    }
+    command.extend([
         format!("RALLY_SESSION_ID={}", session.session_id),
         format!("RALLY_AGENT_ID={}", session.session_id),
         format!("RALLY_TOOL_ID={}", session.tool),
         format!("RALLY_MANAGED_SESSION_MODE={mode}"),
-    ];
+    ]);
     #[cfg(debug_assertions)]
     if session.task_scoped {
         for key in [
@@ -10054,7 +10522,7 @@ fn command_run(args: RunArgs) -> Result<Output> {
         // Opening RoomStore can create locks and reconcile indexes. The plan
         // only needs the canonical session history for advisory numbering.
         let active_sessions = store::read_only_closeout_snapshot(&repo)?
-            .map(|(facts, _)| active_session_records_from_facts(facts))
+            .map(|(facts, snapshot)| unavailable_session_records(facts, &snapshot.active_claims))
             .unwrap_or_default();
         let identity =
             numbered_session_identity(&agent_spec, name, session_id, tool, &active_sessions)?;
@@ -10090,7 +10558,7 @@ fn command_run(args: RunArgs) -> Result<Output> {
             resources,
             claim_id: None,
         });
-        return run_output(json, "dry-run", session, start, admission, None);
+        return run_output(json, "dry-run", session, start, admission, None, None);
     }
     let room = RoomStore::open()?;
     let reservation = reserve_numbered_session(
@@ -10370,11 +10838,27 @@ fn command_run(args: RunArgs) -> Result<Output> {
         try_register_session_with_daemon(&room, &reservation.fact, &mut session)?;
     }
 
-    let output = run_output(json, "run", session, start_commands, admission, run_warning)?;
     if let Some(rollback) = &mut admission_rollback {
         rollback.disarm();
     }
-    Ok(output)
+    // Let the child enter the room while its TUI starts.
+    drop(admission_rollback);
+    let readiness = if task_scoped {
+        None
+    } else {
+        room.release_direct_ownership_for_daemon_handover()?;
+        drop(room);
+        Some(readiness::after_launch(&backend_runner, &session))
+    };
+    run_output(
+        json,
+        "run",
+        session,
+        start_commands,
+        admission,
+        run_warning,
+        readiness,
+    )
 }
 
 fn run_output(
@@ -10384,6 +10868,7 @@ fn run_output(
     start_commands: Vec<Vec<String>>,
     admission: Option<SessionAdmission>,
     warning: Option<String>,
+    readiness: Option<readiness::Readiness>,
 ) -> Result<Output> {
     let mut text = format!(
         "run agent={} backend={} session={} cwd={}",
@@ -10398,12 +10883,16 @@ fn run_output(
             model.requested.as_deref().unwrap_or("default")
         ));
     }
+    if let Some(observation) = &readiness {
+        text.push_str(&format!("\n{}", observation.reason));
+    }
     let body = envelope(
         "run",
         SCHEMA_RUN,
         RunEnvelope {
             run: RunData {
                 mode,
+                readiness,
                 session,
                 commands: RunCommands {
                     start: command_plan_json(&start_commands),
@@ -10921,7 +11410,8 @@ fn command_adopt(args: AdoptArgs) -> Result<Output> {
 
     // Reserve identity via the same machinery `command_run` uses.
     let (session_facts, context_version) = room.session_facts_with_context_version()?;
-    let active_sessions = active_session_records_from_facts(session_facts);
+    let active_sessions =
+        unavailable_session_records(session_facts, &room.snapshot()?.active_claims);
     let identity = numbered_session_identity(
         &agent_spec,
         Some(name.clone()),
@@ -11038,7 +11528,8 @@ fn reserve_numbered_session(
     let _identity_guard = session_reservation_lock::acquire(input.repo)?;
     for attempt in 0..SESSION_IDENTITY_RETRIES {
         let (session_facts, context_version) = room.session_facts_with_context_version()?;
-        let active_sessions = active_session_records_from_facts(session_facts);
+        let active_sessions =
+            unavailable_session_records(session_facts, &room.snapshot()?.active_claims);
         let identity = numbered_session_identity(
             agent_spec,
             input.requested_name.clone(),
@@ -11235,7 +11726,7 @@ fn ensure_unique_session_identity(
     for session in active_sessions {
         if session.session_id == identity.session_id {
             return Err(RallyError::Usage(format!(
-                "active managed session already uses session-id {}",
+                "active managed session already uses session-id {}, or a closed one still holds claims or was not confirmed stopped",
                 identity.session_id
             )));
         }
@@ -12270,26 +12761,11 @@ fn command_inject_managed(
     // Reuse an existing exact receiver response without writing another
     // directive or touching the terminal.
     let prior_ack = match (room.as_ref(), handoff.as_deref()) {
-        (Some(room), Some(id)) => prior_receiver_ack(&room.reply_facts(id)?, id, &session.tool),
+        (Some(room), Some(id)) => inject_prior_ack(room, id, &session.tool)?,
         _ => None,
     };
     let already_received = prior_ack.is_some();
     let ack_after_seq = 0;
-
-    // Record message content in the channel BEFORE live delivery so the
-    // coordination record is durable even if the backend session is gone.
-    // Only --text injects need this; --handoff injects already have a handoff
-    // fact in the channel from the originating `rally say handoff`.
-    let content_fact = if is_text_inject {
-        let fact = if let Some(ref r) = room {
-            inject_content_fact(r, &sender_tool, &session.tool, &message, &text)?
-        } else {
-            inject_content_fact_dry_run(&sender_tool, &session.tool, &message, &text)
-        };
-        Some(fact)
-    } else {
-        None
-    };
 
     let backend_parsed = Backend::parse(&session.backend)?;
     let mut backend_runner = BackendRunner::new(backend_parsed, bins);
@@ -12361,6 +12837,51 @@ fn command_inject_managed(
             }
         }
     }
+    // A terminal can be live while it waits for a trust decision. Inspect
+    // before posting a terminal directive: a second consumer could otherwise
+    // submit that directive even if this process withheld its own write.
+    if !dry_run && !already_received {
+        let target = live_target
+            .as_deref()
+            .ok()
+            .or_else(|| session.daemon_registered.then_some(session.target.as_str()));
+        if let Some(target) = target {
+            let observation =
+                readiness::before_write(&backend_runner, &session, target, room.as_ref());
+            // Enrolled tmux senders already handle busy input below. Preserve
+            // their pinned, single-retry wake, but never retry a known dialog.
+            // Urgent additions are separately barred from every live transport.
+            let defer_busy = observation.state == readiness::State::Unverified
+                && (urgent
+                    || (!retrying
+                        && !is_text_inject
+                        && transport_challenge.is_none()
+                        && delivery_local::eligible(&session)
+                        && delivery::enabled()));
+            if !defer_busy && let Some(reason) = observation.refusal(&session) {
+                return Err(RallyError::Command(format!(
+                    "Prompt withheld for {}. {reason}",
+                    session.tool
+                )));
+            }
+        }
+    }
+
+    // Record message content in the channel BEFORE live delivery so the
+    // coordination record is durable even if the backend session is gone.
+    // Only --text injects need this; --handoff injects already have a handoff
+    // fact in the channel from the originating `rally say handoff`.
+    let content_fact = if is_text_inject {
+        let fact = if let Some(ref r) = room {
+            inject_content_fact(r, &sender_tool, &session.tool, &message, &text)?
+        } else {
+            inject_content_fact_dry_run(&sender_tool, &session.tool, &message, &text)
+        };
+        Some(fact)
+    } else {
+        None
+    };
+
     let cursor_handoff = !is_text_inject
         && session.agent == "cursor"
         && backend_parsed == Backend::Tmux
@@ -12790,7 +13311,7 @@ fn command_inject_ledger(
     // Reuse an existing exact receiver response without writing another
     // directive or touching the terminal.
     let prior_ack = match (room.as_ref(), handoff.as_deref()) {
-        (Some(room), Some(id)) => prior_receiver_ack(&room.reply_facts(id)?, id, &agent_id),
+        (Some(room), Some(id)) => inject_prior_ack(room, id, &agent_id)?,
         _ => None,
     };
     let already_received = prior_ack.is_some();
@@ -13846,7 +14367,7 @@ fn command_session_action(args: SessionActionArgs) -> Result<Output> {
                         ));
                     } else {
                         stop_disposition = Some(format!(
-                            "worktree={} branch={} removed=false reason=target_unverified; backend was not stopped",
+                            "worktree={} branch={} removed=false reason=target_unverified; backend was not stopped; its claims are retained unless it is confirmed gone",
                             path.display(),
                             branch
                         ));
@@ -13854,11 +14375,13 @@ fn command_session_action(args: SessionActionArgs) -> Result<Output> {
                 }
                 // Explicit operator stop keeps the historical compatibility
                 // fallback for sessionless same-tool claims. Session-stamped
-                // sibling claims still retain their own ownership.
-                if let Ok(room) = RoomStore::open() {
+                // sibling claims still retain their own ownership. A worker
+                // that may still be running keeps its claims.
+                let gone = death_confirmed || backend_runner.confirmed_gone(&session);
+                if gone && let Ok(room) = RoomStore::open() {
                     release_managed_session_claims(&room, &session, "stop-release", true)?;
                 }
-                remove_session_record(&session.session_id)?;
+                remove_session_record(&session.session_id, gone)?;
 
                 // Session-end self-kill (contain at source): if THIS process is
                 // itself running inside a `rally-*` tmux session that is NOT the
@@ -13872,7 +14395,7 @@ fn command_session_action(args: SessionActionArgs) -> Result<Output> {
                     let _ = backends::kill_tmux_session(&tmux_bin_for_self_kill, &own);
                 }
             }
-            (commands, stop_disposition.or_else(|| stop_without_target.then(|| "Registration closed; target identity could not be verified, so the backend was not stopped and any worktree/task files were retained.".to_string())))
+            (commands, stop_disposition.or_else(|| stop_without_target.then(|| "Registration closed; target identity could not be verified, so the backend was not stopped. Any worktree/task files are retained, and so are its claims unless the backend is confirmed gone.".to_string())))
         }
     };
     let output_text = output.clone();
@@ -14176,7 +14699,10 @@ fn probe_session_liveness(
     out
 }
 
-fn remove_session_record(session_id: &str) -> Result<()> {
+/// Marks a stopped record whose worker may still run under its session id.
+const STOP_UNCONFIRMED: &str = "backend:stop_unconfirmed";
+
+fn remove_session_record(session_id: &str, gone: bool) -> Result<()> {
     let room = RoomStore::open()?;
     let Some((fact, session)) = active_session_facts(&room)?
         .into_iter()
@@ -14184,8 +14710,11 @@ fn remove_session_record(session_id: &str) -> Result<()> {
     else {
         return Ok(());
     };
-    room.append_fact(&session_fact(&session, "stopped", Some(fact.event_id)))?
-        .into_fact_reporting();
+    let mut stopped = session_fact(&session, "stopped", Some(fact.event_id));
+    if !gone {
+        stopped.evidence.push(STOP_UNCONFIRMED.to_string());
+    }
+    room.append_fact(&stopped)?.into_fact_reporting();
     Ok(())
 }
 
@@ -14225,6 +14754,11 @@ fn release_managed_session_claims(
             allow_legacy_tool_fallback,
         )
     }) {
+        let mut evidence = Vec::new();
+        resource_scope::record_release_scope(
+            &mut evidence,
+            resource_scope::without_lineage(&claim.scope),
+        );
         let release = Fact {
             from_session_id: Some(release_session_id.clone()),
             schema: FACT_SCHEMA.to_string(),
@@ -14244,10 +14778,12 @@ fn release_managed_session_claims(
                 "self-release on managed session completion: {}",
                 claim.event_id
             ),
-            scope: claim.scope.clone(),
+            // The ref alone closes this claim. A scope would also sweep a live
+            // peer that shares a read resource, or this session's next claim.
+            scope: Vec::new(),
             created_at: now_string(),
             summary: None,
-            evidence: Vec::new(),
+            evidence,
             target: None,
             ref_id: Some(claim.event_id.clone()),
             status: None,
@@ -14295,9 +14831,32 @@ fn active_session_facts(room: &RoomStore) -> Result<Vec<(Fact, ManagedSession)>>
     Ok(active_session_facts_from_facts(room.facts()?))
 }
 
-fn active_session_records_from_facts(facts: Vec<Fact>) -> Vec<ManagedSession> {
-    active_session_facts_from_facts(facts)
-        .into_iter()
+/// Sessions whose identity a new one must not take: the active ones, and closed
+/// ones that still hold claims or whose worker may still run. Stopping the new
+/// session would release that worker's claims.
+fn unavailable_session_records(facts: Vec<Fact>, claims: &[Fact]) -> Vec<ManagedSession> {
+    let mut facts = facts;
+    facts.sort_by_key(|fact| fact.seq);
+    let mut latest = BTreeMap::new();
+    for fact in facts.into_iter().filter(|fact| fact.kind == "session") {
+        if let Some(session) = fact.session.clone() {
+            latest.insert(session.session_id.clone(), (fact, session));
+        }
+    }
+    latest
+        .into_values()
+        .filter(|(fact, session)| {
+            fact.status.as_deref() != Some("stopped")
+                || fact.evidence.iter().any(|entry| entry == STOP_UNCONFIRMED)
+                || claims.iter().any(|claim| {
+                    managed_claim_matches_session(
+                        claim.tool.as_deref(),
+                        claim.from_session_id.as_deref(),
+                        session,
+                        true,
+                    )
+                })
+        })
         .map(|(_, session)| session)
         .collect()
 }
@@ -15101,6 +15660,19 @@ fn handoff_instructions(target: &str, handoff: &str) -> String {
     )
 }
 
+fn inject_prior_ack(room: &RoomStore, id: &str, target: &str) -> Result<Option<Value>> {
+    let facts = room.reply_facts(id)?;
+    if facts
+        .iter()
+        .any(|f| f.event_id == id && store::audit_only_handoff(f))
+    {
+        return Err(RallyError::Usage(
+            "handoff_external_intake: audit records cannot be injected".into(),
+        ));
+    }
+    Ok(prior_receiver_ack(&facts, id, target))
+}
+
 fn prior_receiver_ack(facts: &[Fact], handoff: &str, expected_tool: &str) -> Option<Value> {
     let retracted = retraction::retracted_ids(facts);
     let original = facts
@@ -15497,6 +16069,19 @@ pub(crate) fn locate_remedy(event_id: &str) -> String {
 /// this lock at the top of the test body and hold it for the full body.
 #[cfg(test)]
 pub(crate) static PROCESS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Take [`PROCESS_ENV_LOCK`], also after another test panicked while holding it.
+///
+/// Tests that only READ the environment need it too. Anything that writes a
+/// fact derives its session from `RALLY_SESSION_ID` and its neighbours, so two
+/// writes in one test can land in different sessions when another test changes
+/// those variables in between.
+#[cfg(test)]
+pub(crate) fn lock_process_env() -> std::sync::MutexGuard<'static, ()> {
+    PROCESS_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 #[cfg(test)]
 mod tests {
@@ -16223,6 +16808,7 @@ mod tests {
 
     #[test]
     fn retract_drops_target_from_room_projections_but_keeps_the_retraction() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("retract-resolves-room");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -16259,6 +16845,7 @@ mod tests {
 
     #[test]
     fn only_sender_or_addressee_can_retract_an_open_obligation() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("retract-obligation-authority");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -16305,6 +16892,7 @@ mod tests {
 
     #[test]
     fn second_retraction_of_same_fact_is_a_reported_noop() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("retract-noop-second");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -16337,6 +16925,7 @@ mod tests {
 
     #[test]
     fn retracting_a_retraction_is_refused() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("retract-of-retraction");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -16735,6 +17324,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn multi_inbox_budget_respects_explicit_limits() {
+        assert_eq!(
+            resolve_watchdog_timeout(&argv(&[
+                "inbox",
+                "--tool",
+                "one",
+                "--tool=two",
+                "--timeout-ms=500"
+            ])),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            resolve_watchdog_timeout(&argv(&[
+                "inbox",
+                "--tool",
+                "one",
+                "--tool=two",
+                "--timeout-ms",
+                "700"
+            ])),
+            Duration::from_millis(700)
+        );
+        if std::env::var_os("RALLY_HOOK_TIMEOUT_MS").is_none() {
+            assert_eq!(
+                resolve_watchdog_timeout(&argv(&["inbox", "--tool", "one"])),
+                Duration::from_millis(DEFAULT_WATCHDOG_TIMEOUT_MS)
+            );
+            assert!(
+                resolve_watchdog_timeout(&argv(&["inbox", "--tool", "one", "--tool=two"]))
+                    > Duration::from_millis(DEFAULT_WATCHDOG_TIMEOUT_MS)
+            );
+        }
+    }
+
     // ---- inject watchdog budget (Chunk 2 root-cause fix) -----------------
 
     #[test]
@@ -17025,6 +17649,7 @@ mod tests {
     /// `enter` registers the tool in squads and asserts it as lead (first tool).
     #[test]
     fn ensure_presence_auto_enters_tool_and_sets_lead() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("ensure-presence-auto-enter");
         // Simulate a git repo so RoomStore::open() resolves correctly.
         std::fs::create_dir_all(root.join(".git")).unwrap();
@@ -17074,6 +17699,7 @@ mod tests {
 
     #[test]
     fn heartbeat_skips_auto_claims_whose_files_were_not_written_in_the_lease() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("auto-claim-renewal-needs-writes");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         for (name, offset) in [
@@ -17218,6 +17844,7 @@ mod tests {
     /// reads or from the whole ledger, the input they used before.
     #[test]
     fn narrow_reads_match_the_whole_ledger_oracle() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("narrow-read-oracle");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -17374,6 +18001,7 @@ mod tests {
 
     #[test]
     fn empty_scope_renew_heartbeat_extends_effective_lease_and_full_reap_preserves() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("heartbeat-renews-claims");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -17440,6 +18068,7 @@ mod tests {
 
     #[test]
     fn heartbeat_renews_every_owned_claim_durably() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("heartbeat-renews-claims");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -17485,6 +18114,7 @@ mod tests {
 
     #[test]
     fn heartbeat_does_not_renew_same_tool_sibling_claim() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("heartbeat-session-owner");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -17569,6 +18199,7 @@ mod tests {
     /// duplicate presence fact (idempotent per engagement).
     #[test]
     fn ensure_presence_is_idempotent_no_duplicate_facts() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("ensure-presence-idempotent");
         std::fs::create_dir_all(root.join(".git")).unwrap();
 
@@ -17591,6 +18222,7 @@ mod tests {
 
     #[test]
     fn ensure_presence_registers_same_tool_sibling_session() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("ensure-presence-sibling");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -17614,6 +18246,7 @@ mod tests {
     /// with the first tool.
     #[test]
     fn frontier_tier_gates_lead_assignment() {
+        let _env = crate::lock_process_env();
         // L-1 (docs/SPEC-lead-agent.md): lead auto-assign is frontier-only.
         // A declared `fast` agent entering an empty room does NOT take the seat;
         // a later `frontier` agent does. Undeclared tier stays lead-eligible.
@@ -17815,6 +18448,7 @@ mod tests {
 
     #[test]
     fn coordination_gate_predicate() {
+        let _env = crate::lock_process_env();
         // C3: presence + ack + claim-covers-every-changed-file.
         let (root, _guard) = unique_root("coord-merge");
         std::fs::create_dir_all(root.join(".git")).unwrap();
@@ -17985,6 +18619,7 @@ mod tests {
 
     #[test]
     fn ack_flips_squad_acknowledged() {
+        let _env = crate::lock_process_env();
         // Coordination-mandate C1: a coordination:ack fact flips the squad to acknowledged.
         let (root, _guard) = unique_root("coord-ack");
         std::fs::create_dir_all(root.join(".git")).unwrap();
@@ -18030,6 +18665,7 @@ mod tests {
 
     #[test]
     fn relinquish_reopens_lead_seat() {
+        let _env = crate::lock_process_env();
         // L-2b: a role:lead:relinquished decision reopens the seat (lead = None);
         // a later assign re-fills it. Projection: latest lead-family fact wins.
         let (root, _guard) = unique_root("lead-relinquish");
@@ -18068,6 +18704,7 @@ mod tests {
 
     #[test]
     fn undeclared_tier_stays_lead_eligible_for_backcompat() {
+        let _env = crate::lock_process_env();
         // Back-compat: lazy-auto-enter callers pass no tier; first-enter still leads.
         let (root, _guard) = unique_root("lead-undeclared-compat");
         std::fs::create_dir_all(root.join(".git")).unwrap();
@@ -18082,6 +18719,7 @@ mod tests {
 
     #[test]
     fn ensure_presence_second_tool_does_not_steal_lead() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("ensure-presence-second-tool");
         std::fs::create_dir_all(root.join(".git")).unwrap();
 
@@ -18205,17 +18843,25 @@ mod tests {
         };
         let spec = AgentSpec::from_name("codex").unwrap();
         let command = managed_agent_command(&spec, &session).unwrap();
+        // A child must not inherit the session ids of the agent launching it.
+        let cleared: Vec<&str> = command[1..19].iter().map(String::as_str).collect();
+        for (pair, key) in cleared
+            .chunks(2)
+            .zip(caller_identity::INHERITED_SESSION_VARS)
+        {
+            assert_eq!(pair, ["-u", key]);
+        }
+        assert_eq!(command[0], "env");
         assert_eq!(
-            &command[..5],
+            &command[19..23],
             &[
-                "env",
                 "RALLY_SESSION_ID=lease-1",
                 "RALLY_AGENT_ID=lease-1",
                 "RALLY_TOOL_ID=codex:graph-worker",
                 "RALLY_MANAGED_SESSION_MODE=task",
             ]
         );
-        assert_eq!(&command[6..], &["task-worker", "--session-id", "lease-1"]);
+        assert_eq!(&command[24..], &["task-worker", "--session-id", "lease-1"]);
         assert!(!command.iter().any(|arg| arg == "inspect"));
     }
 
@@ -18235,7 +18881,7 @@ mod tests {
             .unwrap();
         let command = managed_agent_command(&spec, &session).unwrap();
         assert_eq!(
-            &command[5..],
+            &command[23..],
             &[
                 "codex",
                 "-c",
@@ -18709,6 +19355,7 @@ mod tests {
     /// alongside real agents.
     #[test]
     fn squads_excludes_reserved_system_author_rally() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("squads-excludes-rally");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -18897,6 +19544,7 @@ mod tests {
     /// `squad-id-active` warning.
     #[test]
     fn b11_second_enter_active_tool_emits_warning() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("b11-second-enter");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -18927,6 +19575,7 @@ mod tests {
     /// even when `tool-a` is already active.
     #[test]
     fn b11_distinct_tool_id_no_warning() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("b11-distinct-tool");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -18950,6 +19599,7 @@ mod tests {
     /// The first enter produces no risk fact.
     #[test]
     fn b11d_second_enter_writes_durable_risk_fact() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("b11d-durable-risk");
         std::fs::create_dir_all(root.join(".git")).unwrap();
 
@@ -19457,6 +20107,7 @@ mod tests {
     /// enters IS still detected as new (the cursor window is not overcorrected).
     #[test]
     fn enter_second_call_does_not_report_own_presence_as_new_peer_content() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("enter-cursor-own-presence");
         std::fs::create_dir_all(root.join(".git")).unwrap();
 
@@ -21269,6 +21920,7 @@ mod tests {
     /// Charter: no execution occurs (no Command/spawn/schedule called).
     #[test]
     fn b4a_wake_due_projects_past_standby_with_suggested_command() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("b4a-wake-due");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -21325,6 +21977,7 @@ mod tests {
     /// B4b: not-yet-due standby does not surface in wake-due.
     #[test]
     fn b4b_wake_due_future_standby_not_surfaced() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("b4b-not-yet-due");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -21502,6 +22155,7 @@ mod tests {
 
     #[test]
     fn path_only_release_closes_matching_claim_and_flips_projection() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("path-only-release-happy");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -21562,6 +22216,7 @@ mod tests {
 
     #[test]
     fn path_only_release_errors_loud_when_no_claim_matches() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("path-only-release-loud");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -21651,6 +22306,7 @@ mod tests {
     /// takeover provenance (subject annotation + evidence tag).
     #[test]
     fn stale_owner_claim_is_reclaimable_by_authorized_takeover() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("stale-claim-takeover");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -21721,6 +22377,7 @@ mod tests {
     /// general "anyone can release anyone's live claim" hole.
     #[test]
     fn live_owner_claim_is_not_reclaimable_by_takeover() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("live-claim-no-takeover");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -21858,6 +22515,7 @@ mod tests {
     /// so the WARN points at a command that actually works.
     #[test]
     fn takeover_release_matches_stale_directory_claim_by_contained_path() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("takeover-dir-claim");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -21900,6 +22558,7 @@ mod tests {
 
     #[test]
     fn path_only_release_handles_multi_claim_match_atomically() {
+        let _env = crate::lock_process_env();
         let (root, _guard) = unique_root("path-only-release-multi");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let room = store::RoomStore::open_at(root.clone()).unwrap();
@@ -22143,6 +22802,7 @@ mod tests {
             wake_after: None,
             ref_standby: None,
             deliver: None,
+            audit_only: false,
             ack_within: None,
             bins: BackendBins::default(),
         }
@@ -23064,6 +23724,9 @@ struct SayPayload {
 /// Envelope for `say`: primary result at `data.say`, shared fields as siblings.
 #[derive(JsonSchema, Serialize)]
 struct SayData {
+    // Sorted before append_outcomes so a truncated host preview still shows delivery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ack_summary: Option<HandoffSummary>,
     say: SayPayload,
     /// Shared contextual payload — the current room summary.
     room: RoomSummary,
@@ -23142,7 +23805,10 @@ struct VersionData {
 /// Payload for `whoami`, nested under `data.whoami`.
 #[derive(JsonSchema, Serialize)]
 struct WhoamiPayload {
+    /// `--tool` when given, otherwise the caller Rally resolved.
     tool: Option<String>,
+    /// What this environment says about who is calling, and why.
+    caller: caller_identity::CallerIdentity,
     repo_root: String,
     /// Stable repo identity from `.rally/manifest.json` when present, else the
     /// repo-root directory name. This is intentionally not the engagement label.
@@ -23658,6 +24324,8 @@ struct NextData {
     /// receiver ack. Omitted when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     overdue_handoffs: Vec<OverdueHandoff>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    delivery_alerts: Vec<sender_alerts::Alert>,
     #[serde(skip_serializing_if = "Option::is_none")]
     overdue_handoffs_total: Option<usize>,
 }
@@ -23920,11 +24588,14 @@ fn add_capability_discovery(command: &str, value: &mut Value) {
         && matches!(command, "whoami" | "next" | "room" | "enter" | "bootstrap")
     {
         value["data"]["capability_discovery"] = json!({
-            "routes": "rally routes --json", "setup": "rally setup --json",
-            "probe": "rally routes --probe <exact-actor> --tool <sender> --json",
+            "projects": "rally projects --json",
+            "global_inbox": "rally inbox --global --tool <exact-actor> --json",
+            "routes": projects::scoped("rally routes --json"), "setup": "rally setup --json",
+            "probe": projects::scoped("rally routes --probe <exact-actor> --tool <sender> --json"),
             "policy": "Use the shared route projection; presence or queued delivery does not establish live prompt receipt. Installation requires explicit user approval."
         });
-        if let Some(guide) = next::lifecycle_guide(command, &value["data"]) {
+        if let Some(mut guide) = next::lifecycle_guide(command, &value["data"]) {
+            projects::scope_guide(&mut guide);
             value["data"]["capability_discovery"]["lifecycle"] = guide;
         }
     }
@@ -25051,14 +25722,17 @@ fn help_text() -> String {
         "  rally rotate [--days <n>] [--dry-run] [--json]",
         "  rally enter --tool <tool> [--engagement <label>] [--path <path>] [--role <role>] [--json]",
         "  rally say <kind> --tool <tool> --subject <subject> [--path <path>] [--json]",
+        "  rally say handoff --target <tool> ... [--audit-only]  # outside document references belong in --evidence. Audit-only skips the inbox and wake.",
         "  rally retract <fact-id> --tool <tool> --reason <why> [--superseded-by <fact-id>] [--json]",
         "    append-only withdrawal: room/next/recent stop surfacing the fact; the retraction itself stays visible and auditable",
         "  rally room [--tool <tool>] [--role <role>] [--path <path>] [--since <seq>] [--json]",
         "  rally next --tool <tool> [--path <path>] [--role <role>] [--limit <n>] [--json]",
-        "  rally inbox --tool <tool> [--limit <n>] [--json]",
+        "  rally projects [--register NAME | --forget NAME] [--json]",
+        "  rally --project NAME <say|inbox|replies|next|routes|watch|inject|whoami|locate|enter|ack> ...",
+        "  rally inbox --tool <tool> [--global [--expect-project NAME]...] [--limit <n>] [--json]",
         "    open obligations addressed to <tool>; read-only, and cleared only by an ack <tool> itself authors",
         "    follow each item's ack_command; accepting a handoff keeps its work open. Age, cursor, decay, and reaper expiry never remove one.",
-        "  rally locate <event-id> [--json]",
+        "  rally locate <event-id|unique-prefix> [--json]  # a miss is ok:true with data.locate.found=false; ambiguous=true lists candidates",
         "  rally replies --ref <event-id> [--ref <event-id> ...] [--progress-within 10m] [--json]  # one current-room read; missing ids may belong to another room",
         "  rally recent [--all] [--limit <n>] [--json]",
         "  rally migrate-legacy [--json]  # one-shot replay of legacy ~/.agent-rally-point/apps/<slug>/changes.jsonl into this repo ledger",
@@ -25257,6 +25931,60 @@ struct HandoffDelivery {
     /// The durable wake fact recording the queued pane wake, when written.
     #[serde(skip_serializing_if = "Option::is_none")]
     wake_event_id: Option<String>,
+}
+
+#[derive(JsonSchema, Serialize)]
+struct HandoffSummary {
+    event_id: String,
+    committed: bool,
+    inbox_eligible: bool,
+    delivery: String,
+    reply: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply_event_id: Option<String>,
+}
+
+fn handoff_summary(
+    room: &RoomStore,
+    fact: &Fact,
+    committed: bool,
+    delivery: &HandoffDelivery,
+) -> HandoffSummary {
+    let eligible = store::fact_is_addressed_obligation(fact);
+    let mut summary = HandoffSummary {
+        event_id: fact.event_id.clone(),
+        committed,
+        inbox_eligible: eligible,
+        delivery: delivery.status.clone(),
+        reply: if eligible {
+            "unconfirmed"
+        } else {
+            "not_applicable"
+        }
+        .into(),
+        reply_event_id: None,
+    };
+    // A quick reply can already have cleared the inbox. Only the recipient's
+    // linked response counts. A read failure after commit must never trigger a retry.
+    if eligible
+        && let Ok(facts) = room.reply_facts(&fact.event_id)
+        && let Some(row) =
+            discovery::project_batch_replies(std::slice::from_ref(&fact.event_id), &facts, None)
+                .pop()
+        && let (Some(reply), Some(response)) = (row.reply, row.reply_fact)
+        && reply.receiver_answered == Some(true)
+        && reply.by == fact.target
+    {
+        summary.reply = match response.kind {
+            FactKind::Receipt => "acked".into(),
+            _ if reply.state == "done" => row
+                .completion_status
+                .unwrap_or_else(|| "resolved_unverified".into()),
+            _ => reply.state,
+        };
+        summary.reply_event_id = reply.reply_event_id;
+    }
+    summary
 }
 
 struct HandoffDeliveryRoute<'a> {

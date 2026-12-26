@@ -39,6 +39,21 @@
             "event_id": {
               "type": "string"
             },
+            "found": {
+              "type": "boolean",
+              "description": "located holds the matching event. Absent from older binaries."
+            },
+            "ambiguous": {
+              "type": "boolean",
+              "description": "The match is not confirmed as the only one: several different events match, or a room could not be searched (see warnings). located is then set only for a full id that matched one event."
+            },
+            "candidates": {
+              "type": "array",
+              "description": "When ambiguous, up to 10 full ids that match.",
+              "items": {
+                "type": "string"
+              }
+            },
             "located": {
               "type": [
                 "object",

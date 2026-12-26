@@ -20,6 +20,48 @@ rally capture <session> --lines 30          # snapshot what it's doing
 rally attach <session>                      # watch live  ·  rally stop <session> to halt
 ```
 
+## Keep an assignment in its project
+
+Register a trusted, initialized Git room once from the repository or a linked worktree. Give it a distinct name even if several checkouts end in `repo/`.
+
+```sh
+rally projects --register planner
+rally projects --json
+```
+
+From any folder on that machine, put the project **before** the command. This pins both the request and the reply to the project you chose, even if the recipient is active in another room. Without a project selection, the existing room and pane routing rules still apply.
+
+```sh
+rally --project planner say handoff --tool "$SENDER" --target "$RECIPIENT" --subject "Check planner ink" --deliver record --json
+rally inbox --global --tool "$RECIPIENT" --json
+rally --project planner inbox --tool "$RECIPIENT" --json
+rally --project planner replies --ref "$ID" --json
+```
+
+Use the returned event ID as `ID`. The example records a handoff for the agent to pick up. Omit `--deliver record` to attempt an authorized live wake in the selected room. A recipient working elsewhere can see a reference in the global inbox. Verify the project, sender, scope and current revision before accepting. Change to the intended worktree before editing. A room selection grants no edit rights and does not change the parent shell's directory.
+
+`rally projects` lists registered rooms, agent freshness and managed session records. Check current reachability with `rally --project planner routes --json`. A recorded session may already have ended. The directory is local to one OS account on one machine. For an SSH-connected Mac, run the command on the Mac owning the room, for example `ssh mac-studio '~/.local/bin/rally inbox --global --tool codex:review --json'`. Both hosts need a compatible binary. The separate paired delivery service below imports messages into peer rooms. Project-pinned sends skip that relay.
+
+The directory at `~/.agent-rally-point/rooms/v1/projects.json` stores names, canonical roots and IDs only. Each room keeps its ID in `.rally/project-id`. Never copy that file into an independent clone. If a room moves, verify it, run `rally projects --forget planner`, then register the moved checkout again. Forgetting removes the pointer alone. A missing or replaced room makes a global lookup incomplete and returns exit code 1. Unknown project names fail before sending. `RALLY_NO_GLOBAL_INDEX=1` disables the directory. The older opt-in discovery index does not enroll rooms for messaging.
+
+The global inbox reads the current addressed page from each registered room. `--limit` applies per room. Use a room's `next_before` with its project-scoped inbox for older entries. `unanswered_count` counts outstanding replies. `accepted_open` counts acknowledged or accepted work still awaiting resolution. Only the selected room supplies full message content.
+
+Pass `--expect-project NAME` once per expected room with `inbox --global`. A missing expected room returns exit code 1. An empty registry, an unregistered current room or a partial page can return exit code 0. JSON callers must check both `data.complete` and `data.coverage` before declaring the inbox clear. It is false with an empty registry, an unregistered current room, missing or unavailable projects, a partial page or a supplied cursor. Review `data.coverage` and follow each project’s `next_command` in its owning room. Global coverage is limited to local registered rooms. Supply expected names explicitly to detect omissions outside the current room.
+
+For IDs in `addressed_page.compacted_ids`, fetch the original with `rally replies --ref ID --json` in the same room. Verify the repository root, event ID and open status before evaluating evidence or routing. Recheck every routing label and the current owner. A missing label never authorizes forwarding.
+
+A bare target matches only that literal actor. If Rally reports `handoff:bare_target`, check the exact recipient before any retry. To revise an assignment, post a corrected request to the same recipient, then have the sender use `rally retract OLD --tool SENDER --reason "new revision" --superseded-by NEW`. Only a newer, open assignment from that sender to that recipient qualifies. Reconcile any effects already in progress before acting on a replacement.
+
+## Detect a blocked handoff
+
+For a persistent worker, read `data.run.readiness`. A visible prompt is a preliminary check. `blocked` requires attention to the reported dialog. `unverified` means Rally could not confirm a prompt. Inspect the pane before proceeding. Never type a handoff into a trust or update dialog. The operator decides whether to trust a checkout.
+
+New named assignments get five minutes to acknowledge by default. Use `--ack-within 90s` or another duration to override it. New deadlines do not apply to audit records, broadcasts, open-queue work, replies or old events. Run `rally next --tool "$SENDER" --json` in the owner room, or keep `rally watch --inbox --tool "$SENDER" --json` running for continuous checks. The inbox watcher checks at least every five seconds while idle. Both expose `delivery_alerts`. The global inbox also reports these alerts by project. Local `inbox` returns `data.delivery_alerts` when there are warnings, or `data.delivery_alerts_by_tool` when reading several actors.
+
+When you repeat `--tool`, direct reads and daemon batches check sender alerts before applying `--before` and `--limit`. A sender can see an overdue alert for a self-addressed handoff on another page. Older daemons and batches that exceed the wire limits fall back to separate reads per actor. Those reads can omit alerts for self-addressed handoffs outside the page. Check a specific handoff with `rally replies --ref "$ID" --json` before treating it as closed.
+
+A stopped or unreachable managed worker can trigger an alert before the deadline, including after acceptance. Check the original ID and outstanding effects before any reassignment. Alerts never replay or transfer work. Check for a linked response with `rally replies --ref "$ID" --json`. Withdraw an obsolete assignment before issuing a replacement.
+
 ## Automatic delivery on macOS
 
 Enroll each trusted checkout once as the signed-in user. The LaunchAgent starts
@@ -325,7 +367,15 @@ rally watch --on-activity '<adapter command>' --ack-file .rally/watch-acks.jsonl
 - `--ack-file` records each local invocation. `exited_ok` means exit zero.
   Treat `uncertain` as a possible external effect. The watcher never retries
   that invocation automatically. Require the receiver's reply for acceptance.
-  Keep the file outside `.rally/log/`. Pending notifications are in memory.
+  Keep the file outside `.rally/log/`. Continuous callbacks keep a checkpoint
+  in `.rally/watch-delivery-*.json` per actor and command. First launch starts
+  at the log head. Restarting the same callback recovers unattempted changes,
+  including any throttled range. An interrupted attempt emits an uncertain
+  outcome instead of repeating the invocation. Only one watcher may run each
+  actor and command pair. A changed command starts a new checkpoint.
+  If the acknowledgement file becomes unwritable, the watcher stops and
+  keeps the attempted range. Restore the file and restart the same callback
+  to record the uncertain outcome. Deduplicate receipts by iteration range.
   On startup or after a gap, reconcile `rally inbox --tool <id> --json`,
   page with `--before` and deduplicate by original event ID before acting.
 - Regular installations can build `cargo build -p rally-cli --no-default-features`
@@ -370,7 +420,7 @@ rally replies --ref "$ID" --progress-within 10m --json
 
 For a completed review, the receiver can post a linked artifact with real evidence. A receipt alone can close the ledger item, so reserve receipts for acknowledgments that end the obligation. Use typed acceptance to keep unfinished work visible.
 
-Read `data.replies.rows[].assignment` for a named handoff. The original event and counted reply history remain authoritative. The sender sets the ACK deadline once. The observer chooses the progress window per query (1 second through 7 days). Omitting that option disables progress alarms. Timestamps come from ledger facts. They cannot establish when the model first generated output.
+Read `data.replies.rows[].assignment` for a named handoff. The original event and counted reply history remain authoritative. The sender sets the ACK deadline once. The observer chooses the progress window per query (1 second through 7 days). Omitting that option disables progress alarms for that replies query. Sender monitors independently flag ten minutes of silence after acknowledgement or acceptance. Timestamps come from ledger facts. They cannot establish when the model first generated output.
 
 | Diagnosis | Recovery |
 |---|---|
@@ -383,6 +433,20 @@ Read `data.replies.rows[].assignment` for a named handoff. The original event an
 | rejected, expired or withdrawn | Stop and review ownership and previous effects before considering another assignment. |
 
 `retry_allowed` is always false. Neither a deadline nor a route change proves a job never started. Keep application idempotency keys and independent execution evidence across replacement sessions.
+
+### Check what reached the recipient
+
+A targeted request that would be excluded from the inbox now fails before Rally records it. The `handoff_external_intake` error names the flag to correct. Keep external work in its owning room. For a document that only provides context, put its path in `--evidence` and leave `--uri` unset.
+
+```sh
+rally say handoff --tool "$SENDER" --target "$RECIPIENT" --subject "Review the plan" --evidence "$PLAN" --deliver local --json
+```
+
+Read `data.ack_summary` first. It precedes the long payload. Its `event_id` identifies the original handoff. `committed` confirms the ledger write. `inbox_eligible` says whether the fact qualifies as an addressed obligation. A fast reply can clear it before anyone checks the inbox. `delivery` describes notification. Even an injected wake leaves `reply` unconfirmed until Rally observes a linked response from the target. A receipt confirms only receipt.
+
+Check `rally replies --ref "$ID" --json` in the destination room, or `rally locate "$ID" --json` across rooms. If a live wake matters, check `rally routes --probe "$RECIPIENT" --tool "$SENDER" --json` before sending. Keep the original ID on timeout. Do not duplicate the request.
+
+To keep an external handoff solely as an audit record, add `--audit-only` to a new targeted handoff. This selects the current room, excludes the item from the recipient inbox, and skips notification and ACK deadlines. Omit `--deliver` or use `--deliver local`. No reply is expected. The legacy explicit marker `--scope external-intake --deliver record` also remains an audit record.
 
 **Choosing a delivery mode.** `--deliver local` explicitly selects the current room. It skips recipient pane discovery and injection. Existing watchers can still observe that ledger. `--deliver record` resolves the recipient room first. A timed-out short route check returns `handoff_route_incomplete` before the handoff is written. Check the route before changing modes. The default injection mode keeps its own routing checks.
 

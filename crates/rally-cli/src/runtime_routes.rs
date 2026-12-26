@@ -123,7 +123,7 @@ fn connection(view: &SessionView, bins: BackendBins) -> std::result::Result<(), 
     let mut runner = BackendRunner::new(backend, bins);
     runner.pin_ptyd_socket(view.session.daemon_socket.as_deref());
     // Tmux live_target checks bound process, mode, input and synchronization.
-    runner
+    let target = runner
         .live_target(&view.session)
         .map_err(|e| e.to_string())?;
     if backend == Backend::Tmux && view.session.tmux_binding.is_none() {
@@ -137,6 +137,11 @@ fn connection(view: &SessionView, bins: BackendBins) -> std::result::Result<(), 
             .is_some_and(crate::daemon_client::socket_is_live)
     {
         return Err("Bound ptyd endpoint is unavailable".into());
+    }
+    if let Some(reason) =
+        crate::readiness::inspect(&runner, &view.session, &target).refusal(&view.session)
+    {
+        return Err(reason.to_string());
     }
     Ok(())
 }
@@ -237,7 +242,7 @@ fn route(
         }
         Ok(()) => "Current endpoint returned the exact connection probe".into(),
     };
-    json!({"actor":view.session.tool,"role":role,"session_id":view.session.session_id,"endpoint_generation":endpoint(view),"host":view.session.agent,"transport":view.inject_via,"lead_epoch":lead_epoch,"state":state,"reason":reason,"capabilities":{"ledger_queue":true,"transport_connected":transport.is_ok(),"live_prompt":ready,"receiver_ack":ready,"build_return_verified":false},"receipt":receipt.map(|(request,response,p)|json!({"request":request.event_id,"response":response.event_id,"expires_at":p.expires_at})),"next_action":if ready {json!({"command":"rally inject","target":view.session.tool,"require_ack":true,"handoff_required":true})} else {json!({"command":"rally routes","probe":view.session.tool,"sender_required":true})}})
+    json!({"actor":view.session.tool,"role":role,"session_id":view.session.session_id,"endpoint_generation":endpoint(view),"host":view.session.agent,"transport":view.inject_via,"lead_epoch":lead_epoch,"state":state,"reason":reason,"capabilities":{"ledger_queue":true,"transport_connected":transport.is_ok(),"live_prompt":ready,"receiver_ack":ready,"build_return_verified":false},"receipt":receipt.map(|(request,response,p)|json!({"request":request.event_id,"response":response.event_id,"expires_at":p.expires_at})),"next_action":if ready {json!({"command":crate::projects::scoped("rally inject"),"target":view.session.tool,"require_ack":true,"handoff_required":true})} else {json!({"command":crate::projects::scoped("rally routes"),"probe":view.session.tool,"sender_required":true})}})
 }
 
 /// Reuse the real parsers/handlers without recursively resetting append evidence.

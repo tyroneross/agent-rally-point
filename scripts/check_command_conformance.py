@@ -48,8 +48,9 @@ SCANNED_SURFACES = ("skills", "docs", "hooks", "config/host-integrations.json")
 SCANNED_SUFFIXES = {".md", ".sh", ".json"}
 
 # Accepted despite not being rows in cli::COMMANDS: `rally help` and the flag
-# aliases are handled before dispatch (lib.rs run() + cli::FLAG_ALIASES).
-EXTRA_ACCEPTED = {"help", "--help", "-h", "--version", "-V"}
+# aliases are handled before dispatch (lib.rs run() + cli::FLAG_ALIASES), and
+# `--project NAME <command>` is consumed in lib.rs main().
+EXTRA_ACCEPTED = {"help", "--help", "-h", "--version", "-V", "--project"}
 
 # `rally <cmd>` must start the context (line, backtick span, or JSON string)
 # or follow a shell operator/quote. A bare space is deliberately NOT a

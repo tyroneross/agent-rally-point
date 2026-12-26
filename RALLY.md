@@ -43,6 +43,10 @@ rally say release --tool <you> --ref <claim-id> --subject "done" --json
 rally room --json
 ```
 
+`<you>` is the id the session-start message gives you and `rally whoami --json`
+returns as `data.whoami.tool`. In a host that exports its session, leave out
+`--tool` on these commands and Rally fills it in.
+
 That is the core loop. `whoami` identifies the active host, room, lead, and
 mission before any action, `enter` shows the room, `ack` confirms the startup
 rules were ingested, `next` gives a concrete action contract, `check` protects
@@ -299,6 +303,12 @@ applied in `data.recent.filter`; each row's fact is at `data.recent.rows[].fact`
 (`event_id`, `kind`, `tool`, `target`, `subject`, `created_at`). Text mode prints
 one line per row: time, kind, author → target, subject, id. Facts older than
 about 8.6 days are archived and hidden unless `--include-archived`.
+
+`locate` accepts a full event id or a unique prefix. A miss still exits 0 with
+`ok: true`, so check `data.locate.found`. When a prefix matches several events,
+`found` is `false`, `ambiguous` is `true` and `candidates` lists up to 10 full ids.
+`ambiguous` is also `true` when a room could not be searched (see `warnings`): it
+may hold another match. A full id then still returns its event; a prefix does not.
 
 `locate` also reports reply status for a handoff, a blocker, or an addressed
 requires-ack artifact, in `data.locate.reply`: `state` (handoff: `pending`,

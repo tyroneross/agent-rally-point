@@ -244,6 +244,7 @@ pub(crate) struct SayArgs {
     /// Handoff delivery mode: `inject` (default) also injects the handoff into
     /// the target's live managed pane; `record` only records it.
     pub(crate) deliver: Option<String>,
+    pub(crate) audit_only: bool,
     /// Handoff ACK deadline (`90s`, `10m`, `2h`). Stored as an `ack-by:<iso>`
     /// evidence marker; the sender's `rally next` escalates once it passes.
     pub(crate) ack_within: Option<String>,
@@ -310,6 +311,8 @@ pub(crate) struct NextArgs {
 /// process, not N.
 #[derive(Clone, Debug)]
 pub(crate) struct InboxArgs {
+    pub(crate) global: bool,
+    pub(crate) expected_projects: Vec<String>,
     pub(crate) before: Option<i64>,
     pub(crate) json: bool,
     /// At least one; order as given (duplicates are collapsed by the command).
@@ -1032,6 +1035,8 @@ pub(crate) const COMMANDS: &[&str] = &[
     "capture",
     "stop",
     "locate",
+    // Project directory; handled in lib.rs before repo discovery
+    "projects",
     "replies",
     "recent",
     "retrospective",
@@ -1685,8 +1690,11 @@ fn say_parser() -> impl Parser<SayArgs> {
         .help("handoff only: `inject` (default) records the handoff AND injects it into the target's live rally-managed pane; falls back to record-only (with a reported reason) when the target is not a live managed session or inject is refused. `record` resolves the recipient room without injection. `local` records in this room without a pane lookup or injection.")
         .argument::<String>("MODE")
         .optional();
+    let audit_only = long("audit-only")
+        .help("Record a targeted external handoff for local audit only. No inbox item, wake or ACK deadline.")
+        .switch();
     let ack_within = long("ack-within")
-        .help("handoff only: ACK deadline such as 90s, 10m, 2h. After it passes with no receiver ack, the sender's `rally next` records one `risk` fact (no-response) and lists the handoff under overdue_handoffs until the receiver acks.")
+        .help("New named handoffs default to a 5m ACK deadline. Override with 90s, 10m or 2h. After it passes with no receiver ack, the sender's `rally next` records one `risk` fact (no-response) and lists the handoff under overdue_handoffs until the receiver acks.")
         .argument::<String>("DURATION")
         .optional();
     let bins = backend_bins_parser();
@@ -1727,6 +1735,7 @@ fn say_parser() -> impl Parser<SayArgs> {
         wake_after,
         ref_standby,
         deliver,
+        audit_only,
         ack_within,
         bins,
         kind
@@ -1760,6 +1769,7 @@ fn say_parser() -> impl Parser<SayArgs> {
             wake_after,
             ref_standby,
             deliver,
+            audit_only,
             ack_within,
             bins,
             kind,
@@ -1792,6 +1802,7 @@ fn say_parser() -> impl Parser<SayArgs> {
             wake_after,
             ref_standby,
             deliver,
+            audit_only,
             ack_within,
             bins,
         },
@@ -1879,7 +1890,16 @@ fn inbox_parser() -> impl Parser<InboxArgs> {
         .help("read addressed rows with sequence below this page cursor")
         .argument::<i64>("SEQ")
         .optional();
+    let global = long("global")
+        .help("Show references from registered projects")
+        .switch();
+    let expected_projects = long("expect-project")
+        .help("Require a registered project in the global result. Repeat for each expected room")
+        .argument::<String>("NAME")
+        .many();
     construct!(InboxArgs {
+        global,
+        expected_projects,
         json,
         tools,
         limit,

@@ -85,6 +85,20 @@ pub fn rally_command() -> Command {
         "RALLY_HOOK_TIMEOUT_MS",
         TEST_WATCHDOG_TIMEOUT_MS.to_string(),
     );
+    // Rally names the caller from these. An agent running the suite must get
+    // the results CI gets, so a test that wants one sets it itself.
+    for key in [
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_SESSION_ID",
+        "CODEX_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "RALLY_TOOL_ID",
+        "RALLY_AGENT_ID",
+        "RALLY_SESSION_ID",
+    ] {
+        cmd.env_remove(key);
+    }
     cmd
 }
 

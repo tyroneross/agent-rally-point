@@ -11,12 +11,22 @@
     "schema": { "type": "string", "const": "agent-rally.command.inbox.v1" },
     "data": {
       "type": "object",
-      "description": "Single form (one --tool): data.tool + data.inbox, unchanged. Multi form (repeated --tool, at most 128, read from one store open): data.inboxes only, keyed by tool; duplicate tools collapse to one key. More than 128 --tool values is a usage error (exit 2, message prefix inbox-too-many-tools).",
+      "description": "Single form (one --tool): data.tool + data.inbox. Multi form (repeated --tool, at most 128, read from one store open): data.inboxes, keyed by tool; duplicate tools collapse to one key. More than 128 --tool values is a usage error (exit 2, message prefix inbox-too-many-tools).",
       "oneOf": [
         { "required": ["inbox"] },
         { "required": ["inboxes"] }
       ],
       "properties": {
+        "delivery_alerts": {
+          "type": "array",
+          "description": "Sender warnings for a single actor. Reconcile ownership before retrying.",
+          "items": { "$ref": "#/$defs/delivery_alert" }
+        },
+        "delivery_alerts_by_tool": {
+          "type": "object",
+          "description": "Sender warnings grouped by actor for multi-tool reads.",
+          "additionalProperties": { "$ref": "#/properties/data/properties/delivery_alerts" }
+        },
         "inboxes": {
           "type": "object",
           "description": "Multi-tool form only. Each value is exactly the data.inbox the single form returns for that tool.",
@@ -86,6 +96,18 @@
             }
           }
         }
+      }
+    }
+  },
+  "$defs": {
+    "delivery_alert": {
+      "type": "object",
+      "required": ["event_id", "target", "reason", "retry_allowed"],
+      "properties": {
+        "event_id": { "type": "string" },
+        "target": { "type": "string" },
+        "reason": { "type": "string" },
+        "retry_allowed": { "const": false }
       }
     }
   },
