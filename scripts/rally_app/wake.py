@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import runpy
 import select
 import sqlite3
 import subprocess
@@ -117,6 +118,21 @@ def handoff(db, argv):
     print(json.dumps(output) if args.json else f"Queued {ref} for {route}")
 
 
+def read_reply(stream, timeout=35):
+    # A partial line is readable even if the peer never sends its newline.
+    # Keep one bounded deadline for the complete reply.
+    deadline = time.monotonic() + timeout
+    buf = bytearray()
+    while not buf.endswith(b"\n"):
+        left = deadline - time.monotonic()
+        require(left > 0 and select.select([stream], [], [], left)[0], "Engine timeout")
+        chunk = os.read(stream.fileno(), 65536)
+        require(chunk, "Engine disconnected")
+        buf.extend(chunk)
+        require(len(buf) <= 4194304, "Oversized Engine frame")
+    return json.loads(buf)
+
+
 class Agent:
     """One persistent Engine stream. Reconnect with the same scoped binding."""
     def __init__(self, name):
@@ -144,8 +160,7 @@ class Agent:
                                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.child.stdin.write(json.dumps(dict(op=op, **params)).encode() + b"\n")
         self.child.stdin.flush()
-        require(select.select([self.child.stdout], [], [], 35)[0], "Engine timeout")
-        reply = json.loads(self.child.stdout.readline())
+        reply = read_reply(self.child.stdout)
         if reply.get("ok") is False:
             raise Refused("Engine refused " + op)
         require(reply.get("ok") is True, "Invalid Engine reply")
@@ -377,9 +392,16 @@ def loop(role, sender=False):
     db = database()
     agent = Agent(role)
     delay = 1
+    last = time.time()
     # Finish the current operation, then yield to launchd on a release switch.
     while (ROOT.parent / "current").resolve() == ROOT:
         try:
+            if time.time() - last > delay + 10:
+                # A transport that survived sleep can still be half-open.
+                agent.close()
+                agent.renew = 0
+                agent.retry = {}
+                delay = 1
             busy = dispatch(db, agent) if sender else receive(db, agent)
             state = "retrying" if getattr(agent, "retry", {}) else "online"
             delay = 1 if sender or busy else min(4, delay + 1)
@@ -396,7 +418,12 @@ def loop(role, sender=False):
             ON CONFLICT(role) DO UPDATE SET state=excluded.state,updated=excluded.updated
             WHERE state!=excluded.state OR updated < excluded.updated - 15""",
                    (role, state, int(time.time())))
-        time.sleep(delay)
+        last = time.time()
+        # Recheck the release and wall clock promptly after a long suspension.
+        for _ in range(delay):
+            time.sleep(1)
+            if time.time() - last > delay + 10 or (ROOT.parent / "current").resolve() != ROOT:
+                break
     agent.close()
 
 
@@ -433,14 +460,25 @@ def service(action, node):
     require(not PLIST.is_symlink(), "Unexpected login item link")
     if PLIST.exists():
         require(plistlib.loads(PLIST.read_bytes()) == config, "Different login job owns this label")
+    enroll = runpy.run_path(str(ROOT / "session.py"))["enroll"]
+    target = DOMAIN + "/" + LABEL
+    report = subprocess.run(["launchctl", "print", target], capture_output=True, text=True)
+    loaded = report.returncode == 0
+    if loaded:
+        require(PLIST.exists() and f"path = {PLIST}\n" in report.stdout,
+                "Unrelated service owns " + LABEL)
     if action == "start":
         if not PLIST.exists():
             with PLIST.open("xb") as dest:
                 plistlib.dump(config, dest)
-        subprocess.run(["launchctl", "bootstrap", DOMAIN, PLIST], check=True)
+        if not loaded:
+            subprocess.run(["launchctl", "bootstrap", DOMAIN, PLIST], check=True)
+        enroll(PLIST, True)
     else:
-        subprocess.run(["launchctl", "bootout", DOMAIN + "/" + LABEL], check=True)
-        PLIST.unlink()
+        if loaded:
+            subprocess.run(["launchctl", "bootout", target], check=True)
+        enroll(PLIST, False)
+        PLIST.unlink(missing_ok=True)
     print(json.dumps({"service": action, "node": node}))
 
 
@@ -452,6 +490,8 @@ def main(argv):
     if not argv or argv[0] in ("-h", "--help"):
         print("rally wake send --tool ID --target wake:ROUTE --subject TEXT [--json]\n"
               "rally wake routes | status | start | stop\n"
+              "rally wake sessions install | status | uninstall   Manage a coding room\n"
+              "rally wake check | repair   Verify or restore the approved release\n"
               "rally wake engine COMMAND  Inspect the app coordinator\n"
               "Only send text approved for that model. Results return via rally replies.")
         return
@@ -465,8 +505,10 @@ def main(argv):
         handoff(db, argv[3:] if argv[0] == "handoff" else argv[1:])
     elif argv == ["serve"]:
         serve(node)
-    elif argv[0] in ("start", "stop"):
-        service(argv[0], node)
+    elif argv in (["start"], ["stop"]):
+        with (ROOT.parent / "install.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            service(argv[0], node)
     elif argv == ["status"]:
         now = int(time.time())
         health = {row["role"]: dict(row) for row in db.execute("SELECT * FROM health")}
@@ -480,7 +522,14 @@ def main(argv):
         if not running:
             for row in health.values():
                 row.update(state="stopped", stale=True)
-        print(json.dumps(dict(node=node, release=ROOT.name, now=now,
+        guard = {}
+        with contextlib.suppress(OSError, ValueError):
+            guard = json.loads((ROOT.parent / "guard.json").read_bytes())
+        if not isinstance(guard, dict):
+            guard = {}
+        guard["current"] = (guard.get("release") == ROOT.name and guard.get("ok") is True
+                            and now - guard.get("checked", 0) < 100)
+        print(json.dumps(dict(node=node, release=ROOT.name, now=now, guard=guard,
             worker_release=active["release"] if running else None,
             worker_pid=active["pid"] if running else None,
             workers=list(health.values()),

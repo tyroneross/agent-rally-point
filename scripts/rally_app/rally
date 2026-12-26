@@ -13,6 +13,12 @@ case "${1-}" in
     exit 0 ;;
   engine) shift; exec "$root/rally-engine" "$@" ;;
   wake) shift
+    case "${1-}" in
+      sessions) shift; exec /usr/bin/python3 -IB "$root/session.py" "$@" ;;
+      check|repair)
+        case "$1" in check) set -- --check ;; repair) set -- ;; esac
+        exec /usr/bin/python3 -IB "$root/guard.py" "$@" ;;
+    esac
     if [ "${1-}" = engine ]; then
       shift
       export RALLY_ENGINE_HOME="$HOME/.local/share/rally-point/engine"

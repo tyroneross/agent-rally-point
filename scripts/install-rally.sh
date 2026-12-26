@@ -105,7 +105,7 @@ _say_rejection_log() {
 if [ -z "${HOME:-}" ]; then
   fail "HOME is not set. There is nowhere safe to install."
 fi
-if [ -L "$HOME/.local/lib/rally-point/current" ] && [ "$DRY_RUN" != 1 ]; then
+if { [ -L "$HOME/.local/lib/rally-point/current" ] || [ -f "$HOME/.local/lib/rally-point/approved-release" ]; } && [ "$DRY_RUN" != 1 ]; then
   fail "This Mac uses the unified Rally Point app. Update the complete bundle as described in docs/UNIFIED-APP.md."
 fi
 if [ ! -x "$ENGINE" ]; then

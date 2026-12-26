@@ -5,6 +5,49 @@ Both commands resolve through the same release pointer. The worker, transport
 and model routes update with that release. The public CLI archive alone cannot
 provide this installation.
 
+## Wake an existing coding session
+
+Use the persistent session path for an existing interactive agent. Use a
+`wake:` target only for a separate model review. Engine handles the review
+queue. The same Rally Point package provides native session delivery with
+the room ledger, tmux generation checks and authenticated SSH.
+
+1. In each initialized checkout, use `rally sessions --json` to find a live,
+   persistent tmux agent running Claude Code, Codex or Cursor. Use unique
+   tool IDs. For an existing tmux agent use `rally adopt --help` to register
+   it explicitly. Sign in and verify a working agent prompt before leaving.
+2. Enroll each trusted room once. Substitute absolute physical paths. The
+   Studio is passive. The MacBook initiates the connection in both directions.
+
+```sh
+# Studio
+rally wake sessions install --repo "$STUDIO_ROOM" --local studio \
+  --remote mbp --passive --peer-root "$BOOK_ROOM"
+# MacBook
+rally wake sessions install --repo "$BOOK_ROOM" --local mbp \
+  --remote studio --peer mac-studio --peer-root "$STUDIO_ROOM" \
+  --peer-bin "$STUDIO_HOME/.local/lib/rally-point/current/rally"
+```
+
+3. From each checkout, check `rally wake sessions status`. The last
+   advertised local and peer IDs appear under `endpoints.offer` and
+   `endpoints.remote`. A cached route can outlive a connection. Confirm
+   authority in the receiving room before sending.
+4. From the registered sender, use
+   `rally say handoff --tool "$RALLY_TOOL_ID" --target "$PEER_TOOL" --subject "$TASK" --json`.
+   Check the new fact for `delivery:peer=`. Without it, do not assume a
+   peer was queued. Check `rally replies --ref "$ID" --json` for an
+   acknowledgment linked to the imported ID. Acknowledgment confirms
+   receipt. Verify any resulting code or artifact separately.
+
+A queued handoff can wait through sleep or an interrupted SSH connection.
+Both original sessions must still be available. A replacement with the same
+name cannot inherit a pending instruction. Delivery checks the original
+pane, idle input and room permissions. Inspect uncertain writes before retrying.
+Use `rally wake sessions uninstall --repo "$PWD"` to revoke this pairing.
+This leaves the separate review workers running. See
+[managed delivery](HANDOFFS-AND-LAUNCHING-AGENTS.md) for details.
+
 ## Request an unattended review
 
 Use the installed `~/.local/bin/rally` in an initialized Rally Git room. Replace
@@ -61,6 +104,31 @@ Use `rally wake start` to re-enable it.
 - State lives in `~/.local/share/rally-point`. Keep credentials and the
   SQLite journal private. The service log is `errors.log` in that directory.
 
+## Detect and repair drift
+
+The installer registers a per-user launchd check every 30 seconds and at
+login. Checks resume when macOS schedules the job after wake. An independent
+verifier checks the approved release, both command links, the complete
+payload, its recovery copy and the guard. It restores verified files and
+preserves displaced files in `~/.local/lib/rally-point/quarantine`.
+It checks explicitly enrolled service plists and reloads missing jobs.
+Use `rally wake start` on an existing review installation and repeat session
+enrollment once on older paired rooms to record their service choices.
+Intentional stop and uninstall remove their enrollment.
+
+- `rally wake check` checks the release without repairing it.
+- `rally wake repair` runs the verifier now.
+- `rally wake status` includes the latest guard result. Check the worker
+  PID and release separately. The private app directory also contains
+  `guard.json`, `guard-errors.log` and, after service fixes, `service-events.json`.
+
+If a command is suspect, avoid running it. Start the independent job with
+`launchctl kickstart "gui/$(id -u)/ai.rosslabs.rally-point.guard"`.
+If both copies are damaged or the trusted approval record is missing,
+restore a separately verified complete archive. A periodic check cannot
+prevent a same-account overwrite between checks. Keep the login item
+enabled. A disabled or deleted trust anchor needs operator inspection.
+
 ## Install or update both Macs
 
 Build once on a trusted Apple silicon Mac. Use approved, compatible Point and
@@ -92,9 +160,13 @@ test each way. Never replace an individual binary or publish the private archive
 For a paired rollback on each Mac, use the previous verified release.
 
 ```sh
-cd "$HOME/.local/lib/rally-point/previous" &&
-  /usr/bin/python3 -IB install.py --activate "$(basename "$(pwd -P)")"
+/usr/bin/python3 -IB "$HOME/.local/lib/rally-point/current/install.py" --rollback
 ```
+
+Use the current guarded installer for rollback. The pre-guard release has
+no session management commands. Restart enrolled delivery agents manually
+if returning to that release. Keep the guarded installer and approved
+archive outside the release directory.
 
 ## Enroll a new pair once
 

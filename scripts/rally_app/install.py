@@ -7,11 +7,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import tempfile
 
-FILES = ("rally-core", "rally-engine", "rally", "point-rpc", "wake.py", "install.py")
+LEGACY = ("rally-core", "rally-engine", "rally", "point-rpc", "wake.py", "install.py")
+FILES = LEGACY + ("guard.py", "session.py")
 HOME = Path.home()
 BASE = HOME / ".local/lib/rally-point"
 BIN = HOME / ".local/bin"
@@ -22,8 +24,8 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def manifest(root):
-    return {name: digest(root / name) for name in FILES}
+def manifest(root, names=FILES):
+    return {name: digest(root / name) for name in names}
 
 
 def build(dest, core, engine):
@@ -36,14 +38,20 @@ def build(dest, core, engine):
     return digest(dest / "manifest.json")
 
 
-def verify(root, expected):
+def verify(root, expected, allow_legacy=False, probe=True):
     path = root / "manifest.json"
-    if digest(path) != expected or json.loads(path.read_bytes()) != manifest(root):
+    if root.is_symlink() or path.is_symlink() or not path.is_file() or digest(path) != expected:
         raise ValueError("Bundle digest mismatch")
-    for name in FILES:
+    recorded = json.loads(path.read_bytes())
+    names = LEGACY if allow_legacy and set(recorded) == set(LEGACY) else FILES
+    for name in names:
         file = root / name
         if file.is_symlink() or not file.is_file() or not os.access(file, os.X_OK):
             raise ValueError("Invalid bundle member " + name)
+    if recorded != manifest(root, names):
+        raise ValueError("Bundle digest mismatch")
+    if not probe:
+        return
     for name, prefix in (("rally-core", "rally "), ("rally-engine", "rally-engine ")):
         version = subprocess.check_output([root / name, "--version"], text=True).strip()
         if not version.startswith(prefix):
@@ -62,20 +70,43 @@ def switch(link, destination):
         os.replace(tmp, link)
 
 
-def activate(release, old_core, old_engine):
-    verify(HERE, release)
+def activate(release, old_core, old_engine, supervise=False):
+    rollback = release is None
+    if not rollback:
+        verify(HERE, release)
+    else:
+        # Use the new installer even when returning to the pre-guard bundle.
+        active = json.loads((BASE / "approved-release").read_bytes())
+        if digest(HERE / "guard.py") != active["guard"]:
+            raise ValueError("Use the approved installer for rollback")
+        verify(HERE, digest(HERE / "manifest.json"), probe=False)
+    guard = runpy.run_path(str(HERE / "guard.py"))
+    home = HOME if supervise else None
     BASE.mkdir(parents=True, exist_ok=True, mode=0o700)
     BIN.mkdir(parents=True, exist_ok=True)
     if BASE.is_symlink() or BASE.stat().st_uid != os.getuid() or BASE.stat().st_mode & 0o077:
         raise ValueError("Use a private Rally Point directory")
-    with (BASE / "install.lock").open("a") as lock:
+    guard["check_dir"](BIN)
+    fd = os.open(BASE / "install.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         current = BASE / "current"
+        approved = None
+        if os.path.lexists(BASE / "approved-release"):
+            approved = guard["pin"](BASE)
+            # Never infer an approved revision from a redirected live link.
+            if not current.is_symlink() or os.readlink(current) != str(BASE / approved["release"]):
+                raise ValueError("Active release drift. Run the guard before updating.")
+        if rollback:
+            if not approved or not approved["previous"]:
+                raise ValueError("No approved previous release")
+            release = approved["previous"]
+            verify(BASE / release, release, allow_legacy=True)
         previous = current.resolve(strict=True) if current.is_symlink() else None
         if previous:
             if previous.parent != BASE:
                 raise ValueError("Unrecognized previous release")
-            verify(previous, previous.name)
+            verify(previous, previous.name, allow_legacy=True, probe=False)
         paths = {"rally": old_core, "rally-engine": old_engine}
         for name, expected in paths.items():
             link = BIN / name
@@ -93,8 +124,10 @@ def activate(release, old_core, old_engine):
                     shutil.copy2(HERE / name, stage / name)
                 verify(stage, release)
                 stage.rename(dest)
-        verify(dest, release)
+        verify(dest, release, allow_legacy=rollback)
         if previous:
+            prior = previous.name if previous != dest else (approved or {}).get("previous")
+            guard["approve"](BASE, dest, prior, HERE / "guard.py", home)
             if previous != dest:
                 switch(BASE / "previous", previous)
                 switch(current, dest)
@@ -119,6 +152,7 @@ def activate(release, old_core, old_engine):
                 for name in paths:
                     switch(BIN / name, current / name)
                     changed.append(name)
+                guard["approve"](BASE, dest, None, HERE / "guard.py", home)
             except BaseException:
                 for name in changed:
                     (BIN / name).unlink()
@@ -135,6 +169,7 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--build", type=Path)
     group.add_argument("--activate")
+    group.add_argument("--rollback", action="store_true")
     parser.add_argument("--core", type=Path)
     parser.add_argument("--engine", type=Path)
     parser.add_argument("--old-core")
@@ -145,4 +180,4 @@ if __name__ == "__main__":
             parser.error("Supply both --core and --engine")
         print(build(args.build, args.core, args.engine))
     else:
-        print(json.dumps(activate(args.activate, args.old_core, args.old_engine)))
+        print(json.dumps(activate(args.activate, args.old_core, args.old_engine, supervise=True)))
