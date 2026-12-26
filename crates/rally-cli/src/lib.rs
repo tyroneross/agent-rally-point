@@ -15619,6 +15619,14 @@ fn handoff_prompt(session: &ManagedSession, handoff: &str) -> String {
             session.tool
         );
     }
+    // Long, bracketed pastes can leave the end marker in Claude's input
+    // instead of submitting. Keep the task itself in the addressed inbox.
+    if matches!(session.agent.as_str(), "claude" | "claude_code") && session.backend == "tmux" {
+        let tool = &session.tool;
+        return format!(
+            "Handoff {handoff}. Read rally inbox --tool {tool} --json. Acknowledge with --handoff-state acked. Accept only authorized work. On completion run rally say artifact --tool {tool} --ref {handoff} with evidence, then rally say resolve --tool {tool} --ref <artifact event_id>."
+        );
+    }
     // Artifact-first completion: a bare `rally say resolve --ref <handoff>`
     // closes the handoff with free-text evidence only and projects as
     // resolved-unverified (see `store::RESOLVED_UNVERIFIED_STATUS`). The
@@ -16426,6 +16434,24 @@ mod tests {
             managed_claim_matches_session(Some("codex:worker"), None, &session, true),
             "explicit stop may recover a legacy sessionless same-tool claim"
         );
+    }
+
+    #[test]
+    fn claude_tmux_nudge_stays_inline_and_names_the_inbox() {
+        for host in ["claude", "claude_code"] {
+            let mut session = ManagedSession {
+                tool: "claude_code:worker-1".into(),
+                agent: host.into(),
+                backend: "tmux".into(),
+                ..Default::default()
+            };
+            let id = "fact_1234_1234567890abcdef";
+            let text = handoff_prompt(&session, id);
+            assert!(text.contains(id) && text.contains("rally inbox --tool claude_code:worker-1"));
+            assert!(text.len() < 400 && !text.contains('\n'));
+            session.backend = "ptyd".into();
+            assert!(handoff_prompt(&session, id).contains("rally next --tool"));
+        }
     }
 
     /// The injection templates must demand an artifact-backed completion:
