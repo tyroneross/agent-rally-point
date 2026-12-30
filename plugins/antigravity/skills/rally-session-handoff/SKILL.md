@@ -9,6 +9,22 @@ description: Hand ongoing work to a separate fresh agent session, have the origi
 
 Keep the original session available until the successor demonstrates accurate understanding. Use Rally for coordination evidence and the host's supported tools for launch, messaging and retirement. This skill does not install hooks or run a context watcher.
 
+## RossLabs project continuity
+
+Every work transfer includes the full project record. Before handing off, refresh private `continuity.md` beside the session or run handoff. Preserve the original plan and purpose, changes and reasons, creative and technical decisions, constraints, dated evidence, completed and in-flight work, unstarted priorities, unknowns and why, and the next authorized action with checks and stop conditions. Separate validation, commit, push and deployment. Exclude secrets.
+
+Link the exact record and SHA-256 in the short packet or use Bookmark's paired seal. Use the verified parent record plus a scoped update for worker returns. When storage differs, include the authorized content inline or use an accessible private copy. Never publish it automatically. The receiver verifies both records and current ownership before acting. Mark missing or mismatched context incomplete. Never substitute a different session.
+
+## Automatic continuation
+
+For an authorized session handoff, continue without asking for another prompt. Save and seal both files in the exact task checkout. Respect save-only requests, disabled handoffs and existing successors. A snapshot, worker return or review alone never triggers a launch.
+
+Prefer the host's verified in-place fresh session when it can safely clear the right conversation and restore both files. Otherwise create one fresh same-provider session with the verified kickoff, preserving model and working directory. In Codex Desktop use the native new-thread tool when authorized. In a CLI use `bookmark handoff transfer --session SOURCE_ID --provider PROVIDER` (codex, claude, cursor, muse, antigravity or gemini). Use the source session ID, never the newest session. Easy Terminal owns panes where it drives handoffs. Do not type reset commands into an active editor.
+
+Record the new identity. Verify receiver pickup and the first authorized step separately. Never retry uncertain delivery, launch a duplicate, change providers silently or close a predecessor on a launch receipt. A reset replaces the prior context, so use a separate successor if independent predecessor review is required.
+
+The remaining sections describe reviewed transfers. Use them when the original must review the successor, including recall comparisons.
+
 ## Trigger and scope
 
 Run when the user requests a fresh-session handoff or an authorized host trigger reports remaining context at the user's chosen threshold. Record the observed value, source and timestamp. If the host exposes no reliable context usage, say `context remaining: unknown` and use manual invocation. Never infer an exact percentage from transcript length. A trigger starts one handoff, not a repeated launch loop.
@@ -39,7 +55,7 @@ Record a Rally artifact with the packet path, digest, task/revision and original
 
 ## Launch and reconstruct
 
-Launch one separate session in the correct project through the supported host tool. On Codex desktop, use available `list_projects` then `create_thread`; omit model overrides unless authorized. For a managed Rally CLI session, inspect `rally run --help` and `docs/HANDOFFS-AND-LAUNCHING-AGENTS.md`, preview with `--dry-run --json`, and select a supported backend. For ET panes use the verified daemon route; never guess socket/pane IDs or inject into an editor panel. Assign a distinct successor identity and retain its returned host/session ID.
+For the reviewed transfer mode, launch one separate session in the correct project through the supported host tool. On Codex desktop, use available `list_projects` then `create_thread`; omit model overrides unless authorized. For a managed Rally CLI session, inspect `rally run --help` and `docs/HANDOFFS-AND-LAUNCHING-AGENTS.md`, preview with `--dry-run --json`, and select a supported backend. For ET panes use the verified daemon route; never guess socket/pane IDs or inject into an editor panel. Assign a distinct successor identity and retain its returned host/session ID.
 
 For a normal transfer, give the successor the handoff path, digest and this instruction. For a recall comparison, use the staged launch instructions in the comparison reference instead; record initial recall before permitting source lookup.
 

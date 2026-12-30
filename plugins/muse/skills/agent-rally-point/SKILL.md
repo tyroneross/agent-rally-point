@@ -20,6 +20,20 @@ preview. Test the combined behavior even when ranges do not overlap.
 
 After joining, share the intended change, dependencies and base with affected peers. If plans overlap, agree on a split or sequence before editing. Continue independent work within scope. Report verified results against the original assignment and tell the integration owner what still needs testing.
 
+## RossLabs project continuity
+
+Every work transfer includes the full project record. Before handing off, refresh private `continuity.md` beside the session or run handoff. Preserve the original plan and purpose, changes and reasons, creative and technical decisions, constraints, dated evidence, completed and in-flight work, unstarted priorities, unknowns and why, and the next authorized action with checks and stop conditions. Separate validation, commit, push and deployment. Exclude secrets.
+
+Link the exact record and SHA-256 in the short packet or use Bookmark's paired seal. Use the verified parent record plus a scoped update for worker returns. When storage differs, include the authorized content inline or use an accessible private copy. Never publish it automatically. The receiver verifies both records and current ownership before acting. Mark missing or mismatched context incomplete. Never substitute a different session.
+
+## Automatic continuation
+
+For an authorized session handoff, continue without asking for another prompt. Save and seal both files in the exact task checkout. Respect save-only requests, disabled handoffs and existing successors. A snapshot, worker return or review alone never triggers a launch.
+
+Prefer the host's verified in-place fresh session when it can safely clear the right conversation and restore both files. Otherwise create one fresh same-provider session with the verified kickoff, preserving model and working directory. In Codex Desktop use the native new-thread tool when authorized. In a CLI use `bookmark handoff transfer --session SOURCE_ID --provider PROVIDER` (codex, claude, cursor, muse, antigravity or gemini). Use the source session ID, never the newest session. Easy Terminal owns panes where it drives handoffs. Do not type reset commands into an active editor.
+
+Record the new identity. Verify receiver pickup and the first authorized step separately. Never retry uncertain delivery, launch a duplicate, change providers silently or close a predecessor on a launch receipt. A reset replaces the prior context, so use a separate successor if independent predecessor review is required.
+
 ## Session Start
 
 Your Rally id is `<host>:<session>`. Rally works it out from your host session,
